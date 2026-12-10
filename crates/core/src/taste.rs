@@ -193,10 +193,60 @@ pub struct Taste {
     /// limits. Only the user sets it.
     #[serde(default = "claude_memory_on")]
     pub worker_claude_memory: bool,
+    /// Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its
+    /// workers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by
+    /// default. The global orchestrator's Auto-merge must be on too. Only the user sets it.
+    pub auto_merge: bool,
+    /// The biggest change, and the worst it may break, that merges by itself, per type of pull
+    /// request. Only the user sets it.
+    pub auto_merge_limits: AutoMergeLimits,
 }
 
 fn claude_memory_on() -> bool {
     true
+}
+
+/// How big a change of one type may be, and how much it may break, and still merge by itself.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct MergeLimit {
+    pub size: crate::approver::Size,
+    pub severity: crate::approver::Severity,
+}
+
+/// `MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(default)]
+pub struct AutoMergeLimits {
+    pub bug: Option<MergeLimit>,
+    pub chore: Option<MergeLimit>,
+    pub docs: Option<MergeLimit>,
+    pub test: Option<MergeLimit>,
+    pub feature: Option<MergeLimit>,
+    pub refactor: Option<MergeLimit>,
+}
+
+impl Default for AutoMergeLimits {
+    /// Small, low-risk bugs and chores, and docs and tests up to medium with low risk; never a
+    /// feature or a refactor.
+    fn default() -> AutoMergeLimits {
+        use crate::approver::{Severity, Size};
+        let up_to = |size| Some(MergeLimit { size, severity: Severity::Low });
+        AutoMergeLimits { bug: up_to(Size::Small), chore: up_to(Size::Small), docs: up_to(Size::Medium), test: up_to(Size::Medium), feature: None, refactor: None }
+    }
+}
+
+impl AutoMergeLimits {
+    pub fn of(&self, kind: crate::approver::Kind) -> Option<MergeLimit> {
+        use crate::approver::Kind;
+        match kind {
+            Kind::Bug => self.bug,
+            Kind::Chore => self.chore,
+            Kind::Docs => self.docs,
+            Kind::Test => self.test,
+            Kind::Feature => self.feature,
+            Kind::Refactor => self.refactor,
+        }
+    }
 }
 
 /// A scope's delegation limits, resolved: what `delegate_task` and the boxes enforce.
@@ -280,6 +330,10 @@ pub struct TastePatch {
     pub claude_memory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_claude_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge_limits: Option<AutoMergeLimits>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
@@ -324,6 +378,8 @@ pub enum TasteField {
     ManageOnly,
     ClaudeMemory,
     WorkerClaudeMemory,
+    AutoMerge,
+    AutoMergeLimits,
 }
 
 impl TasteField {
@@ -342,6 +398,8 @@ impl TasteField {
             TasteField::ManageOnly => Some("manage_only"),
             TasteField::ClaudeMemory => Some("claude_memory"),
             TasteField::WorkerClaudeMemory => Some("worker_claude_memory"),
+            TasteField::AutoMerge => Some("auto_merge"),
+            TasteField::AutoMergeLimits => Some("auto_merge_limits"),
             _ => None,
         }
     }
@@ -546,6 +604,8 @@ fn balanced() -> Taste {
         manage_only: true,
         claude_memory: true,
         worker_claude_memory: true,
+        auto_merge: false,
+        auto_merge_limits: AutoMergeLimits::default(),
     }
 }
 
@@ -699,6 +759,8 @@ impl Taste {
             TasteField::ManageOnly => self.manage_only = default.manage_only,
             TasteField::ClaudeMemory => self.claude_memory = default.claude_memory,
             TasteField::WorkerClaudeMemory => self.worker_claude_memory = default.worker_claude_memory,
+            TasteField::AutoMerge => self.auto_merge = default.auto_merge,
+            TasteField::AutoMergeLimits => self.auto_merge_limits = default.auto_merge_limits,
         }
     }
 }
@@ -857,6 +919,8 @@ impl TastePatch {
             ("manage_only", self.manage_only.is_some()),
             ("claude_memory", self.claude_memory.is_some()),
             ("worker_claude_memory", self.worker_claude_memory.is_some()),
+            ("auto_merge", self.auto_merge.is_some()),
+            ("auto_merge_limits", self.auto_merge_limits.is_some()),
         ]
             .into_iter()
             .filter(|(_, set)| *set)
@@ -903,6 +967,8 @@ impl TastePatch {
         put(&self.manage_only, &mut taste.manage_only);
         put(&self.claude_memory, &mut taste.claude_memory);
         put(&self.worker_claude_memory, &mut taste.worker_claude_memory);
+        put(&self.auto_merge, &mut taste.auto_merge);
+        put(&self.auto_merge_limits, &mut taste.auto_merge_limits);
     }
 
     /// Takes each field `newer` sets, and keeps the rest.
@@ -939,6 +1005,8 @@ impl TastePatch {
         take(newer.manage_only, &mut self.manage_only);
         take(newer.claude_memory, &mut self.claude_memory);
         take(newer.worker_claude_memory, &mut self.worker_claude_memory);
+        take(newer.auto_merge, &mut self.auto_merge);
+        take(newer.auto_merge_limits, &mut self.auto_merge_limits);
     }
 
     /// Drops each field equal to `base`'s, so the scope inherits it again.
@@ -980,6 +1048,8 @@ impl TastePatch {
         drop_same(&mut self.manage_only, &base.manage_only);
         drop_same(&mut self.claude_memory, &base.claude_memory);
         drop_same(&mut self.worker_claude_memory, &base.worker_claude_memory);
+        drop_same(&mut self.auto_merge, &base.auto_merge);
+        drop_same(&mut self.auto_merge_limits, &base.auto_merge_limits);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1023,6 +1093,8 @@ impl TastePatch {
             TasteField::ManageOnly => self.manage_only = None,
             TasteField::ClaudeMemory => self.claude_memory = None,
             TasteField::WorkerClaudeMemory => self.worker_claude_memory = None,
+            TasteField::AutoMerge => self.auto_merge = None,
+            TasteField::AutoMergeLimits => self.auto_merge_limits = None,
         }
     }
 }
@@ -1646,6 +1718,8 @@ mod tests {
             manage_only: true,
             claude_memory: true,
             worker_claude_memory: true,
+            auto_merge: false,
+            auto_merge_limits: AutoMergeLimits::default(),
         };
         assert_eq!(tastes.resolve(&site()), expected);
         assert_eq!(tastes.resolve(&TasteScope::Project { repo: "github.com/acme/api".into() }).parallel, 2, "a project with no patch is the base rule");
@@ -1808,7 +1882,11 @@ Deploys go through the VPS."
             "review_diffs": false, "second_opinion": true, "skills": [], "context": [],
             "tier": "high", "default_model": null, "default_effort": null, "max_effort": "max", "budget_cents": 0, "time_limit_min": 480, "box_budget_cents": 0,
             "box_size": null, "escalate_breaking_change": true, "escalate_process_failure": true, "escalate_over_lines": 500, "escalate_areas": areas,
-            "manage_only": true, "claude_memory": true, "worker_claude_memory": true,
+            "manage_only": true, "claude_memory": true, "worker_claude_memory": true, "auto_merge": false,
+            "auto_merge_limits": {
+                "bug": { "size": "small", "severity": "low" }, "chore": { "size": "small", "severity": "low" },
+                "docs": { "size": "medium", "severity": "low" }, "test": { "size": "medium", "severity": "low" }, "feature": null, "refactor": null,
+            },
         });
         let json = json!({
             "orchestrator": base,

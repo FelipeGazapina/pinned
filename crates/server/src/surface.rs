@@ -896,6 +896,8 @@ mod tests {
             ("manage_only", TasteField::ManageOnly, TastePatch { manage_only: Some(true), ..TastePatch::default() }),
             ("claude_memory", TasteField::ClaudeMemory, TastePatch { claude_memory: Some(false), ..TastePatch::default() }),
             ("worker_claude_memory", TasteField::WorkerClaudeMemory, TastePatch { worker_claude_memory: Some(false), ..TastePatch::default() }),
+            ("auto_merge", TasteField::AutoMerge, TastePatch { auto_merge: Some(true), ..TastePatch::default() }),
+            ("auto_merge_limits", TasteField::AutoMergeLimits, TastePatch { auto_merge_limits: Some(Default::default()), ..TastePatch::default() }),
         ];
         for (name, field, patch) in patches {
             let refused = Err(format!("{name} is changed only by the user, on the Way of working page; nothing changed"));

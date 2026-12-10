@@ -4766,7 +4766,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -12092,6 +12092,22 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -12204,6 +12220,130 @@
               }
             ]
           },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "bug",
+              "chore",
+              "docs",
+              "test",
+              "feature",
+              "refactor"
+            ]
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
           "TasteField": {
             "description": "One knob of a `Taste`, named as its JSON field.",
             "type": "string",
@@ -12234,7 +12374,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "ReviewerPatch": {
@@ -12459,7 +12601,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "captains": {
@@ -12505,7 +12668,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "projects": {
@@ -12761,6 +12945,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             },
             "required": [
@@ -12787,7 +13000,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "Reviewer": {
@@ -21005,7 +21220,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -28146,6 +28361,22 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -28253,6 +28484,122 @@
               }
             ]
           },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            }
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
           "TasteField": {
             "description": "One knob of a `Taste`, named as its JSON field.",
             "type": "string",
@@ -28283,7 +28630,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "ReviewerPatch": {
@@ -28502,7 +28851,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "captains": {
@@ -28548,7 +28918,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "projects": {
@@ -28793,6 +29184,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             }
           },
@@ -40381,6 +40801,22 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -40524,6 +40960,130 @@
               }
             ]
           },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "bug",
+              "chore",
+              "docs",
+              "test",
+              "feature",
+              "refactor"
+            ]
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
           "TasteField": {
             "description": "One knob of a `Taste`, named as its JSON field.",
             "type": "string",
@@ -40554,7 +41114,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "ReviewerPatch": {
@@ -40779,7 +41341,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "captains": {
@@ -40825,7 +41408,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "projects": {
@@ -41081,6 +41685,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             },
             "required": [
@@ -41107,7 +41740,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "Reviewer": {
@@ -45220,7 +45855,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -53179,6 +53814,22 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -53317,6 +53968,122 @@
               }
             ]
           },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            }
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
           "TasteField": {
             "description": "One knob of a `Taste`, named as its JSON field.",
             "type": "string",
@@ -53347,7 +54114,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "ReviewerPatch": {
@@ -53566,7 +54335,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "captains": {
@@ -53612,7 +54402,28 @@
                   ],
                   "manage_only": true,
                   "claude_memory": true,
-                  "worker_claude_memory": true
+                  "worker_claude_memory": true,
+                  "auto_merge": false,
+                  "auto_merge_limits": {
+                    "bug": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "chore": {
+                      "size": "small",
+                      "severity": "low"
+                    },
+                    "docs": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "test": {
+                      "size": "medium",
+                      "severity": "low"
+                    },
+                    "feature": null,
+                    "refactor": null
+                  }
                 }
               },
               "projects": {
@@ -53857,6 +54668,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             }
           },
@@ -57807,7 +58647,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -64945,7 +65785,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -65073,7 +65913,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -65166,7 +66006,7 @@
             "default": false
           },
           "approve_every_pr": {
-            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
             "type": "boolean",
             "default": true
           },
@@ -65269,7 +66109,7 @@
             "default": false
           },
           "approve_every_pr": {
-            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
             "type": "boolean",
             "default": true
           },
@@ -79501,7 +80341,28 @@
               ],
               "manage_only": true,
               "claude_memory": true,
-              "worker_claude_memory": true
+              "worker_claude_memory": true,
+              "auto_merge": false,
+              "auto_merge_limits": {
+                "bug": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "chore": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "docs": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "test": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "feature": null,
+                "refactor": null
+              }
             }
           },
           "captains": {
@@ -79547,7 +80408,28 @@
               ],
               "manage_only": true,
               "claude_memory": true,
-              "worker_claude_memory": true
+              "worker_claude_memory": true,
+              "auto_merge": false,
+              "auto_merge_limits": {
+                "bug": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "chore": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "docs": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "test": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "feature": null,
+                "refactor": null
+              }
             }
           },
           "projects": {
@@ -79803,6 +80685,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             },
             "required": [
@@ -79829,7 +80740,9 @@
               "escalate_areas",
               "manage_only",
               "claude_memory",
-              "worker_claude_memory"
+              "worker_claude_memory",
+              "auto_merge",
+              "auto_merge_limits"
             ]
           },
           "Strategy": {
@@ -79932,6 +80845,130 @@
               "small",
               "medium",
               "large"
+            ]
+          },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "bug",
+              "chore",
+              "docs",
+              "test",
+              "feature",
+              "refactor"
+            ]
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
             ]
           },
           "TastePatch": {
@@ -80166,6 +81203,22 @@
                 "type": [
                   "boolean",
                   "null"
+                ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               }
             }
@@ -80499,7 +81552,28 @@
               ],
               "manage_only": true,
               "claude_memory": true,
-              "worker_claude_memory": true
+              "worker_claude_memory": true,
+              "auto_merge": false,
+              "auto_merge_limits": {
+                "bug": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "chore": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "docs": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "test": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "feature": null,
+                "refactor": null
+              }
             }
           },
           "captains": {
@@ -80545,7 +81619,28 @@
               ],
               "manage_only": true,
               "claude_memory": true,
-              "worker_claude_memory": true
+              "worker_claude_memory": true,
+              "auto_merge": false,
+              "auto_merge_limits": {
+                "bug": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "chore": {
+                  "size": "small",
+                  "severity": "low"
+                },
+                "docs": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "test": {
+                  "size": "medium",
+                  "severity": "low"
+                },
+                "feature": null,
+                "refactor": null
+              }
             }
           },
           "projects": {
@@ -80790,6 +81885,35 @@
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
+              },
+              "auto_merge": {
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "type": "boolean",
+                "default": false
+              },
+              "auto_merge_limits": {
+                "description": "The biggest change, and the worst it may break, that merges by itself, per type of pull\nrequest. Only the user sets it.",
+                "$ref": "#/$defs/AutoMergeLimits",
+                "default": {
+                  "bug": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "chore": {
+                    "size": "small",
+                    "severity": "low"
+                  },
+                  "docs": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "test": {
+                    "size": "medium",
+                    "severity": "low"
+                  },
+                  "feature": null,
+                  "refactor": null
+                }
               }
             }
           },
@@ -80893,6 +82017,122 @@
               "small",
               "medium",
               "large"
+            ]
+          },
+          "AutoMergeLimits": {
+            "description": "`MergeLimit` per type of pull request, as the Approver names its type. None never merges by itself.",
+            "type": "object",
+            "properties": {
+              "bug": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "chore": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "small",
+                  "severity": "low"
+                }
+              },
+              "docs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "test": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": {
+                  "size": "medium",
+                  "severity": "low"
+                }
+              },
+              "feature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "refactor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MergeLimit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            }
+          },
+          "MergeLimit": {
+            "description": "How big a change of one type may be, and how much it may break, and still merge by itself.",
+            "type": "object",
+            "properties": {
+              "size": {
+                "$ref": "#/$defs/Size"
+              },
+              "severity": {
+                "$ref": "#/$defs/Severity"
+              }
+            },
+            "required": [
+              "size",
+              "severity"
+            ]
+          },
+          "Size": {
+            "type": "string",
+            "enum": [
+              "small",
+              "medium",
+              "big"
+            ]
+          },
+          "Severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
             ]
           },
           "TastePatch": {
@@ -81127,6 +82367,22 @@
                 "type": [
                   "boolean",
                   "null"
+                ]
+              },
+              "auto_merge": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "auto_merge_limits": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutoMergeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               }
             }
@@ -100047,7 +101303,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -106179,7 +107435,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
                 "type": "boolean",
                 "default": true
               },
