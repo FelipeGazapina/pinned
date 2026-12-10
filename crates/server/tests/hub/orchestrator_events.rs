@@ -404,6 +404,42 @@ fn a_captain_report_with_the_host_online_answers_entregue() {
     assert_eq!(launches(&dir, &global.id).lines().filter(|l| *l == captain_report(&mac, &path, &captain).line()).count(), 1, "typed once into the host's Orchestrator");
 }
 
+#[test]
+fn a_captain_report_is_keyed_apart_from_a_pull_requests_news_and_settles_when_its_turn_ends() {
+    let hub = TestHub::start("orch_report_key");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let (_mac, mac, path, captain) = node_with_captain(&hub, &mut client, "mac");
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let failed = pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
+    let ci = failed["request_id"].as_str().unwrap().to_owned();
+
+    // A report sent under the key the pull request's news will have.
+    let report = serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap();
+    let answer = client.hub(json!({ "cmd": "relay", "request_id": ci, "to": { "kind": "orchestrator", "report": report } }));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(answer, Ok(json!({ "outcome": "entregue", "tab": global.id })));
+    let key = format!("report:{ci}");
+    let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap();
+    assert_eq!(row.map(|e| (e.kind, e.state)), Some(("report".to_owned(), "delivered".to_owned())), "the report is stored under report:");
+    assert_eq!(node.machine.tabs().into_iter().find(|t| t.id == global.id).unwrap().woken, Some(key.clone()));
+    assert_eq!(vps.ask(failed), Ok(json!({ "key": ci, "stored": true })), "the report took nothing from the news");
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    let id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().id;
+    wait_for("the report done once its turn ended", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
+    let again = json!({ "cmd": "relay", "request_id": ci, "to": { "kind": "orchestrator", "report": serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap() } });
+    assert_eq!(client.hub(again), Ok(json!({ "outcome": "entregue", "tab": global.id })), "the same request id again answers the outcome it has");
+}
+
 /// A prompt task of the account `ann` saved as the hub keeps it, with `next_at` set to `next_at`: a
 /// one-time task dated in the past, so it is due. Returns its id.
 fn prompt_task(hub: &TestHub, ann: Uuid, target: Value, next_at: i64) -> String {

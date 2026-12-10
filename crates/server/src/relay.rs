@@ -85,14 +85,15 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
             }
             (report.machine, report.machine_name) = (from, name);
             // Stored before anything else, so a report no host takes now waits for one under its id, and a resent one is stored once.
+            let key = report_key(&request_id);
             let body = serde_json::to_value(WakeEvent::Report { report }).map_err(|e| e.to_string())?;
-            hub.db.put_orchestrator_event(account.id, &request_id, "report", &body).await?;
+            hub.db.put_orchestrator_event(account.id, &key, "report", &body).await?;
             crate::orchestrator_events::deliver(hub.clone(), account.clone()).await;
-            let event = hub.db.orchestrator_event_by_key(account.id, &request_id).await?.ok_or_else(|| format!("report {request_id} was not stored"))?;
+            let event = hub.db.orchestrator_event_by_key(account.id, &key).await?.ok_or_else(|| format!("report {request_id} was not stored"))?;
             let handoff = match event.state.as_str() {
                 "delivered" | "done" => Handoff::Delivered { tab: event.tab.unwrap_or_default() },
                 "failed" => return Err(format!("report {request_id} was not taken: its deliveries ran out")),
-                _ => Handoff::Queued { tab: event.tab.unwrap_or_default(), position: hub.db.orchestrator_event_position(account.id, &request_id).await? },
+                _ => Handoff::Queued { tab: event.tab.unwrap_or_default(), position: hub.db.orchestrator_event_position(account.id, &key).await? },
             };
             serde_json::to_value(handoff).map_err(|e| e.to_string())
         }
@@ -541,6 +542,16 @@ fn the_host<'a>(answers: impl Iterator<Item = (&'a str, &'a str, &'a Result<Valu
     }
 }
 
+/// The key a Captain's report is stored under: its request id in the `report:` namespace, so a
+/// machine can never take a key a pull request's news (`ci:`, `review:`) or a reminder will need.
+/// The app already sends `report:<hex>`, which is kept as it is.
+fn report_key(request_id: &str) -> String {
+    match request_id.starts_with("report:") {
+        true => request_id.to_owned(),
+        false => format!("report:{request_id}"),
+    }
+}
+
 async fn call(hub: &Hub, account: &Account, machine: &str, call: Call) -> Result<Value, String> {
     match hub.call_machine(account, machine, call, RELAY_WAIT).await {
         Ok(answer) => Ok(answer),
@@ -567,6 +578,14 @@ mod tests {
         assert_eq!(problem(Err(Unanswered::Refused("no disk".into())), Ok(json!({})), Err(lost())), Some("no disk".into()));
         assert_eq!(problem(Ok(vec![]), Ok(json!({})), Err(old())), Some("precisa atualizar o pinned".into()));
         assert_eq!(problem(Err(lost()), Err(old()), Ok(vec![])), Some("precisa atualizar o pinned".into()));
+    }
+
+    #[test]
+    fn a_reports_key_is_always_in_the_report_namespace() {
+        assert_eq!(report_key("report:00000000000000a1"), "report:00000000000000a1", "the app's own ids are kept");
+        assert_eq!(report_key("ci:https://github.com/o/r/pull/41:abc1234:da966368ea663ea5"), "report:ci:https://github.com/o/r/pull/41:abc1234:da966368ea663ea5");
+        assert_eq!(report_key("reminder:t1:1794560400"), "report:reminder:t1:1794560400");
+        assert_eq!(report_key("7"), "report:7");
     }
 
     #[test]
