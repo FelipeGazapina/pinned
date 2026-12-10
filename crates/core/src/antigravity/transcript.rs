@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 const AGENT_LINE: &str = "agent-session";
 /// How much of a conversation a fresh agent is told, from its end.
 const HISTORY_CHARS: usize = 200_000;
+/// How much of a conversation a session on another provider is first told, from its end. It is one
+/// argument of the session's command line, which Linux holds to 128 KiB, and a char takes up to 4 bytes.
+const CARRIED_CHARS: usize = 30_000;
 
 pub struct Transcript {
     file: PathBuf,
@@ -286,21 +289,38 @@ impl Transcript {
 
     /// What was said so far, for an agent that starts without it.
     pub fn history(&self) -> String {
-        let mut said = vec![];
-        let mut from = 0;
-        while let Ok(page) = crate::thread::read(&self.file, from) {
-            said.extend(page.items.into_iter().filter_map(spoken));
-            if page.next == from {
-                break;
-            }
-            from = page.next;
-        }
-        let text = said.join("\n\n");
-        match text.char_indices().rev().nth(HISTORY_CHARS) {
-            Some((at, _)) => format!("…{}", &text[at..]),
-            None => text,
-        }
+        said(&self.file, HISTORY_CHARS)
     }
+}
+
+/// What was said in the conversation `file` keeps, its last `max` chars.
+fn said(file: &Path, max: usize) -> String {
+    let mut said = vec![];
+    let mut from = 0;
+    while let Ok(page) = crate::thread::read(file, from) {
+        said.extend(page.items.into_iter().filter_map(spoken));
+        if page.next == from {
+            break;
+        }
+        from = page.next;
+    }
+    let text = said.join("\n\n");
+    match text.char_indices().rev().nth(max) {
+        Some((at, _)) => format!("…{}", &text[at..]),
+        None => text,
+    }
+}
+
+/// How a session is told `said`, from a conversation it goes on from and does not have.
+pub fn goes_on(said: &str) -> String {
+    format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}")
+}
+
+/// The first prompt of a new session on another provider, which can't resume the conversation
+/// `file` keeps from `from`: what was said in it. None when nothing was.
+pub fn carried_over(file: &Path, from: &str) -> Option<String> {
+    let said = said(file, CARRIED_CHARS);
+    (!said.is_empty()).then(|| format!("{}\n\nThe user moved this conversation here from {from}. Say in one line that you have it, and wait for their next message.", goes_on(&said)))
 }
 
 fn spoken(item: Item) -> Option<String> {
