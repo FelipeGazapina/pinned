@@ -177,7 +177,7 @@ pub fn require_driver(account_id: &str, provider: Provider, kind: &str) -> Resul
     Ok(())
 }
 
-fn driver_provider(kind: &str) -> Result<Provider, String> {
+pub fn driver_provider(kind: &str) -> Result<Provider, String> {
     match kind {
         "claude" => Ok(Provider::Claude),
         "codex" => Ok(Provider::Codex),

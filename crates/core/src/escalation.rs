@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 
 pub const CAPTAIN_WAIT: Duration = Duration::from_secs(90);
 pub const ORCHESTRATOR_WAIT: Duration = Duration::from_secs(90);
-const REMOTE_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a worker's tool permission stays with its Captain and the Global Orchestrator before
+/// its own prompt shows: a minute under the longest a `PermissionRequest` hook waits.
+pub const HELD_WAIT: Duration = Duration::from_secs(24 * 60 * 60 - 60);
+/// How long a Captain or Global Orchestrator on another machine may still decide an escalation.
+const REMOTE_TTL: Duration = HELD_WAIT;
 const DETAIL_CHARS: usize = 400;
 
 /// First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.
@@ -395,10 +399,21 @@ enum Stage {
     Resolved(Outcome),
 }
 
+/// The Captain an escalation was put to, which may decide it until it ends, also once the Global
+/// Orchestrator is asked too, unless it passed it on.
+#[derive(Clone, Debug, PartialEq)]
+enum Asked {
+    Nobody,
+    Here(String),
+    /// The Captain of a worker on another machine or in a box, which decides through the hub.
+    Remote,
+}
+
 struct LocalEntry {
     requester_tab: String,
     subject: Subject,
     stage: Stage,
+    captain: Asked,
 }
 
 struct State {
@@ -459,7 +474,7 @@ impl EscalationStore {
         let mut state = self.state.lock().unwrap();
         state.local.insert(
             id.clone(),
-            LocalEntry { requester_tab: requester_tab.to_owned(), subject, stage: Stage::Waiting { tier, target_tab } },
+            LocalEntry { requester_tab: requester_tab.to_owned(), subject, stage: Stage::Waiting { tier, target_tab }, captain: Asked::Nobody },
         );
         (id.clone(), LocalGuard { id, state: self.state.clone() })
     }
@@ -474,6 +489,32 @@ impl EscalationStore {
         }
     }
 
+    /// Notes that the Captain in `tab` here, or with no `tab` the one on another machine, got the
+    /// notice of `id`, unless it already passed it on.
+    pub fn asked_captain(&self, id: &str, tab: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state.local.get_mut(id).filter(|entry| matches!(entry.stage, Stage::Waiting { tier: Decider::Captain, .. })) {
+            entry.captain = match tab {
+                Some(tab) => Asked::Here(tab),
+                None => Asked::Remote,
+            };
+        }
+    }
+
+    /// Puts `id` back to its Captain alone, when it has one that did not pass it on. False when it
+    /// has none.
+    pub fn back_to_captain(&self, id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.local.get_mut(id).filter(|entry| !matches!(entry.stage, Stage::Resolved(_))) else { return false };
+        let target_tab = match &entry.captain {
+            Asked::Nobody => return false,
+            Asked::Here(tab) => Some(tab.clone()),
+            Asked::Remote => None,
+        };
+        entry.stage = Stage::Waiting { tier: Decider::Captain, target_tab };
+        true
+    }
+
     /// Blocks up to the tier's timeout until `id` leaves `Stage::Waiting { tier, .. }`.
     pub fn wait_tier(&self, id: &str, tier: Decider) -> TierWait {
         let ms = if tier == Decider::Captain {
@@ -481,7 +522,16 @@ impl EscalationStore {
         } else {
             self.orchestrator_wait_ms.load(Ordering::Relaxed)
         };
-        let timeout = Duration::from_millis(ms);
+        self.wait_for(id, tier, Duration::from_millis(ms))
+    }
+
+    /// `wait_tier` for a worker's tool permission, up to `HELD_WAIT`, which its Captain may decide
+    /// meanwhile too. Only then does the prompt go to the user.
+    pub fn wait_held(&self, id: &str, tier: Decider) -> TierWait {
+        self.wait_for(id, tier, HELD_WAIT)
+    }
+
+    fn wait_for(&self, id: &str, tier: Decider, timeout: Duration) -> TierWait {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap();
         loop {
@@ -534,13 +584,20 @@ impl EscalationStore {
             let Stage::Waiting { tier, target_tab } = &entry.stage else {
                 return Err(format!("escalation {id} is no longer waiting for a decision"));
             };
-            if *tier != actor {
+            let its_captain = actor == Decider::Captain && *tier == Decider::Orchestrator && matches!(&entry.captain, Asked::Here(tab) if tab == actor_tab);
+            if *tier != actor && !its_captain {
                 return Err(format!("escalation {id} is waiting on {}, not {}", tier.label(), actor.label()));
             }
-            if target_tab.as_deref().is_some_and(|t| t != actor_tab) {
+            if !its_captain && target_tab.as_deref().is_some_and(|t| t != actor_tab) {
                 return Err(format!("escalation {id} belongs to another session"));
             }
+            if its_captain {
+                already_passed_on(id, &decision)?;
+            }
             validate_decision(actor, full_access, read_only, &entry.subject, &decision)?;
+            if actor == Decider::Captain && matches!(decision, Decision::Escalate { .. }) {
+                entry.captain = Asked::Nobody;
+            }
             let summary = decision_summary(&decision, actor);
             entry.stage = next_stage(actor, decision);
             self.cvar.notify_all();
@@ -574,8 +631,15 @@ impl EscalationStore {
         let Stage::Waiting { tier, .. } = &entry.stage else {
             return Err(format!("escalation {id} is no longer waiting"));
         };
-        if *tier != from_tier {
+        let its_captain = from_tier == Decider::Captain && *tier == Decider::Orchestrator && entry.captain == Asked::Remote;
+        if *tier != from_tier && !its_captain {
             return Err(format!("escalation {id} is waiting on {}, not {}", tier.label(), from_tier.label()));
+        }
+        if its_captain {
+            already_passed_on(id, &decision)?;
+        }
+        if from_tier == Decider::Captain && matches!(decision, Decision::Escalate { .. }) {
+            entry.captain = Asked::Nobody;
         }
         entry.stage = next_stage(from_tier, decision);
         self.cvar.notify_all();
@@ -599,6 +663,14 @@ impl EscalationStore {
     pub fn has_pending_for_tab(&self, tab: &str) -> bool {
         let state = self.state.lock().unwrap();
         state.local.values().any(|entry| entry.requester_tab == tab && !matches!(entry.stage, Stage::Resolved(_)))
+    }
+}
+
+/// Refuses a Captain's `escalate` once the Global Orchestrator has the escalation too.
+fn already_passed_on(id: &str, decision: &Decision) -> Result<(), String> {
+    match decision {
+        Decision::Escalate { .. } => Err(format!("escalation {id} is already with the Global Orchestrator: allow or deny it, or leave it to the Global Orchestrator")),
+        _ => Ok(()),
     }
 }
 

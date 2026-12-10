@@ -140,6 +140,18 @@ impl Provider {
             Provider::Antigravity => &ANTIGRAVITY,
         }
     }
+
+    /// Why an Upstash Box can't run this provider, or None when it can. A box runs Claude Code
+    /// only, signed in with a Claude token.
+    pub fn box_refusal(self) -> Option<String> {
+        let name = self.spec().name;
+        match self {
+            Provider::Claude => None,
+            Provider::Codex | Provider::Cursor | Provider::Antigravity => Some(format!(
+                "{name} can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the {name} worker on one of your machines, or pick a Claude Code account for the box."
+            )),
+        }
+    }
 }
 
 /// How pinned runs a provider's CLI: a program, and the arguments before the CLI's own.

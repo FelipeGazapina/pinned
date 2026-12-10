@@ -5211,7 +5211,10 @@ impl Machine {
     }
 
     /// Resolves a permission, startup screen, or open question through Tier 1 (Captain) -> Tier 2
-    /// (Global Orchestrator) -> Tier 3 (`AskHuman`).
+    /// (Global Orchestrator) -> Tier 3 (`AskHuman`). A worker's tool permission is held: its
+    /// Captain may still decide it once the Global Orchestrator is asked too, and it reaches the
+    /// user only when the Global Orchestrator passes it on, no one is there to ask, or no one
+    /// decides within `HELD_WAIT`.
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
         use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
@@ -5237,6 +5240,7 @@ impl Machine {
         }
         let requester_is_worker = role == Role::Worker;
         let requester_is_captain = role == Role::Orchestrator;
+        let held = requester_is_worker && matches!(subject, Subject::ToolPermission { .. });
         let project_str = project.display().to_string();
         let from_label = title.unwrap_or_else(|| if requester_is_captain { "Captain".into() } else { "Worker".into() });
 
@@ -5251,6 +5255,17 @@ impl Machine {
 
         let (id, _guard) = self.escalations.open_local(tab, subject.clone(), Decider::Captain, None);
         let mut captain_note: Option<String> = None;
+        let wait_orchestrator = |id: &str| if held { self.escalations.wait_held(id, Decider::Orchestrator) } else { self.escalations.wait_tier(id, Decider::Orchestrator) };
+        // With no Global Orchestrator to ask, a held permission stays with the Captain it went to.
+        let unreached = |id: &str, reason: String| {
+            if !held || !self.escalations.back_to_captain(id) {
+                return Outcome::AskHuman { reason };
+            }
+            match self.escalations.wait_held(id, Decider::Captain) {
+                TierWait::Resolved(out) => out,
+                TierWait::Escalate { note } => Outcome::AskHuman { reason: note.unwrap_or(reason) },
+            }
+        };
 
         if requester_is_worker {
             if let Some(cap_tab) = local_captain {
@@ -5259,6 +5274,7 @@ impl Machine {
                     self.escalations.set_waiting(&id, Decider::Captain, Some(cap_tab.clone()));
                     let notice = format_notice(&id, Decider::Captain, cap_full, &from_label, &project_str, &subject, None);
                     if self.deliver_escalation_notice(&cap_tab, &notice, &id).is_ok() {
+                        self.escalations.asked_captain(&id, Some(cap_tab.clone()));
                         match self.escalations.wait_tier(&id, Decider::Captain) {
                             TierWait::Resolved(out) => return out,
                             TierWait::Escalate { note } => captain_note = note,
@@ -5282,6 +5298,7 @@ impl Machine {
                     captain_note: None,
                 };
                 if self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }).is_ok() {
+                    self.escalations.asked_captain(&id, None);
                     match self.escalations.wait_tier(&id, Decider::Captain) {
                         TierWait::Resolved(out) => return out,
                         TierWait::Escalate { note } => captain_note = note,
@@ -5300,15 +5317,15 @@ impl Machine {
                 Some(t) => t,
                 None => match self.open_global_orchestrator() {
                     Ok(t) => t,
-                    Err(e) => return Outcome::AskHuman { reason: e },
+                    Err(e) => return unreached(&id, e),
                 },
             };
             self.escalations.set_waiting(&id, Decider::Orchestrator, Some(global_tab.clone()));
             let notice = format_notice(&id, Decider::Orchestrator, orch_full, &from_label, &project_str, &subject, captain_note.as_deref());
             if let Err(e) = self.deliver_escalation_notice(&global_tab, &notice, &format!("orch:{id}")) {
-                return Outcome::AskHuman { reason: e };
+                return unreached(&id, e);
             }
-            match self.escalations.wait_tier(&id, Decider::Orchestrator) {
+            match wait_orchestrator(&id) {
                 TierWait::Resolved(out) => out,
                 TierWait::Escalate { note } => Outcome::AskHuman {
                     reason: note.unwrap_or_else(|| "escalated by Global Orchestrator".into()),
@@ -5331,9 +5348,9 @@ impl Machine {
                 captain_note,
             };
             if let Err(e) = self.call_hub(HubCall::Relay { request_id: format!("esc-orch:{id}"), to: global::RelayTo::Escalation { escalation } }) {
-                return Outcome::AskHuman { reason: e };
+                return unreached(&id, e);
             }
-            match self.escalations.wait_tier(&id, Decider::Orchestrator) {
+            match wait_orchestrator(&id) {
                 TierWait::Resolved(out) => out,
                 TierWait::Escalate { note } => Outcome::AskHuman {
                     reason: note.unwrap_or_else(|| "escalated by Global Orchestrator".into()),
@@ -6769,6 +6786,45 @@ impl Machine {
         }
     }
 
+    /// The Antigravity account that offers `model`, when `account` runs Claude Code and does not:
+    /// a worker for it would ask Claude Code for another provider's model.
+    fn model_elsewhere(&self, account: &Account, model: Option<&str>) -> Option<Account> {
+        let model = model.filter(|m| !m.is_empty() && account.provider == Provider::Claude)?;
+        let offers = |account: &Account| self.catalog_of(account, true).0.iter().any(|listed| listed.id == model);
+        if offers(account) {
+            return None;
+        }
+        self.accounts.list().into_iter().find(|other| other.provider == Provider::Antigravity && offers(other))
+    }
+
+    /// Refuses a Claude Code worker on a model that only an Antigravity account here offers.
+    fn require_claude_model(&self, account: &Account, model: Option<&str>) -> Result<(), String> {
+        let Some(owner) = self.model_elsewhere(account, model) else { return Ok(()) };
+        Err(format!(
+            "{} is a model of account {}, which runs {}. Account {} runs Claude Code and does not offer it: pass providerInstanceId \"{}\" to run the worker on {}.",
+            model.unwrap_or_default(),
+            owner.id,
+            owner.provider.spec().name,
+            account.id,
+            owner.id,
+            owner.provider.spec().name
+        ))
+    }
+
+    /// Refuses a box worker that a box can't run, since a box runs Claude Code only: one on an
+    /// account or `driverKind` of another provider, or on a model only an Antigravity account offers.
+    fn require_box_runs(&self, account: &Account, target: &crate::delegate::Target) -> Result<(), String> {
+        let named = target.driver_kind.as_deref().map(crate::delegate::driver_provider).transpose()?;
+        if let Some(owner) = self.model_elsewhere(account, target.model.as_deref()) {
+            let refusal = owner.provider.box_refusal().unwrap_or_default();
+            return Err(format!("{} is a model of account {}. {refusal}", target.model.as_deref().unwrap_or_default(), owner.id));
+        }
+        match [account.provider].into_iter().chain(named).find_map(Provider::box_refusal) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses a model an Antigravity account was not offered, which its session would run without,
     /// on Google's default. An account with no list yet takes any.
     fn require_listed(&self, account: &Account, model: Option<&str>) -> Result<(), String> {
@@ -7906,6 +7962,9 @@ impl Machine {
             Some(Err(id)) => (Account { id, ..Account::builtin(Provider::Claude) }, true),
             None => (account, false),
         };
+        if request.target.boxed.is_some() {
+            self.require_box_runs(&account, &request.target)?;
+        }
         let provider = account.provider;
         let place = Some(placed.machine_name.clone()).filter(|name| !name.is_empty()).or_else(|| request.target.machine.clone()).unwrap_or_else(|| "an Upstash Box".into());
         // Held here to the caller's limits, and sent with them, so the worker there is held too.
@@ -8602,6 +8661,7 @@ impl Machine {
         if let Some(kind) = request.target.driver_kind.as_deref() {
             crate::delegate::require_driver(&account.id, account.provider, kind)?;
         }
+        self.require_claude_model(&account, request.target.model.as_deref())?;
         if !self.launch.bin(account.provider).is_file() {
             return Err(format!("{} is not installed on this machine", account.provider.spec().name));
         }
@@ -21749,6 +21809,54 @@ Review each worker's diff before you accept its work.";
         json!({ "task": "Fix the parser.", "title": "Parser", "target": { "providerInstanceId": "work", "model": model, "options": { "effort": effort } } })
     }
 
+    /// `limited_captain` with an Antigravity account `google` that offers gemini-3.8-flash, in a
+    /// project whose folder has a GitHub origin.
+    #[cfg(unix)]
+    fn captain_beside_antigravity(name: &str) -> (Arc<Machine>, PathBuf, String) {
+        let (m, dir, captain) = limited_captain(name, TastePatch::default());
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(dir.join("app")).status().unwrap().success());
+        }
+        m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Google".into(), auth: None, key: None }).unwrap();
+        let models = json!([{ "slug": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "efforts": ["low", "high"], "context": 1_048_576, "cost": crate::delegate::cost_of("gemini-3.8-flash") }]);
+        std::fs::write(dir.join("config/accounts/google/models.json"), models.to_string()).unwrap();
+        (m, dir, captain)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_box_worker_on_antigravity_codex_or_an_antigravity_model_is_refused_by_name_before_any_task() {
+        let (m, dir, captain) = captain_beside_antigravity("box-antigravity");
+        let boxed = |target: Value| refused(&m, &captain, json!({ "task": "Fix the parser.", "title": "Parser", "target": target }));
+        let antigravity = "Antigravity can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Antigravity worker on one of your machines, or pick a Claude Code account for the box.";
+        assert_eq!(boxed(json!({ "providerInstanceId": "google", "box": true })), antigravity);
+        assert_eq!(boxed(json!({ "driverKind": "antigravity", "model": "gemini-3.8-flash", "box": true })), antigravity);
+        assert_eq!(boxed(json!({ "providerInstanceId": "work", "driverKind": "antigravity", "box": true })), antigravity);
+        assert_eq!(boxed(json!({ "providerInstanceId": "work", "model": "gemini-3.8-flash", "box": true })), format!("gemini-3.8-flash is a model of account google. {antigravity}"));
+        assert_eq!(
+            boxed(json!({ "driverKind": "codex", "box": true })),
+            "Codex can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Codex worker on one of your machines, or pick a Claude Code account for the box."
+        );
+        assert!(m.delegates.running().is_empty(), "a refused box worker claimed no task: {:?}", m.delegates.running());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_claude_worker_on_a_model_only_antigravity_offers_is_refused_and_names_that_account() {
+        let (m, dir, captain) = captain_beside_antigravity("claude-on-gemini");
+        let spawned = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("claude.")).count();
+        let before = spawned();
+        assert_eq!(
+            refused(&m, &captain, work(Some("gemini-3.8-flash"), None)),
+            "gemini-3.8-flash is a model of account google, which runs Antigravity. Account work runs Claude Code and does not offer it: pass providerInstanceId \"google\" to run the worker on Antigravity."
+        );
+        assert!(m.delegates.running().is_empty(), "a refused worker claimed no task: {:?}", m.delegates.running());
+        assert_eq!(spawned(), before, "Claude Code was not started on gemini-3.8-flash");
+        assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working", "a Claude model still starts on work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_model_id_the_machine_does_not_list_is_refused_under_a_tier_cap_by_a_worker_and_by_set_model() {
@@ -28091,6 +28199,69 @@ Review each worker's diff before you accept its work.";
         let mcp = Subject::StartupScreen { screen: crate::escalation::StartupKind::McpApproval, folder: path.clone(), detail: String::new() };
         assert_eq!(m.escalate(&worker, mcp), Outcome::AskHuman { reason: "approving an MCP server is the user's decision".into() });
         assert_eq!((extract_escalation_ids(&read_pty(&cap_inbox)).len(), extract_escalation_ids(&read_pty(&global_inbox)).len()), (5, 2), "neither was asked");
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_workers_tool_permission_keeps_its_id_until_its_captain_or_the_orchestrator_decides_it() {
+        use crate::escalation::{Decider, Outcome, Subject};
+        let dir = temp("escalation-held");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox) = (dir.join("cap.bin"), dir.join("global.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        let worker = add_worker_for(&m, &project, &captain);
+        m.escalations.set_waits(Duration::from_millis(150), Duration::from_millis(150));
+        let bash = || Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": "cargo test" }), detail: "cargo test".into() };
+        let ask = |m: &Arc<Machine>| {
+            let (m, worker) = (m.clone(), worker.clone());
+            std::thread::spawn(move || m.escalate(&worker, bash()))
+        };
+        let idle = || {
+            m.record_event(hook(&captain, AgentStatus::Done));
+            m.record_event(hook(&global, AgentStatus::Done));
+        };
+
+        // The Captain's wait and the Global Orchestrator's both pass: the ask keeps its id, and the Captain still decides it.
+        let asked = ask(&m);
+        let id = wait_escalation_id(&cap_inbox, 0);
+        assert_eq!(wait_escalation_id(&global_inbox, 0), id, "the Global Orchestrator is asked about the same id");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!asked.is_finished(), "the ask did not fall to the worker's own prompt");
+        assert!(m.escalations.has_pending_for_tab(&worker));
+        assert_eq!(m.decide_permission(&captain, &id, "allow", Some("tests only".into()), None), Ok("Approved by Captain.".into()));
+        assert_eq!(asked.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("tests only".into()) });
+        idle();
+
+        // Once the Global Orchestrator has it too, either decides it, and the Captain can't pass it on twice.
+        let asked = ask(&m);
+        let id = wait_escalation_id(&cap_inbox, 1);
+        assert_eq!(wait_escalation_id(&global_inbox, 1), id);
+        assert_eq!(
+            m.decide_permission(&captain, &id, "escalate", None, None),
+            Err(format!("escalation {id} is already with the Global Orchestrator: allow or deny it, or leave it to the Global Orchestrator"))
+        );
+        assert_eq!(m.decide_permission(&global, &id, "deny", Some("not on main".into()), None), Ok("Denied by Global Orchestrator: not on main".into()));
+        assert_eq!(asked.join().unwrap(), Outcome::Deny { by: Decider::Orchestrator, reason: "not on main".into() });
+        idle();
+
+        // With no Global Orchestrator to reach, the ask stays with the Captain.
+        m.set_global_settings(global::Settings { host: false, ..global::Settings::default() }).unwrap();
+        let asked = ask(&m);
+        let id = wait_escalation_id(&cap_inbox, 2);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!asked.is_finished(), "the ask did not fall to the worker's own prompt");
+        assert_eq!(m.decide_permission(&captain, &id, "deny", Some("run it in a box".into()), None), Ok("Denied by Captain: run it in a box".into()));
+        assert_eq!(asked.join().unwrap(), Outcome::Deny { by: Decider::Captain, reason: "run it in a box".into() });
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);

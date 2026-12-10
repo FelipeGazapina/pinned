@@ -23,6 +23,10 @@ pub const ESCALATE_SUBCOMMAND: &str = "escalate";
 pub const OPEN_URL_SUBCOMMAND: &str = "open-url";
 pub const ESCALATION_HOOK_TIMEOUT_SECS: u64 = 240;
 const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
+/// A `PermissionRequest` hook waits as long as a worker's tool permission stays with its Captain
+/// and the Global Orchestrator, so its prompt never shows while they may still decide it.
+pub const PERMISSION_HOOK_TIMEOUT_SECS: u64 = crate::escalation::HELD_WAIT.as_secs() + 60;
+const PERMISSION_SOCK_WAIT: Duration = Duration::from_secs(PERMISSION_HOOK_TIMEOUT_SECS - 5);
 /// Claude Code's compaction hooks, each with the `hook` arg it runs and whether it marks the session compacting.
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
 /// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
@@ -136,7 +140,7 @@ fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json
         None => settings["hooks"]["PreToolUse"] = serde_json::json!([question]),
     }
     settings["hooks"]["PermissionRequest"] = serde_json::json!([{
-        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "permission"], ESCALATION_HOOK_TIMEOUT_SECS)],
+        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "permission"], PERMISSION_HOOK_TIMEOUT_SECS)],
     }]);
     settings
 }
@@ -225,14 +229,15 @@ fn subcommand_timeout(exe: &Path, args: &[&str], timeout_secs: u64) -> serde_jso
 }
 
 /// Sends an escalation subject to the machine over `PINNED_SOCK` and waits up to
-/// `ESCALATION_SOCK_WAIT` for the resolved `Outcome`. Returns `None` on any error or when not
+/// `ESCALATION_SOCK_WAIT`, or `PERMISSION_SOCK_WAIT` for a tool permission, for the resolved `Outcome`. Returns `None` on any error or when not
 /// inside a pinned tab so the caller falls back cleanly to the human prompt.
 pub fn ask_escalation(subject: crate::escalation::Subject) -> Option<crate::escalation::Outcome> {
     let sock = std::env::var(SOCK_ENV).ok().filter(|s| !s.is_empty())?;
     let tab = std::env::var(TAB_ENV).ok().filter(|t| !t.is_empty())?;
     let mut stream = UnixStream::connect(sock).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_read_timeout(Some(ESCALATION_SOCK_WAIT));
+    let wait = if matches!(subject, crate::escalation::Subject::ToolPermission { .. }) { PERMISSION_SOCK_WAIT } else { ESCALATION_SOCK_WAIT };
+    let _ = stream.set_read_timeout(Some(wait));
     let msg = Message::Escalate { tab, subject };
     writeln!(stream, "{}", serde_json::to_string(&msg).ok()?).ok()?;
     let mut reply = String::new();
@@ -1292,7 +1297,7 @@ mod tests {
         let (shared, mut worker, mut captain) = (read(&shared_file), read(&worker_file), read(&captain_file));
         let guard = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
         let question = serde_json::json!({ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate question", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
-        let permission = serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate permission", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] }]);
+        let permission = serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate permission", "timeout": 86_400 }] }]);
         assert_eq!(worker["hooks"]["PreToolUse"], serde_json::json!([guard, question]));
         assert_eq!(worker["hooks"]["PermissionRequest"], permission);
         assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
