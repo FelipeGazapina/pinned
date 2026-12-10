@@ -3670,7 +3670,7 @@ function renderDrawer() {
   if (tab && tab.el.hidden !== !visible.includes(null) && guiOn()) {
     tab.el.hidden = !visible.includes(null);
     if (!tab.el.hidden) refit(tab);
-  } else if (tab && group && visible.includes(null) && outgrown(tab)) refit(tab);
+  } else if (tab && group && visible.includes(null) && (outgrown(tab) || tab.sent === null)) refit(tab);
   for (const s of visible) {
     if (!s) continue;
     s.fit.fit();

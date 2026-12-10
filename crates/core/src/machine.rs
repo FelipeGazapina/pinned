@@ -4059,7 +4059,7 @@ impl Machine {
             std::thread::sleep(RESIZED_TABS_GAP);
             let Some(machine) = me.upgrade() else { return };
             let mut resized = machine.resized.lock().unwrap();
-            if *resized != Some(true) {
+            if machine.quitting.load(Ordering::Relaxed) || *resized != Some(true) {
                 *resized = None;
                 return;
             }
