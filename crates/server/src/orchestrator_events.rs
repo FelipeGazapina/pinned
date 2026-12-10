@@ -1,6 +1,6 @@
 //! Delivers the events that wake the global Orchestrator, stored in `orchestrator_events`, to the
 //! machine that hosts it. With no host online an event waits. A delivered event is done once the
-//! host's tabs show its turn ended: the Orchestrator's tab no longer names its key as `woken`.
+//! host's tabs show its turn ended: no tab names its key in `woken` or `wakes`.
 
 use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
@@ -126,8 +126,8 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
     }
 }
 
-/// Marks done each event delivered to `machine` whose tab in `tabs` no longer names it as `woken`,
-/// and delivers what waits behind it. Called with each tab list of a machine that has the global
+/// Marks done each event delivered to `machine` that no tab in `tabs` names any more, and delivers
+/// what waits behind it. Called with each tab list of a machine that has the global
 /// Orchestrator's tab open.
 pub async fn tabs_changed(hub: Arc<Hub>, account: Arc<Account>, machine: MachineId, tabs: Vec<TabView>) {
     if settle(&hub, &account, &machine, &tabs).await {
@@ -159,8 +159,13 @@ async fn report_to_older_app(hub: &Hub, account: &Account, machine: &str, id: Uu
     true
 }
 
-/// Marks done each event delivered to `machine` whose tab in `tabs` no longer names it: whether any was.
+/// Marks done each event delivered to `machine` that no tab in `tabs` names, once `tabs` holds the
+/// global Orchestrator's tab: whether any was. A restart gives that tab a new id, so the event's own
+/// tab may be gone.
 async fn settle(hub: &Hub, account: &Account, machine: &str, tabs: &[TabView]) -> bool {
+    if !tabs.iter().any(|t| t.orchestrator_global) {
+        return false;
+    }
     let delivered = match hub.db.delivered_orchestrator_events(account.id, machine).await {
         Ok(delivered) => delivered,
         Err(e) => {
@@ -170,8 +175,8 @@ async fn settle(hub: &Hub, account: &Account, machine: &str, tabs: &[TabView]) -
     };
     let mut done = false;
     for event in delivered {
-        let ended = tabs.iter().any(|t| Some(&t.id) == event.tab.as_ref() && t.woken.as_deref() != Some(&event.key));
-        if !ended {
+        let named = tabs.iter().any(|t| t.woken.as_deref() == Some(&event.key) || t.wakes.contains(&event.key));
+        if named {
             continue;
         }
         match hub.db.done_orchestrator_event(account.id, event.id).await {

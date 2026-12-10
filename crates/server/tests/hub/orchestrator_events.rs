@@ -310,6 +310,43 @@ fn an_event_whose_turn_runs_long_is_delivered_again_typed_once_and_ends_done_not
 }
 
 #[test]
+fn a_queued_wake_stays_delivered_and_a_restarted_host_settles_the_wake_its_restart_cut() {
+    let hub = TestHub::start("orch_wake_restart");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "mini", "linux").unwrap();
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let orchestrator = |id: &str, extra: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/g", "bypass": true, "running": true, "status": "working", "title": null, "message": null, "resume_at": null, "opened": 1, "orchestrator_global": true });
+        tab.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tab
+    };
+    let host = |tabs: Vec<Value>| {
+        RawMachine::start_with(&hub.url, &machine_token, vec![json!({ "kind": "tabs", "tabs": tabs })], |call| match call["cmd"].as_str().unwrap() {
+            "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+            "orchestrator_wake" => RawReply::Ok(json!({ "outcome": "na_fila", "tab": "tab-a-1", "position": 1 })),
+            cmd => RawReply::Err(format!("not this test's: {cmd}")),
+        })
+    };
+    let row = || hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:1")).unwrap().map(|e| (e.state, e.tries));
+
+    // The user's own turn runs in the Orchestrator's tab, and the wake's line waits in its queue.
+    let first = host(vec![orchestrator("tab-a-1", json!({ "wakes": ["report:1"] }))]);
+    client.wait("mini's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs");
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &json!({ "kind": "report", "report": { "project": "site", "path": "/w/site", "tab": "t", "text": "Done." } }))).unwrap());
+    hub.runtime.block_on(deliver(hub.hub().clone(), account.clone()));
+    assert_eq!(row(), Some(("delivered".to_owned(), 1)), "a wake still queued is not done");
+
+    // The app restarts: the Orchestrator comes back in a tab of a new id, and nothing names the wake.
+    drop(first);
+    client.wait_machines(&[("mini", false)]);
+    let _second = host(vec![orchestrator("tab-b-1", json!({}))]);
+    wait_for("the wake its restart cut done", || row() == Some(("done".to_owned(), 1)));
+}
+
+#[test]
 fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
     let hub = TestHub::start("orch_wake_old");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
