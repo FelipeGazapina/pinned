@@ -677,6 +677,34 @@ fn a_review_reaches_the_online_hosts_orchestrator_as_one_line() {
 }
 
 #[test]
+fn a_woken_orchestrators_remind_me_is_saved_on_the_hub_and_its_activity_says_alone() {
+    let hub = TestHub::start("orch_woken_remind");
+    let (token, _) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let failed = pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
+    let key = vps.ask(failed).unwrap()["key"].as_str().unwrap().to_owned();
+    wait_for("the Orchestrator woken by the failure", || node.machine.tabs().into_iter().any(|t| t.orchestrator_global && t.woken.as_deref() == Some(key.as_str())));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    client.wait("the woken tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global.id.as_str() && t["woken"] == key.as_str()));
+
+    let answer = ask_socket(&dir, &json!({ "kind": "remind", "message": "Check CI again", "when": { "in-minutes": 30 }, "tab": global.id }));
+    assert!(answer["Ok"].as_str().is_some_and(|a| a.starts_with("Reminder ") && a.contains("The hub keeps it")), "{answer}");
+    let rows = client.hub(json!({ "cmd": "agent_audit" })).unwrap();
+    let row = rows.as_array().unwrap().iter().find(|r| r["tab"] == global.id.as_str() && r["action"] == "save_schedule").unwrap_or_else(|| panic!("{rows}"));
+    assert_eq!(row["outcome"], "done", "{row}");
+    let detail = row["detail"].as_str().unwrap();
+    let alone = format!("alone · {key} · {} · saved \"Check CI again\"; next: ", pinned_core::reminders::HUB_REASON);
+    assert!(detail.starts_with(&alone), "{detail}");
+}
+
+#[test]
 fn an_older_host_leaves_a_pull_requests_news_waiting() {
     let hub = TestHub::start("orch_pr_old");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();

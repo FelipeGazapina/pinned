@@ -7185,7 +7185,7 @@ impl Machine {
             Err(e) => return Some(Err(e)),
         };
         let task = reminders::orchestrator_task(tab, message, due.with_timezone(&chrono::Utc));
-        let act = surface::AgentAct { tab: tab.to_owned(), action: "save_schedule".into(), args: json!({ "task": task }), request_id: None, machine: None, reason: None };
+        let act = surface::AgentAct { tab: tab.to_owned(), action: "save_schedule".into(), args: json!({ "task": task }), request_id: None, machine: None, reason: Some(reminders::HUB_REASON.into()) };
         let answer = match self.call_hub(HubCall::Act { act }) {
             Err(e) if Self::why_no_hub(&e).is_some() => return None,
             Err(e) => return Some(Err(e)),
@@ -11199,7 +11199,7 @@ pub(crate) mod tests {
         let seen = saved.clone();
         m.set_hub(Arc::new(move |call| match call {
             HubCall::Act { act } => {
-                seen.lock().unwrap().push(json!({ "tab": act.tab, "action": act.action, "args": act.args }));
+                seen.lock().unwrap().push(json!({ "tab": act.tab, "action": act.action, "args": act.args, "reason": act.reason }));
                 Ok(json!({ "outcome": "done", "result": { "task": { "id": "7f1c" }, "next": [] } }))
             }
             _ => Err("not this test's".into()),
@@ -11216,7 +11216,7 @@ pub(crate) mod tests {
             "created_by": { "kind": "agent", "role": "global_orchestrator", "machine": "", "tab": go, "session_title": "" },
             "created_at": 0, "updated_at": 0, "next_at": null, "last_run": null
         });
-        assert_eq!(*saved.lock().unwrap(), [json!({ "tab": go, "action": "save_schedule", "args": { "task": task } })]);
+        assert_eq!(*saved.lock().unwrap(), [json!({ "tab": go, "action": "save_schedule", "args": { "task": task }, "reason": "it set itself a reminder to check back (remind_me)" })]);
 
         assert_eq!(remind(&captain), Ok("Reminder #1 set locally.".into()), "a Captain's reminder stays local");
         let message = |tab: &str| json!({ "kind": "remind", "message": "Check the deploy", "when": { "at": at }, "tab": tab });
