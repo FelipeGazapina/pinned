@@ -72,14 +72,14 @@ function thread(view, items = [], { confirm = true, refuse = null } = {}) {
 
 test("a thread may go on on any signed-in account, and the global Orchestrator only on its own provider", () => {
   assert.deepEqual(Array.from(thread({ account: "claude" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"]);
-  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", role: "orchestrator" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "a Captain's chat with a conversation");
-  assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity", "claude"]);
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", holds_conversation: true, role: "orchestrator" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "a Captain's chat with a conversation");
+  assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1", holds_conversation: true }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity", "claude"]);
   assert.deepEqual(Array.from(thread({ account: "claude", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"], "the Orchestrator runs on Claude Code");
   assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"]);
 });
 
 test("a Captain's pick of Antigravity asks first, then starts a new session there told the conversation", async () => {
-  const { run, sent, asked, state, settled } = thread({ account: "claude", session: "s1", role: "orchestrator" });
+  const { run, sent, asked, state, settled } = thread({ account: "claude", session: "s1", holds_conversation: true, role: "orchestrator" });
   run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
   await settled();
   assert.deepEqual(asked, [{
@@ -92,7 +92,7 @@ test("a Captain's pick of Antigravity asks first, then starts a new session ther
 });
 
 test("the pick back to Claude Code asks the same, and a pick the user declines sends nothing", async () => {
-  const back = thread({ account: "antigravity", session: "s1" });
+  const back = thread({ account: "antigravity", session: "s1", holds_conversation: true });
   back.run(`pickModel(tab, accountOf("mac", "claude").models[0], accountOf("mac", "claude"))`);
   await back.settled();
   assert.deepEqual(back.asked[0], {
@@ -102,7 +102,7 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
   });
   assert.deepEqual(back.sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude", new_conversation: true }]);
 
-  const declined = thread({ account: "claude", session: "s1" }, [], { confirm: false });
+  const declined = thread({ account: "claude", session: "s1", holds_conversation: true }, [], { confirm: false });
   declined.run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
   await declined.settled();
   assert.equal(declined.asked.length, 1);
@@ -110,7 +110,7 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
 });
 
 test("a conversation that ended asks first too, and Move to offers it no account of another provider", async () => {
-  const { run, sent, asked, settled } = thread({ account: "claude", running: false, conversation: "s1" });
+  const { run, sent, asked, settled } = thread({ account: "claude", running: false, conversation: "s1", holds_conversation: true });
   assert.deepEqual(Array.from(run("switchTargets(tab).map((a) => a.id)")), []);
   assert.deepEqual(Array.from(run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"]);
   run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
@@ -122,9 +122,20 @@ test("a conversation that ended asks first too, and Move to offers it no account
   assert.deepEqual(Array.from(fresh.run("switchTargets(tab).map((a) => a.id)")), ["antigravity"], "a thread that never held one starts on any provider");
 });
 
+test("a thread whose machine says it holds no conversation, as one a fresh start left, moves to another provider without asking", async () => {
+  for (const view of [{ running: false, conversation: "s0" }]) {
+    const { run, sent, asked, settled } = thread({ account: "claude", ...view });
+    assert.deepEqual(Array.from(run("switchTargets(tab).map((a) => a.id)")), ["antigravity"]);
+    run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+    await settled();
+    assert.deepEqual(asked, []);
+    assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity" }]);
+  }
+});
+
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {
   const refusal = "claude is working in this tab. Switch accounts when the turn ends.";
-  const { run, sent, notes, settled } = thread({ account: "claude", session: "s1" }, [], { refuse: refusal });
+  const { run, sent, notes, settled } = thread({ account: "claude", session: "s1", holds_conversation: true }, [], { refuse: refusal });
   run(`phaseOf = () => "working"; pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
   await settled();
   assert.equal(sent.length, 1, "not held for the turn's end");

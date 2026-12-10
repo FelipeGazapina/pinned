@@ -765,6 +765,7 @@ mod tests {
             updated: None,
             session: None,
             conversation: Some(None),
+            holds_conversation: false,
             interrupted: false,
             cut_by_sleep: None,
             stats: None,

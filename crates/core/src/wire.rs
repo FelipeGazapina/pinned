@@ -132,6 +132,11 @@ pub struct TabView {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::reviewer::present")]
     #[schemars(with = "Option<String>")]
     pub conversation: Option<Option<String>>,
+    /// The tab holds a conversation that a move to an account of another provider tells the new
+    /// session there, with the user's consent: the one that runs unless `/clear` left it, the one
+    /// that ended, or a finished headless child's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_conversation: bool,
     /// A turn was running when pinned quit, so the tab has work left to continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -2279,6 +2284,7 @@ mod tests {
             updated: Some(1792400000),
             session: Some("s1".into()),
             conversation: Some(Some("s1".into())),
+            holds_conversation: true,
             interrupted: false,
             cut_by_sleep: None,
             stats: Some(ThreadStats { active_ms: Some(4_320_000), cost_usd: Some(3.42) }),
@@ -2693,7 +2699,7 @@ mod tests {
             json!({ "kind": "tabs", "tabs": [{
                 "id": "tab-3", "cwd": "/repo", "account": "work", "program": "agent", "bypass": false, "running": true, "alive": true, "status": "needs-input",
                 "title": "Fix the build", "message": "Claude needs your permission to use Bash",
-                "resume_at": null, "connector": "c1", "subject": { "issue": "uuid" }, "opened": 3, "updated": 1792400000, "session": "s1", "conversation": "s1",
+                "resume_at": null, "connector": "c1", "subject": { "issue": "uuid" }, "opened": 3, "updated": 1792400000, "session": "s1", "conversation": "s1", "holds_conversation": true,
                 "stats": { "active_ms": 4320000, "cost_usd": 3.42 },
                 "branch": "felipe/forms", "pr": { "number": 92, "url": "https://github.com/o/site/pull/92" }, "last_message_at": 1794226200,
                 "prompt_title": "Fix the build",
