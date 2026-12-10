@@ -18,6 +18,11 @@ use std::sync::{Arc, Mutex};
 pub const ROLE: &str = "global-orchestrator";
 /// The tab's folder, under the home folder.
 pub const FOLDER: [&str; 2] = [".pinned", "orquestrador"];
+
+/// The tab's folder in `home`.
+pub fn folder(home: &Path) -> PathBuf {
+    home.join(FOLDER[0]).join(FOLDER[1])
+}
 pub const DEFAULT_NAME: &str = "Orchestrator";
 /// The tools of `agy`'s own it keeps on Antigravity, under Claude Code's names. One that pinned
 /// gives no such name never reaches the guard hook, which matches the names, so it stays off.

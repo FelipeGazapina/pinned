@@ -204,6 +204,8 @@ pub struct Start {
     /// Whose `projects` folder the transcript goes to.
     pub keeps: PathBuf,
     pub cwd: PathBuf,
+    /// The folders besides `cwd` that the pictures a prompt names may come from.
+    pub folders: Vec<PathBuf>,
     pub trust: Trust,
     pub settings: Settings,
     pub kit: Kit,
@@ -223,6 +225,8 @@ pub struct Session {
     profile: Profile,
     keeps: PathBuf,
     cwd: PathBuf,
+    /// The folders the pictures a prompt names may come from: `cwd` and those pinned gives.
+    folders: Vec<PathBuf>,
     trust: Trust,
     settings: Arc<Settings>,
     kit: Kit,
@@ -275,7 +279,7 @@ pub struct Session {
 impl Session {
     /// Opens the conversation `start` names, or a new one.
     pub fn open(agent: Agent, start: Start, front: Front, events: Sender<Event>) -> Result<Session, String> {
-        let Start { profile, keeps, cwd, trust, settings, kit, mode, bypass, name, resume, model, effort } = start;
+        let Start { profile, keeps, cwd, folders, trust, settings, kit, mode, bypass, name, resume, model, effort } = start;
         let params = |session: Option<&str>| {
             let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system() } } } });
             if let Some(session) = session {
@@ -359,6 +363,7 @@ impl Session {
             over: None,
             profile,
             keeps,
+            folders: std::iter::once(cwd.clone()).chain(folders).collect(),
             cwd,
             trust,
             kit,
@@ -538,7 +543,7 @@ impl Session {
             },
             None => text,
         };
-        let prompt = Prompt::read(text, &self.kit);
+        let prompt = Prompt::read(text, &self.kit, &self.folders);
         self.turn = Some(Turn { awaits_hooks: true, ..Turn::new() });
         let typed = json!({ "prompt": prompt.typed });
         self.hook("UserPromptSubmit", typed, Some(Step::Prompt(prompt)));
@@ -546,7 +551,7 @@ impl Session {
 
     /// Sends what the user typed while the agent works.
     fn steer(&mut self, Typed { at: typed, text, logged }: Typed) {
-        let prompt = Prompt::read(text, &self.kit);
+        let prompt = Prompt::read(text, &self.kit, &self.folders);
         self.send(prompt.blocks(&[]), Sent::Words { typed, prompt, at: Instant::now(), logged });
     }
 
@@ -1557,6 +1562,7 @@ mod tests {
                     profile: Profile { home: cwd.clone() },
                     keeps: cwd.clone(),
                     cwd,
+                    folders: flags.dirs,
                     mode: flags.mode.unwrap_or_default(),
                     bypass: flags.bypass,
                     name: None,
@@ -2421,6 +2427,30 @@ mod tests {
         assert!(!agy.dir.path().join("perm_called").exists(), "PreToolUse ask must go straight to human");
         agy.types("1");
         assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    /// A picture a prompt names goes along from the session's own folder and those pinned names with
+    /// `--add-dir`, by the guard's rules. Any other file, through a link too, is never read: its path
+    /// stays text, as an injected report's would.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_takes_pictures_only_from_the_folders_the_session_reaches() {
+        let (uploads, mac) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (pasted, statement, link) = (uploads.path().join("shot.png"), mac.path().join("statement.png"), uploads.path().join("link.png"));
+        std::fs::write(&pasted, b"hi").unwrap();
+        std::fs::write(&statement, b"secret").unwrap();
+        std::os::unix::fs::symlink(&statement, &link).unwrap();
+        let mut agy = Played::new(&["--add-dir", uploads.path().to_str().unwrap()]);
+        let own = agy.dir.path().join("own.png");
+        std::fs::write(&own, b"ok").unwrap();
+
+        agy.pastes(&format!("check {} {} {} {}", statement.display(), link.display(), pasted.display(), own.display()));
+        let prompt = agy.hears("session/prompt");
+        assert_eq!(text(&prompt), format!("check {} {} [Image #1] [Image #2]", statement.display(), link.display()));
+        let images: Vec<&Value> = prompt["params"]["prompt"].as_array().unwrap().iter().filter(|b| b["type"] == "image").map(|b| &b["data"]).collect();
+        assert_eq!(images, [&json!("aGk="), &json!("b2s=")], "only the pasted picture and the session's own");
         agy.ends(&prompt);
         agy.leaves();
     }

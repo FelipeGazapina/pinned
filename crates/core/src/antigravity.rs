@@ -111,12 +111,13 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Resul
         read_keys(events.clone());
         (Front::Terminal(Screen::new(Box::new(std::io::stdout()), tty::size().unwrap_or((80, 24)))), Some(raw))
     };
+    let orchestrator = crate::global_orchestrator::folder(&crate::machine::home());
     let trust = match &mut front {
-        Front::Terminal(screen) => match Trust::ask(&profile.home, &cwd, screen, &inbox) {
+        Front::Terminal(screen) => match Trust::ask(&profile.home, &cwd, &orchestrator, screen, &inbox) {
             Some(trust) => trust,
             None => return Ok(0),
         },
-        Front::Print(_) => Trust::read(&profile.home, &cwd),
+        Front::Print(_) => Trust::read(&profile.home, &cwd, &orchestrator),
     };
     trust.admits(&cwd)?;
     let kit = Kit::read(&profile.home, &cwd, &trust.servers, flags);
@@ -128,6 +129,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Resul
         keeps: ephemeral.as_ref().map_or_else(|| profile.home.clone(), |dir| dir.path().to_owned()),
         profile,
         cwd,
+        folders: flags.dirs.clone(),
         trust,
         settings,
         kit,

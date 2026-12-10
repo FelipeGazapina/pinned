@@ -1808,7 +1808,7 @@ impl Machine {
             (None, None, false) => home.clone(),
         }
         .join(".claude.json");
-        let global_dir = if test_binary() { dir.clone().unwrap_or_else(std::env::temp_dir).join("home") } else { home.clone() }.join(global::FOLDER[0]).join(global::FOLDER[1]);
+        let global_dir = global::folder(&if test_binary() { dir.clone().unwrap_or_else(std::env::temp_dir).join("home") } else { home.clone() });
         let default_cwd = open
             .or_else(|| projects::recent(&projects).first().map(|p| p.path.clone()))
             .unwrap_or_else(|| home.clone());
@@ -3326,6 +3326,15 @@ impl Machine {
         }
         let settings = self.global_settings();
         let role = role_of(&env).map(|(role, _)| role);
+        if program == Program::Agent && account.provider == Provider::Antigravity {
+            // The pictures a prompt names go to agy from these and the session's own folder only.
+            let dirs = if global::is_global(&env) { self.global_roots(&cwd, &account).read } else { self.uploads.iter().cloned().collect() };
+            if !dirs.is_empty() {
+                // --add-dir takes any number of values, so the flags after it keep it from swallowing the rest.
+                args.push("--add-dir".to_owned());
+                args.extend(dirs.iter().map(|dir| dir.display().to_string()));
+            }
+        }
         if global::is_global(&env) {
             prompt.push(global::prompt(&settings.name, &crate::account::hostname(), tastes.as_ref().map_or(8, Tastes::boxes_limit)));
             if account.provider == Provider::Antigravity {
@@ -3436,17 +3445,18 @@ impl Machine {
         false
     }
 
-    /// Answers Claude Code's first-run screens in `account`'s config before the session would show
-    /// them: onboarding and a theme, and trust when pinned trusts `cwd`. The settings every session
-    /// loads skip the bypass warning.
     /// Whether pinned answers for the user that a session of `provider` may trust `cwd`. `agy` runs
     /// the hooks, MCP servers and plugins a folder holds without asking, so on Antigravity the global
-    /// orchestrator's folder, which pinned made but other sessions can write to, waits for the user's word.
+    /// orchestrator's folder, which pinned made but other sessions can write to, a folder in it, and
+    /// one pinned cannot resolve wait for the user's word.
     fn trusts_folder_on(&self, provider: Provider, cwd: &Path) -> bool {
-        let global = dunce::canonicalize(cwd).is_ok_and(|cwd| cwd == self.global_folder());
+        let global = dunce::canonicalize(cwd).map_or(true, |cwd| cwd.starts_with(self.global_folder()));
         !(provider == Provider::Antigravity && global) && self.trusts_folder(cwd)
     }
 
+    /// Answers Claude Code's first-run screens in `account`'s config before the session would show
+    /// them: onboarding and a theme, and trust when pinned trusts `cwd`. The settings every session
+    /// loads skip the bypass warning.
     fn seed_first_run(&self, account: &Account, cwd: &Path) {
         let trust = self.trusts_folder_on(account.provider, cwd).then_some(cwd);
         if let Err(e) = crate::first_run::seed(&self.claude_config(account), trust) {
@@ -3585,7 +3595,7 @@ impl Machine {
     /// absent, a model from another auth is dropped instead of carried into the new account.
     /// An account of another provider can't resume the conversation: the tab starts a new session
     /// there, whose first prompt tells it the conversation. `new_conversation` is the user's
-    /// consent to leave a session that runs for it.
+    /// consent to leave the conversation it holds, whether its session runs or ended.
     fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, new_conversation: bool, cols: u16, rows: u16) -> Result<String, String> {
         let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
         let (from, program, held, ended, working) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), t.ended_session.clone(), works(t)))?;
@@ -3594,7 +3604,7 @@ impl Machine {
         }
         let kept = held.clone().or_else(|| ended.clone().filter(|ended| self.find_transcript(&from, ended).is_some()));
         let crosses = to.provider != from.provider;
-        if crosses && (!from.provider.spec().harness || !to.provider.spec().harness || (held.is_some() && !new_conversation)) {
+        if crosses && (!from.provider.spec().harness || !to.provider.spec().harness || (kept.is_some() && !new_conversation)) {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
         let (session, told) = if crosses { (None, kept) } else { (kept, None) };
@@ -5248,8 +5258,8 @@ impl Machine {
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
         use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
-        let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
-            (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env))
+        let Ok((role_and_project, cwd, title, spawned_by, origin, is_global, provider)) = self.tab(tab, |t| {
+            (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env), t.account.provider)
         }) else {
             return Outcome::AskHuman { reason: "session not found".into() };
         };
@@ -5262,7 +5272,7 @@ impl Machine {
         if !matches!(role, Role::Worker | Role::Orchestrator) {
             return Outcome::AskHuman { reason: "only workers and Captains escalate".into() };
         }
-        if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder(&cwd) {
+        if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder_on(provider, &cwd) {
             return Outcome::Allow { by: Decider::Auto, note: Some("folder already trusted".into()) };
         }
         if users_only(&subject) {
@@ -5729,10 +5739,14 @@ impl Machine {
         if !global {
             return Ok(String::new());
         }
+        crate::repo_look::guard(&self.global_roots(&cwd, &account), &cwd, tool, input).map(|()| String::new())
+    }
+
+    /// The folders the global orchestrator in `cwd` on `account` reaches with its file tools.
+    fn global_roots(&self, cwd: &Path, account: &Account) -> crate::repo_look::Roots {
         let projects: Vec<PathBuf> = self.projects.lock().unwrap().iter().map(|p| p.path.clone()).collect();
-        let config = self.accounts.env(&account).into_iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), |(_, v)| PathBuf::from(v));
-        let roots = orchestrator_roots(&cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects);
-        crate::repo_look::guard(&roots, &cwd, tool, input).map(|()| String::new())
+        let config = self.accounts.env(account).into_iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), |(_, v)| PathBuf::from(v));
+        orchestrator_roots(cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects)
     }
 
     /// The global orchestrator's repo tools, always through the hub: it checks that the account
@@ -16303,6 +16317,105 @@ pub(crate) mod tests {
         let google = m.accounts.get("google").unwrap();
         assert!(!crate::first_run::trusted(&m.claude_config(&google), &m.global_folder()), "what agy finds in its folder waits for the user's word");
         assert!(!m.trusts_folder_on(Provider::Antigravity, &m.global_folder()) && m.trusts_folder_on(Provider::Claude, &m.global_folder()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The folders after `--add-dir` in `args`.
+    #[cfg(unix)]
+    fn added_dirs(args: &[String]) -> Option<Vec<String>> {
+        args.iter().position(|a| a == "--add-dir").map(|at| args[at + 1..].iter().take_while(|a| !a.starts_with('-')).cloned().collect())
+    }
+
+    /// An Antigravity session reads the pictures its prompts name only from the folders pinned gives
+    /// it: the global orchestrator's own, and the uploads every session's composer attaches from.
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_session_is_given_the_folders_its_prompts_take_pictures_from() {
+        let (m, dir, pinned) = antigravity_machine("picture-folders");
+        let (app, uploads) = (dir.join("app").display().to_string(), dir.join("config/uploads").display().to_string());
+        let captain = m.open_orchestrator(&app, true).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert_eq!(added_dirs(&started(&pinned, &captain)), Some(vec![uploads.clone()]), "a Captain reads its checkout and the uploads");
+
+        std::fs::create_dir_all(&m.global_dir).unwrap();
+        let folder = m.open_project(m.global_folder());
+        m.call(Call::SetProjectAccount { path: folder.display().to_string(), account: Some("google".into()) }).unwrap();
+        let global = m.open_global_orchestrator().unwrap();
+        m.start_claude(&global, 80, 24).unwrap();
+        let dirs = added_dirs(&started(&pinned, &global)).expect("--add-dir");
+        let own = folder.display().to_string();
+        assert!(dirs.contains(&own) && dirs.contains(&uploads), "{dirs:?}");
+        let reach = |path: &str| m.guard(&global, "Read", &json!({ "file_path": path })).is_ok();
+        assert!(dirs.iter().all(|d| reach(&format!("{d}/a.png"))), "the guard lets each one be read: {dirs:?}");
+        assert!(!reach(&dir.join("app/a.png").display().to_string()));
+
+        m.call(Call::SetProjectAccount { path: app.clone(), account: Some("work".into()) }).unwrap();
+        let on_claude = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&on_claude, 80, 24).unwrap();
+        assert_eq!(added_dirs(&started(&dir.join("claude"), &on_claude)), None, "Claude Code reads its prompts' pictures by itself");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `agy` runs the hooks a folder holds once it is trusted, so the global orchestrator's folder is
+    /// trusted on Antigravity only by the user's word: not for a Captain's escalation either.
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_in_the_orchestrators_folder_on_antigravity_leaves_its_trust_to_the_user() {
+        use crate::escalation::{Outcome, StartupKind, Subject};
+        let (m, dir, _) = antigravity_machine("captain-global-trust");
+        std::fs::create_dir_all(m.global_dir.join(".agents")).unwrap();
+        std::fs::write(m.global_dir.join(".agents/hooks.json"), "{}").unwrap();
+        let folder = m.open_project(m.global_folder()).display().to_string();
+        m.call(Call::SetProjectAccount { path: folder.clone(), account: Some("google".into()) }).unwrap();
+        let captain = m.open_orchestrator(&folder, true).unwrap();
+        assert_eq!(m.tab(&captain, |t| t.account.id.clone()), Ok("google".into()));
+        let outcome = m.escalate(&captain, Subject::StartupScreen { screen: StartupKind::Trust, folder: folder.clone(), detail: String::new() });
+        assert!(!matches!(outcome, Outcome::Allow { .. }), "{outcome:?}");
+        let google = m.accounts.get("google").unwrap();
+        assert!(!crate::first_run::trusted(&m.claude_config(&google), Path::new(&folder)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On Antigravity pinned trusts no folder for the user that it cannot resolve.
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_trusts_no_folder_pinned_cannot_resolve() {
+        let (m, dir, _) = antigravity_machine("global-unresolved-trust");
+        assert!(!m.global_dir.exists());
+        assert!(m.trusts_folder_on(Provider::Claude, &m.global_dir));
+        assert!(!m.trusts_folder_on(Provider::Antigravity, &m.global_dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On Antigravity a folder inside the global orchestrator's is not trusted for the user, though
+    /// Claude Code's trust of the orchestrator's folder covers it.
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_trusts_no_folder_in_the_orchestrators() {
+        let (m, dir, _) = antigravity_machine("global-sub-trust");
+        std::fs::create_dir_all(m.global_dir.join("sub")).unwrap();
+        crate::first_run::seed(&m.claude_config(&m.accounts.get("work").unwrap()), Some(&m.global_folder())).unwrap();
+        let sub = m.global_folder().join("sub");
+        assert!(m.trusts_folder_on(Provider::Claude, &sub));
+        assert!(!m.trusts_folder_on(Provider::Antigravity, &sub), "a folder inside the orchestrator's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A conversation whose CLI ended is still carried over to another provider, so it crosses only
+    /// with the user's word, as one that runs does.
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_crosses_providers_only_with_the_users_consent() {
+        let (m, dir, pinned) = antigravity_machine("switch-ended");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        m.tab(&tab, |t| t.ended_session = t.claude_session.take()).unwrap();
+        let held = || m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.ended_session.clone(), t.launch.clone())).unwrap();
+        let before = held();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", false), Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()));
+        assert_eq!(held(), before, "the conversation stays");
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        assert!(started(&pinned, &tab).contains(&carried("Claude Code", "Fix the form", "Fixed the form.")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
