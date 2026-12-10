@@ -279,6 +279,15 @@ fn delivered_ago(runtime: &tokio::runtime::Runtime, url: &str, id: Uuid, secs: i
     });
 }
 
+/// Moves the creation time of `id` back `secs`, as if the event had waited that long.
+fn created_ago(runtime: &tokio::runtime::Runtime, url: &str, id: Uuid, secs: i64) {
+    runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.execute("update orchestrator_events set created_at = now() - make_interval(secs => $2::bigint) where id = $1", &[&id, &secs]).await.unwrap();
+    });
+}
+
 #[test]
 fn an_event_whose_turn_runs_long_is_delivered_again_typed_once_and_ends_done_not_failed() {
     let hub = TestHub::start("orch_wake_long");
@@ -1147,4 +1156,173 @@ fn a_remote_send_to_captain_outside_a_woken_turn_runs_without_a_reason() {
     assert_eq!(sent, json!({ "outcome": "entregue", "tab": "tab-cap" }));
     assert_eq!(s.target.calls("enqueue"), 1);
     assert_eq!(s.activity(), Vec::<[String; 4]>::new());
+}
+
+#[test]
+fn a_waiting_event_past_24h_expires_and_passes_with_no_host_stop_polling_machines() {
+    let hub = TestHub::start("orch_no_host_expire");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (mac, machine_token) = account::register_machine(&hub.url, &token, "mac", "linux").unwrap();
+    let machine = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": false })),
+        cmd => RawReply::Err(format!("not this test's: {cmd}")),
+    });
+    client.wait_machines(&[("mac", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+
+    let old_report = serde_json::to_value(WakeEvent::Report { report: captain_report(&mac.id, "/w/site", "tab-1a-3") }).unwrap();
+    let old_news = json!({ "kind": "pull_request", "news": { "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] } } });
+    let fresh_report = serde_json::to_value(WakeEvent::Report { report: captain_report(&mac.id, "/w/site", "tab-1a-3") }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:old", "report", &old_report)).unwrap());
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "ci:old", "pull_request", &old_news)).unwrap());
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:fresh", "report", &fresh_report)).unwrap());
+    let old_report_id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:old")).unwrap().unwrap().id;
+    let old_ci_id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "ci:old")).unwrap().unwrap().id;
+    let fresh_id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:fresh")).unwrap().unwrap().id;
+    created_ago(&hub.runtime, &url, old_report_id, 25 * 3600);
+    created_ago(&hub.runtime, &url, old_ci_id, 25 * 3600);
+
+    for _ in 0..5 {
+        hub.runtime.block_on(pass(hub.hub())).unwrap();
+    }
+
+    assert_eq!(stored(&hub.runtime, &url, old_report_id), Some(("failed".to_owned(), 0)), "an event older than 24h expires to failed");
+    assert_eq!(stored(&hub.runtime, &url, old_ci_id), Some(("failed".to_owned(), 0)), "a PR event older than 24h expires to failed");
+    assert_eq!(stored(&hub.runtime, &url, fresh_id), Some(("waiting".to_owned(), 0)), "a fresh event keeps waiting");
+    assert_eq!(machine.calls("orchestrator_wake"), 0, "no event is offered without a host");
+    assert_eq!(machine.calls("global_orchestrator_settings"), 1, "subsequent passes stop polling machines while there is no host");
+
+    let rows = client.hub(json!({ "cmd": "agent_audit" })).unwrap();
+    let field = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_owned();
+    let mut shown: Vec<[String; 6]> = rows.as_array().unwrap().iter().map(|r| ["machine_name", "tab", "role", "action", "outcome", "detail"].map(|name| field(r, name))).collect();
+    shown.sort();
+    let expired = "the global Orchestrator never took it: it expired after 24 hours waiting";
+    assert_eq!(
+        shown,
+        [
+            ["", "", "global_orchestrator", "wake_orchestrator", "failed", expired].map(str::to_owned),
+            ["mac", "tab-1a-3", "captain", "report_to_orchestrator", "failed", expired].map(str::to_owned),
+        ],
+        "each expired event is shown once in Agent activity: {rows}"
+    );
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    assert_eq!(client.hub(json!({ "cmd": "agent_audit" })).unwrap().as_array().unwrap().len(), 2, "an expired event is shown once");
+}
+
+#[test]
+fn a_host_chosen_later_gets_only_the_fresh_events_and_never_the_expired_ones() {
+    let hub = TestHub::start("orch_host_later");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node_keeping_input(&dir, creds.clone());
+    wait_for("the node online", || node.online());
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+
+    let make_report = |text: &str| CaptainReport { machine: creds.machine_id.clone(), machine_name: "mini".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: text.into(), answers: vec![] };
+    let old1 = make_report("Old: stale PR #1.");
+    let old2 = make_report("Old: stale PR #2.");
+    let fresh1 = make_report("Fresh: PR #12 is open.");
+    let fresh2 = make_report("Fresh: PR #13 is open.");
+    let put = |key: &str, report: &CaptainReport| {
+        let body = serde_json::to_value(WakeEvent::Report { report: report.clone() }).unwrap();
+        assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, key, "report", &body)).unwrap());
+        hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, key)).unwrap().unwrap().id
+    };
+    let old1_id = put("report:old1", &old1);
+    let fresh1_id = put("report:fresh1", &fresh1);
+    let fresh2_id = put("report:fresh2", &fresh2);
+    created_ago(&hub.runtime, &url, old1_id, 25 * 3600);
+
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    assert_eq!(stored(&hub.runtime, &url, old1_id), Some(("failed".to_owned(), 0)));
+    assert_eq!(stored(&hub.runtime, &url, fresh1_id), Some(("waiting".to_owned(), 0)));
+    assert_eq!(stored(&hub.runtime, &url, fresh2_id), Some(("waiting".to_owned(), 0)));
+    assert!(node.machine.tabs().into_iter().all(|t| !t.orchestrator_global), "no host yet, so nothing opened");
+
+    let old2_id = put("report:old2", &old2);
+    created_ago(&hub.runtime, &url, old2_id, 25 * 3600);
+
+    // Choose this machine as host later: it must skip expired events and type only the fresh ones once each.
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the first fresh event delivered", || delivered().iter().any(|e| e.key == "report:fresh1"));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    let typed = |line: &str| {
+        let as_prompt = launches(&dir, &global.id).lines().filter(|l| *l == line).count();
+        let as_typed = typed_into(&dir, &global.id).matches(line).count();
+        as_prompt + as_typed
+    };
+    wait_for("the first fresh event typed", || typed(&fresh1.line()) == 1);
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    wait_for("the first fresh event done", || stored(&hub.runtime, &url, fresh1_id) == Some(("done".to_owned(), 1)));
+    wait_for("the second fresh event delivered", || delivered().iter().any(|e| e.key == "report:fresh2"));
+    wait_for("the second fresh event typed", || typed(&fresh2.line()) == 1);
+
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(stored(&hub.runtime, &url, old1_id), Some(("failed".to_owned(), 0)));
+    assert_eq!(stored(&hub.runtime, &url, old2_id), Some(("failed".to_owned(), 0)));
+    assert_eq!(typed(&old1.line()), 0, "an expired event never wakes the Orchestrator");
+    assert_eq!(typed(&old2.line()), 0, "an expired event that aged before host selection never wakes the Orchestrator");
+    assert_eq!(typed(&fresh1.line()), 1, "first fresh event typed once");
+    assert_eq!(typed(&fresh2.line()), 1, "second fresh event typed once");
+}
+
+#[test]
+fn two_hosts_deliver_to_neither_until_one_stops_hosting() {
+    let hub = TestHub::start("orch_two_hosts");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir_a = node_dir("mini");
+    let creds_a = pair(&hub.url, &mut client, "mini", &dir_a);
+    let node_a = recording_node(&dir_a, creds_a.clone());
+    wait_for("mini online", || node_a.online());
+    let dir_b = node_dir("studio");
+    let creds_b = pair(&hub.url, &mut client, "studio", &dir_b);
+    let node_b = recording_node(&dir_b, creds_b.clone());
+    wait_for("studio online", || node_b.online());
+    client.call(&creds_a.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    client.call(&creds_b.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let old = CaptainReport { machine: creds_a.machine_id.clone(), machine_name: "mini".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Old: stale PR #1.".into(), answers: vec![] };
+    let fresh = CaptainReport { machine: creds_a.machine_id.clone(), machine_name: "mini".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Fresh: PR #12 is open.".into(), answers: vec![] };
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:old", "report", &serde_json::to_value(WakeEvent::Report { report: old.clone() }).unwrap())).unwrap());
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:fresh", "report", &serde_json::to_value(WakeEvent::Report { report: fresh.clone() }).unwrap())).unwrap());
+    let old_id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:old")).unwrap().unwrap().id;
+    let fresh_id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:fresh")).unwrap().unwrap().id;
+    created_ago(&hub.runtime, &url, old_id, 25 * 3600);
+
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    assert_eq!(stored(&hub.runtime, &url, old_id), Some(("failed".to_owned(), 0)), "expired event fails even with two hosts");
+    assert_eq!(stored(&hub.runtime, &url, fresh_id), Some(("waiting".to_owned(), 0)), "fresh event waits while two machines host");
+    assert!(node_a.machine.tabs().into_iter().all(|t| !t.orchestrator_global), "nothing typed to mini");
+    assert!(node_b.machine.tabs().into_iter().all(|t| !t.orchestrator_global), "nothing typed to studio");
+
+    // One stops hosting: the non-expired event reaches the remaining host once.
+    client.call(&creds_a.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": false } })).unwrap();
+    let delivered_b = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds_b.machine_id)).unwrap();
+    wait_for("the fresh event delivered to studio", || delivered_b().iter().any(|e| e.key == "report:fresh"));
+    let global_b = node_b.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    let typed_b = |line: &str| launches(&dir_b, &global_b.id).lines().filter(|l| *l == line).count();
+    wait_for("the fresh event typed into studio", || typed_b(&fresh.line()) == 1);
+
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(node_a.machine.tabs().into_iter().all(|t| !t.orchestrator_global), "still nothing typed to mini");
+    assert_eq!(typed_b(&old.line()), 0, "the expired event never reached studio");
+    assert_eq!(typed_b(&fresh.line()), 1, "the fresh event reached studio once");
+    assert_eq!(stored(&hub.runtime, &url, old_id), Some(("failed".to_owned(), 0)));
+    assert_eq!(stored(&hub.runtime, &url, fresh_id), Some(("delivered".to_owned(), 1)));
 }
