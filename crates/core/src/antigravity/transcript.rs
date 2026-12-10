@@ -329,7 +329,7 @@ pub fn carried_over(file: &Path, from: &str) -> Option<String> {
 
 /// What a first prompt `carried_over` wrote tells, so a conversation carried there and back is
 /// told once and not inside itself.
-fn carried(text: &str) -> Option<&str> {
+pub fn carried(text: &str) -> Option<&str> {
     let (said, from) = text.strip_prefix(GOES_ON)?.rsplit_once(MOVED_FROM)?;
     from.ends_with(WAIT).then_some(said)
 }
