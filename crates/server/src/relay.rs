@@ -10,7 +10,7 @@ use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
 use pinned_core::agent::Role;
 use pinned_core::escalation::Decider;
-use pinned_core::global_orchestrator::{self as global, Handoff, MachineSnapshot, RelayTo, WakeEvent};
+use pinned_core::global_orchestrator::{self as global, Handoff, MachineSnapshot, PullRequestHappened, PullRequestNews, RelayTo, WakeEvent};
 use pinned_core::link::is_unknown_command;
 use pinned_core::reading;
 use pinned_core::wire::{Call, HubCall, MachineId, ProjectView, TabView};
@@ -105,6 +105,7 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
             if !seat {
                 return Err(format!("tab {tab} on {name} is neither a Capitão nor a worker, so the pull requests it watches don't wake the global orchestrator"));
             }
+            let news = bounded(&tab, news)?;
             let key = news.key();
             let body = serde_json::to_value(WakeEvent::PullRequest { news }).map_err(|e| e.to_string())?;
             let stored = hub.db.put_orchestrator_event(account.id, &key, "pull_request", &body).await?;
@@ -542,6 +543,60 @@ fn the_host<'a>(answers: impl Iterator<Item = (&'a str, &'a str, &'a Result<Valu
     }
 }
 
+/// The most bytes of a pull request's url the hub stores.
+const NEWS_URL_BYTES: usize = 500;
+/// The most bytes of the tab, head, author and submitted_at of a pull request's news.
+const NEWS_ID_BYTES: usize = 200;
+/// The most characters of a review's state, a check's name or a check's run that are kept.
+const NEWS_NAME_CHARS: usize = 500;
+/// The most characters of a review's body that are kept.
+const NEWS_BODY_CHARS: usize = 2000;
+/// The most failed checks one news keeps: the first by name.
+const NEWS_CHECKS: usize = 100;
+
+/// A pull request's news held to sizes no real one reaches, before the hub stores it. The parts
+/// its key is made of are refused when longer, since cutting them could make two news one; the
+/// text the Orchestrator reads is cut.
+fn bounded(tab: &str, mut news: PullRequestNews) -> Result<PullRequestNews, String> {
+    let fits = |what: &str, value: &str, max: usize| match value.len() > max {
+        true => Err(format!("a pull request's {what} is longer than {max} bytes, so the hub does not store it")),
+        false => Ok(()),
+    };
+    let cut = |text: &mut String, max: usize| {
+        if let Some((at, _)) = text.char_indices().nth(max) {
+            text.truncate(at);
+        }
+    };
+    fits("tab", tab, NEWS_ID_BYTES)?;
+    fits("url", &news.url, NEWS_URL_BYTES)?;
+    match &mut news.happened {
+        PullRequestHappened::ChecksFailed { head, checks, runs } => {
+            fits("head", head, NEWS_ID_BYTES)?;
+            // `runs[i]` is the run of `checks[i]`, so a run with no check is nothing.
+            runs.truncate(checks.len());
+            if checks.len() > NEWS_CHECKS {
+                let mut paired: Vec<(String, String)> = checks.drain(..).enumerate().map(|(i, name)| (name, runs.get(i).cloned().unwrap_or_default())).collect();
+                paired.sort();
+                paired.truncate(NEWS_CHECKS);
+                (*checks, *runs) = paired.into_iter().unzip();
+                if runs.iter().all(String::is_empty) {
+                    runs.clear();
+                }
+            }
+            for text in checks.iter_mut().chain(runs.iter_mut()) {
+                cut(text, NEWS_NAME_CHARS);
+            }
+        }
+        PullRequestHappened::Reviewed { author, submitted_at, state, body } => {
+            fits("author", author, NEWS_ID_BYTES)?;
+            fits("submitted_at", submitted_at, NEWS_ID_BYTES)?;
+            cut(state, NEWS_NAME_CHARS);
+            cut(body, NEWS_BODY_CHARS);
+        }
+    }
+    Ok(news)
+}
+
 /// The key a Captain's report is stored under: its request id in the `report:` namespace, so a
 /// machine can never take a key a pull request's news (`ci:`, `review:`) or a reminder will need.
 /// The app already sends `report:<hex>`, which is kept as it is.
@@ -578,6 +633,20 @@ mod tests {
         assert_eq!(problem(Err(Unanswered::Refused("no disk".into())), Ok(json!({})), Err(lost())), Some("no disk".into()));
         assert_eq!(problem(Ok(vec![]), Ok(json!({})), Err(old())), Some("precisa atualizar o pinned".into()));
         assert_eq!(problem(Err(lost()), Err(old()), Ok(vec![])), Some("precisa atualizar o pinned".into()));
+    }
+
+    #[test]
+    fn a_pull_requests_news_keeps_no_run_without_its_check() {
+        let failed = |checks: Vec<String>, runs: Vec<String>| PullRequestNews { url: "https://github.com/o/r/pull/41".into(), number: 41, happened: PullRequestHappened::ChecksFailed { head: "abc1234".into(), checks, runs } };
+        let runs = |news: PullRequestNews| match news.happened {
+            PullRequestHappened::ChecksFailed { checks, runs, .. } => (checks.len(), runs),
+            PullRequestHappened::Reviewed { .. } => unreachable!(),
+        };
+        let extra = failed(vec!["lint".into()], vec!["https://ci/run/1".into(), "https://ci/run/2".into()]);
+        assert_eq!(runs(bounded("tab-w", extra).unwrap()), (1, vec!["https://ci/run/1".to_owned()]));
+        let many = failed((0..150).map(|i| format!("job-{i:03}")).collect(), vec![]);
+        assert_eq!(runs(bounded("tab-w", many).unwrap()), (100, vec![]), "news with no runs gets none");
+        assert_eq!(bounded(&"t".repeat(201), failed(vec![], vec![])).err().as_deref(), Some("a pull request's tab is longer than 200 bytes, so the hub does not store it"));
     }
 
     #[test]

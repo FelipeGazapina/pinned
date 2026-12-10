@@ -687,6 +687,41 @@ fn a_rerun_that_fails_again_wakes_the_orchestrator_again() {
 }
 
 #[test]
+fn a_pull_requests_news_is_held_to_sane_sizes_before_the_hub_stores_it() {
+    let hub = TestHub::start("orch_pr_bounds");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let relay = |news: Value| vps.ask(json!({ "cmd": "relay", "request_id": "x", "to": { "kind": "pull_request", "tab": "tab-w", "news": news } }));
+
+    let long_url = format!("https://github.com/o/r/pull/41?{}", "a".repeat(600));
+    let refused = relay(json!({ "url": long_url, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": ["lint"] } }));
+    assert_eq!(refused, Err("a pull request's url is longer than 500 bytes, so the hub does not store it".into()));
+    let refused = relay(json!({ "url": PR, "number": 41, "happened": { "kind": "reviewed", "author": "m".repeat(201), "submitted_at": "2026-12-10T09:05:00Z" } }));
+    assert_eq!(refused, Err("a pull request's author is longer than 200 bytes, so the hub does not store it".into()));
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 0, "nothing refused is stored");
+
+    let review = json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:05:00Z", "state": "S".repeat(900), "body": "é".repeat(10_000) });
+    let key = relay(json!({ "url": PR, "number": 41, "happened": review })).unwrap()["key"].as_str().unwrap().to_owned();
+    let stored = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().body;
+    let happened = &stored["news"]["happened"];
+    assert_eq!((happened["state"].as_str().unwrap().chars().count(), happened["body"].as_str().unwrap().chars().count()), (500, 2000), "the text is cut");
+
+    let checks: Vec<String> = (0..150).rev().map(|i| format!("job-{i:03}-{}", "x".repeat(900))).collect();
+    let runs: Vec<String> = (0..150).rev().map(|i| format!("https://ci/run/{i:03}")).collect();
+    let key = relay(json!({ "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": checks, "runs": runs } })).unwrap()["key"].as_str().unwrap().to_owned();
+    let stored = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().body;
+    let happened = &stored["news"]["happened"];
+    let (checks, runs) = (happened["checks"].as_array().unwrap(), happened["runs"].as_array().unwrap());
+    assert_eq!((checks.len(), runs.len()), (100, 100), "the first 100 checks, by name");
+    assert!(checks[0].as_str().unwrap().starts_with("job-000-") && checks[99].as_str().unwrap().starts_with("job-099-"), "{}", checks[0]);
+    assert_eq!((checks[0].as_str().unwrap().chars().count(), runs[0].as_str().unwrap()), (500, "https://ci/run/000"), "each name cut, and still beside its run");
+}
+
+#[test]
 fn a_review_reaches_the_online_hosts_orchestrator_as_one_line() {
     let hub = TestHub::start("orch_pr_review");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
