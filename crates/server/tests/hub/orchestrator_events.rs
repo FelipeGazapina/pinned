@@ -247,3 +247,26 @@ fn an_event_waits_for_the_host_and_is_typed_once_when_it_connects() {
     let id = waiting[0].id;
     wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
 }
+
+#[test]
+fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
+    let hub = TestHub::start("orch_wake_old");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "old", "linux").unwrap();
+    let old = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        cmd => RawReply::Err(format!("this machine runs pinned 0.18.0, which can't answer that: unknown variant `{cmd}`")),
+    });
+    client.wait_machines(&[("old", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &json!({ "kind": "report", "report": { "project": "site", "path": "/w/site", "tab": "t", "text": "Done." } }))).unwrap());
+
+    for pass_number in 1..=6 {
+        hub.runtime.block_on(pass(hub.hub())).unwrap();
+        let waiting = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap();
+        assert_eq!(waiting.iter().map(|e| (e.state.as_str(), e.tries)).collect::<Vec<_>>(), [("waiting", 0)], "after pass {pass_number}");
+    }
+    assert!(old.calls("orchestrator_wake") >= 6, "each pass offered it");
+}
