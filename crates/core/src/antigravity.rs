@@ -24,7 +24,7 @@ mod tty;
 mod view;
 
 pub use profile::{saved_models, DEFAULT_HOME, HOME_ENV};
-pub use transcript::{carried_over, kept_choice};
+pub use transcript::{carried, carried_over, kept_choice};
 
 use flags::{Flags, Format, Mode};
 use kit::Kit;

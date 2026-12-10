@@ -447,6 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_conversation_that_quotes_a_command_or_a_shell_line_is_read_back_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let mut there = Transcript::open(home.path(), Path::new("/w"), "s-1");
+        there.user("What ran?", &[]);
+        let ran = "<command-name>/fix</command-name> printed <local-command-stdout>ok</local-command-stdout> after <bash-input>ls</bash-input>.";
+        there.end(ran, "m", Tokens::default(), 0);
+        let mut back = Transcript::open(home.path(), Path::new("/w"), "s-2");
+        back.user(&carried_over(there.file(), "Antigravity").unwrap(), &[]);
+        back.end("I have it.", "m", Tokens::default(), 0);
+        assert_eq!(told(back.file()), format!("User: What ran?\n\nAssistant: {ran}\n\nAssistant: I have it."));
+    }
+
+    #[test]
     fn background_work_is_pending_until_it_hands_back() {
         let home = tempfile::tempdir().unwrap();
         let mut log = Transcript::open(home.path(), Path::new("/w"), "s-1");
