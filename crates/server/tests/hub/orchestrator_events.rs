@@ -207,6 +207,7 @@ fn recording_node(dir: &Path, creds: Credentials) -> Node {
     let machine = launched(dir);
     std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nexec cat\n").unwrap();
     machine.listen(|_| Err("not in this test".into())).unwrap();
+    machine.restore_tabs();
     let link = link::spawn(creds, machine.clone(), "0.0.0-test");
     Node { machine, link: Some(link) }
 }
@@ -216,6 +217,7 @@ fn recording_node_keeping_input(dir: &Path, creds: Credentials) -> Node {
     let machine = launched(dir);
     std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nstty raw -echo\nexec tee -a \"$0.$PINNED_TAB.in\"\n").unwrap();
     machine.listen(|_| Err("not in this test".into())).unwrap();
+    machine.restore_tabs();
     let link = link::spawn(creds, machine.clone(), "0.0.0-test");
     Node { machine, link: Some(link) }
 }
@@ -264,6 +266,86 @@ fn an_event_waits_for_the_host_and_is_typed_once_when_it_connects() {
     wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
 }
 
+/// Moves the delivery of `id` back `secs`, as if the turn it started had run that long.
+fn delivered_ago(runtime: &tokio::runtime::Runtime, url: &str, id: Uuid, secs: i64) {
+    runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.execute("update orchestrator_events set delivered_at = now() - make_interval(secs => $2::bigint) where id = $1", &[&id, &secs]).await.unwrap();
+    });
+}
+
+#[test]
+fn an_event_whose_turn_runs_long_is_delivered_again_typed_once_and_ends_done_not_failed() {
+    let hub = TestHub::start("orch_wake_long");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+    let body = serde_json::to_value(WakeEvent::Report { report: report.clone() }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &body)).unwrap());
+    let id = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
+    let url = format!("{}/{}", postgres(), hub.database);
+
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the event delivered", || stored(&hub.runtime, &url, id) == Some(("delivered".to_owned(), 1)));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == report.line()).count();
+    wait_for("the Orchestrator to start on the report", || typed() == 1);
+
+    // More redeliveries than the tries an event gets, each after the turn ran past the wait.
+    for round in 1..=6 {
+        delivered_ago(&hub.runtime, &url, id, 1000);
+        hub.runtime.block_on(deliver(hub.hub().clone(), account.clone()));
+        assert_eq!(stored(&hub.runtime, &url, id), Some(("delivered".to_owned(), 1)), "redelivery {round} gives its try back");
+    }
+    assert_eq!(typed(), 1, "a redelivered event is not typed again");
+    assert_eq!(node.machine.tabs().into_iter().find(|t| t.id == global.id).unwrap().queued, 0, "nor queued");
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
+}
+
+#[test]
+fn a_queued_wake_stays_delivered_and_a_restarted_host_settles_the_wake_its_restart_cut() {
+    let hub = TestHub::start("orch_wake_restart");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "mini", "linux").unwrap();
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let orchestrator = |id: &str, extra: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/g", "bypass": true, "running": true, "status": "working", "title": null, "message": null, "resume_at": null, "opened": 1, "orchestrator_global": true });
+        tab.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tab
+    };
+    let host = |tabs: Vec<Value>| {
+        RawMachine::start_with(&hub.url, &machine_token, vec![json!({ "kind": "tabs", "tabs": tabs })], |call| match call["cmd"].as_str().unwrap() {
+            "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+            "orchestrator_wake" => RawReply::Ok(json!({ "outcome": "na_fila", "tab": "tab-a-1", "position": 1 })),
+            cmd => RawReply::Err(format!("not this test's: {cmd}")),
+        })
+    };
+    let row = || hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:1")).unwrap().map(|e| (e.state, e.tries));
+
+    // The user's own turn runs in the Orchestrator's tab, and the wake's line waits in its queue.
+    let first = host(vec![orchestrator("tab-a-1", json!({ "wakes": ["report:1"] }))]);
+    client.wait("mini's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs");
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &json!({ "kind": "report", "report": { "project": "site", "path": "/w/site", "tab": "t", "text": "Done." } }))).unwrap());
+    hub.runtime.block_on(deliver(hub.hub().clone(), account.clone()));
+    assert_eq!(row(), Some(("delivered".to_owned(), 1)), "a wake still queued is not done");
+
+    // The app restarts: the Orchestrator comes back in a tab of a new id, and nothing names the wake.
+    drop(first);
+    client.wait_machines(&[("mini", false)]);
+    let _second = host(vec![orchestrator("tab-b-1", json!({}))]);
+    wait_for("the wake its restart cut done", || row() == Some(("done".to_owned(), 1)));
+}
+
 #[test]
 fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
     let hub = TestHub::start("orch_wake_old");
@@ -285,6 +367,30 @@ fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
         assert_eq!(waiting.iter().map(|e| (e.state.as_str(), e.tries)).collect::<Vec<_>>(), [("waiting", 0)], "after pass {pass_number}");
     }
     assert!(old.calls("orchestrator_wake") >= 6, "each pass offered it");
+}
+
+#[test]
+fn a_host_that_has_not_restored_its_tabs_leaves_the_event_waiting_with_no_try_spent() {
+    let hub = TestHub::start("orch_wake_unrestored");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "mini", "linux").unwrap();
+    let host = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        "orchestrator_wake" => RawReply::Err(pinned_core::global_orchestrator::NOT_RESTORED.into()),
+        cmd => RawReply::Err(format!("not this test's: {cmd}")),
+    });
+    client.wait_machines(&[("mini", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &json!({ "kind": "report", "report": { "project": "site", "path": "/w/site", "tab": "t", "text": "Done." } }))).unwrap());
+
+    for pass_number in 1..=6 {
+        hub.runtime.block_on(pass(hub.hub())).unwrap();
+        let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:1")).unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.tries), ("waiting", 0), "after pass {pass_number}");
+    }
+    assert!(host.calls("orchestrator_wake") >= 6, "each pass offered it");
 }
 
 #[test]
@@ -344,6 +450,7 @@ fn node_with_captain(hub: &TestHub, client: &mut Client, name: &str) -> (Node, S
     let dir = node_dir(name);
     let creds = pair(&hub.url, client, name, &dir);
     let node = Node::start(&dir, creds.clone());
+    node.machine.restore_tabs();
     wait_for("the node online", || node.online());
     std::fs::create_dir_all(dir.join("site")).unwrap();
     let path = node.machine.open_project(dir.join("site")).display().to_string();

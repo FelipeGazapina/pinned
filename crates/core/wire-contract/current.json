@@ -33805,11 +33805,18 @@
                 ]
               },
               "woken": {
-                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "woke": {
                 "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
@@ -47142,11 +47149,18 @@
                 ]
               },
               "woken": {
-                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "woke": {
                 "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
@@ -79913,11 +79927,18 @@
             ]
           },
           "woken": {
-            "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+            "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "wakes": {
+            "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "woke": {
             "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
@@ -80608,11 +80629,18 @@
             ]
           },
           "woken": {
-            "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+            "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "wakes": {
+            "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "woke": {
             "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
@@ -86061,11 +86089,18 @@
                 ]
               },
               "woken": {
-                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "woke": {
                 "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
@@ -92018,11 +92053,18 @@
                 ]
               },
               "woken": {
-                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "woke": {
                 "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",

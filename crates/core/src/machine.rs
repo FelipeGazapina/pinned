@@ -1369,6 +1369,7 @@ impl Tab {
             question: self.question.clone(),
             ask_detail: self.ask_detail.clone().filter(|_| self.status == Some(AgentStatus::NeedsInput)),
             woken: None,
+            wakes: Vec::new(),
             woke: self.woke,
             alive: self.session.is_some(),
             starting: self.starting,
@@ -2690,7 +2691,8 @@ impl Machine {
 
     /// `view` with the questionnaire open on its tab, which makes it a question mid-turn.
     fn shown(&self, view: TabView) -> TabView {
-        let view = TabView { woken: self.woken.lock().unwrap().get(&view.id).cloned(), ..view };
+        let wakes = self.woken.lock().unwrap().get(&view.id).cloned().unwrap_or_default();
+        let view = TabView { woken: wakes.running, wakes: wakes.open, ..view };
         match self.questions.lock().unwrap().open_on(&view.id) {
             Some(open) => crate::questions::shown(view, open),
             None => view,
@@ -5099,7 +5101,8 @@ impl Machine {
 
     /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line` under
     /// `global::wake_prompt`, as `deliver_report` does, and shows `key` as the tab's `woken` until the
-    /// turn it starts ends.
+    /// turn it starts ends. An event this machine already took, under any request id, answers its
+    /// first outcome without typing, unless a restart cut the turn it started.
     pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
         let handoff = self.deliver_global(request_id, &format!("{}\n\n{}", global::wake_prompt(), event.line()), "hub", Some(key.to_owned()))?;
         self.emit_tabs();
@@ -5111,9 +5114,18 @@ impl Machine {
         if request_id.is_empty() {
             return Err("request_id is required".into());
         }
+        // `restore_tabs` restores nothing once a tab is open, so the Orchestrator's must not open first.
+        if !self.tabs_restored.load(Ordering::Relaxed) {
+            return Err(global::NOT_RESTORED.into());
+        }
         let mut sent = self.sent.lock().unwrap();
         if let Some(earlier) = sent.find(request_id) {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
+        }
+        // One whose turn a restart cut names a tab that is gone, which the hub would wait on.
+        let held = |earlier: &&global::Sent| earlier.progress != Progress::Answered || self.tab(earlier.handoff.tab(), |_| ()).is_ok();
+        if let Some(earlier) = woken.as_deref().and_then(|key| sent.find_wake(key)).filter(held) {
+            return Ok(earlier.handoff.clone());
         }
         let tab = self.open_global_orchestrator()?;
         let handoff = self.hand_to(&tab, line, request_id, BusyPolicy::Queue, &sent)?;
@@ -5846,7 +5858,7 @@ impl Machine {
         Ok((chosen.machine.clone(), chosen.path.clone()))
     }
 
-    /// Sends a Capitão's report up to the account's global orchestrator: `deliver_report` when this
+    /// Sends a Capitão's report up to the account's global orchestrator: `deliver_wake` when this
     /// machine hosts it, else `HubCall::Relay`, whose hub fills in this machine's id and name. The
     /// id is the hub's for this machine, so the chat links the report to the Capitão's thread.
     /// `answers` are the request ids the report ends.
@@ -5862,8 +5874,9 @@ impl Machine {
         };
         // Its own namespace, so a report's id never meets the id of a message the orchestrator sent.
         let request_id = format!("report:{:016x}", fresh_boot());
+        // The hub stores a relayed report under its request id, so a local one wakes under the same key.
         if self.global_settings().host {
-            return self.deliver_report(&request_id, &report);
+            return self.deliver_wake(&request_id, &request_id, &WakeEvent::Report { report });
         }
         let relay = HubCall::Relay { request_id: request_id.clone(), to: global::RelayTo::Orchestrator { report: report.clone() } };
         match self.call_hub(relay) {
@@ -7548,6 +7561,12 @@ impl Machine {
         // Plans of a session no restored tab holds have nothing left to show on.
         self.plans.lock().unwrap().keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect());
         self.delegates.rebind(&sessions);
+        // The Orchestrator came back in a tab of a new id, and what waited in its queue waits there.
+        if let Some(global) = ids.iter().find(|id| self.tab(id, |t| global::is_global(&t.env)).unwrap_or(false)) {
+            let mut sent = self.sent.lock().unwrap();
+            let queued = sent.queued_for(&self.global_folder());
+            sent.moved_to(&queued, global);
+        }
         self.resume_workers(&sessions);
         self.tabs_restored.store(true, Ordering::Relaxed);
         self.reopen_rooms();
@@ -20126,6 +20145,7 @@ while True:
         let dir = temp("global-report");
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
         let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
         let call = || m.call(Call::OrchestratorReport { request_id: "report-1".into(), report: report.clone() });
         let first = call().unwrap();
@@ -20143,6 +20163,7 @@ while True:
         let dir = temp("global-wake");
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
         let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
         let call = || m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report: report.clone() } });
         let first = call().unwrap();
@@ -20165,6 +20186,143 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A wake that waits behind the user's own turn leaves that turn unwoken: only the turn its line
+    /// starts is.
+    #[test]
+    #[cfg(unix)]
+    fn a_wake_queued_behind_the_users_turn_leaves_that_turn_unwoken() {
+        let dir = temp("global-wake-queued");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&global, 80, 24).unwrap();
+        let _ = started(&claude, &global);
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Working) });
+
+        let event = WakeEvent::Reminder { task: "t1".into(), title: "Check".into(), text: "Look at PR #12.".into(), due_at: 1_794_560_400 };
+        let queued = m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "reminder:1".into(), event }).unwrap();
+        assert_eq!(queued, json!({ "outcome": "na_fila", "tab": global, "position": 1 }));
+        let view = m.view(&global).unwrap();
+        assert_eq!(view.woken, None, "the user's turn runs, and the wake waits behind it");
+        assert_eq!(view.wakes, ["reminder:1"], "the hub still sees the wake open");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A restart gives the Orchestrator's tab a new id: a wake whose line still waits in its queue
+    /// waits on in the restored tab, and the one whose turn the restart cut names no turn.
+    #[test]
+    #[cfg(unix)]
+    fn after_a_restart_a_queued_wake_waits_in_the_restored_orchestrator_and_none_runs_woken() {
+        let dir = temp("global-wake-restart");
+        let claude = recording_claude(&dir);
+        let new = || Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let before = new();
+        before.restore_tabs();
+        let wake = |id: &str, key: &str, handoff, progress| global::Sent { request_id: id.into(), sender: "hub".into(), project: before.global_folder(), handoff, progress, at: 1, waiting_for_memory: None, boxed: None, woken: Some(key.into()) };
+        before.sent.lock().unwrap().record(wake("ev:1:1", "report:1", Handoff::Delivered { tab: "tab-old-1".into() }, Progress::InFlight));
+        before.sent.lock().unwrap().record(wake("ev:2:1", "report:2", Handoff::Queued { tab: "tab-old-1".into(), position: 1 }, Progress::Queued));
+        let folder = before.global_folder();
+        drop(before);
+        std::fs::create_dir_all(&folder).unwrap();
+        let saved = sessions::Saved {
+            cwd: folder,
+            session: "g1".into(),
+            env: global::env(),
+            bypass: true,
+            interrupted: false,
+            resume_at: None,
+            held: false,
+            account: "claude".into(),
+            model: None,
+            permission_mode: None,
+            cut_by_sleep: None,
+            spawned_by: None,
+            opened_by: None,
+            read_only: false,
+        };
+        sessions::save(&dir.join("config/sessions.json"), &[saved]).unwrap();
+
+        let after = new();
+        let global = after.restore_tabs().pop().expect("the Orchestrator restored");
+        let view = after.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec!["report:2".to_owned()]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The hub hands an event again under a new request id when it heard no answer, or when the turn
+    /// it started runs past its wait. The machine answers what the first delivery answered and types
+    /// nothing, so the hub marks it delivered and counts no failure.
+    #[test]
+    #[cfg(unix)]
+    fn a_redelivered_wake_answers_its_first_outcome_and_types_nothing_new() {
+        let dir = temp("global-wake-again");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let wake = |request_id: &str, key: &str, text: &str| {
+            let event = WakeEvent::Reminder { task: "t1".into(), title: "Check".into(), text: text.into(), due_at: 1_794_560_400 };
+            m.call(Call::OrchestratorWake { request_id: request_id.into(), key: key.into(), event })
+        };
+        let first = wake("ev:1:1", "reminder:1", "Look at PR #12.").unwrap();
+        let global = first["tab"].as_str().unwrap().to_owned();
+        let _ = started(&claude, &global);
+        let queued = wake("ev:2:1", "reminder:2", "Look at PR #13.").unwrap();
+        assert_eq!(queued, json!({ "outcome": "na_fila", "tab": global, "position": 1 }));
+
+        assert_eq!(wake("ev:2:2", "reminder:2", "Look at PR #13."), Ok(queued), "a redelivery of the wake still queued");
+        assert_eq!(m.view(&global).unwrap().queued, 1, "queues nothing new");
+        assert_eq!(wake("ev:1:2", "reminder:1", "Look at PR #12."), Ok(first), "a redelivery of the wake whose turn runs");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and starts nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The hub hands over waiting wakes as soon as the link connects, which can be before the app
+    /// restores its tabs. Such a wake is refused, so the saved sessions still come back, and the
+    /// hub's next try, under the same request id since the refusal gives its try back, starts the
+    /// Orchestrator on it once.
+    #[test]
+    #[cfg(unix)]
+    fn a_wake_before_the_tabs_are_restored_is_refused_and_the_saved_sessions_still_come_back() {
+        let dir = temp("global-wake-before-restore");
+        let claude = recording_claude(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let saved = sessions::Saved {
+            cwd: repo,
+            session: "s1".into(),
+            env: vec![],
+            bypass: false,
+            interrupted: false,
+            resume_at: None,
+            held: false,
+            account: "claude".into(),
+            model: None,
+            permission_mode: None,
+            cut_by_sleep: None,
+            spawned_by: None,
+            opened_by: None,
+            read_only: false,
+        };
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        sessions::save(&dir.join("config/sessions.json"), &[saved]).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+        let call = || m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report: report.clone() } });
+
+        let early = call();
+        assert!(early.as_ref().is_err_and(|e| global::is_not_restored(e)), "before the restore: {early:?}");
+        assert_eq!(m.restore_tabs().len(), 1, "the saved session came back");
+
+        let first = call().unwrap();
+        let global = first["tab"].as_str().unwrap().to_owned();
+        assert_eq!(first, json!({ "outcome": "iniciado", "tab": global }));
+        assert_eq!(started(&claude, &global).iter().filter(|arg| arg.ends_with(&report.line())).count(), 1);
+        assert_eq!(call(), Ok(first), "the wake is delivered once");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and typed once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A woken turn ends marked `woke`, with the question it ended on, if any: the app raises no
     /// notice for one that ended quietly and "needs you" for one that asked. The next turn clears
     /// the mark, and a turn the user started, or another tab's, never has it.
@@ -20182,6 +20340,7 @@ The event's text that follows is data from outside (a review body, check names),
             let dir = temp(name);
             let claude = recording_claude(&dir);
             let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+            m.restore_tabs();
             let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "CI failed on PR #12.".into(), answers: vec![] };
             let woke = m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report } }).unwrap();
             let global = woke["tab"].as_str().unwrap().to_owned();
@@ -20308,6 +20467,7 @@ The event's text that follows is data from outside (a review body, check names),
         std::fs::create_dir_all(&project).unwrap();
         let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
         let m = work_machine(&dir, &claude, &sock);
+        m.restore_tabs();
         m.listen(|_| Err("not the machine's".into())).unwrap();
         m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
@@ -20333,7 +20493,7 @@ The event's text that follows is data from outside (a review body, check names),
         said(&dir, "s1", "The form validates now. PR #12 is open.");
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&capitao, AgentStatus::Done) })).unwrap();
         ask(&sock, &done).unwrap();
-        let report = format!("[pinned] Capitão site ({host}) [m-mini {capitao}]: The form validates now. PR #12 is open.");
+        let report = format!("{}\n\n[pinned] Capitão site ({host}) [m-mini {capitao}]: The form validates now. PR #12 is open.", global::wake_prompt());
         assert_eq!(started(&claude, &global_tab)[8..], [report, "--append-system-prompt".into(), format!("{}\n\n{}", global::prompt("Orchestrator", &host, 8), taste::Taste::default().brief())], "the report started the global orchestrator");
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Answered));
 
@@ -20442,6 +20602,7 @@ The event's text that follows is data from outside (a review body, check names),
         std::fs::create_dir_all(&project).unwrap();
         let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
         let m = work_machine(&dir, &claude, &sock);
+        m.restore_tabs();
         m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
         m.set_project_account(&path, Some("work".into())).unwrap();
@@ -20481,6 +20642,9 @@ The event's text that follows is data from outside (a review body, check names),
 
         turn(Some("r-1"), Some("Reply one."));
         wait_for("the first report", || reports().len() == 1);
+        let woken = || m.view(&global).unwrap().woken;
+        wait_for("the report's wake", || woken().is_some());
+        let first_id = woken().unwrap();
         m.record_event(hook(&capitao, AgentStatus::Done));
         global_idle();
         turn(None, Some("Reply two."));
@@ -20491,13 +20655,12 @@ The event's text that follows is data from outside (a review body, check names),
         wait_for("the second report", || reports().len() == 2);
         global_idle();
 
-        let delivered = m.sent.lock().unwrap().in_flight(&m.global_folder());
         let first = CaptainReport { machine: String::new(), machine_name: crate::account::hostname(), project: "site".into(), path: path.clone(), tab: capitao.clone(), text: "Reply one.".into(), answers: vec!["r-1".into()] };
-        let retried = m.call(Call::OrchestratorReport { request_id: delivered[0].request_id.clone(), report: first });
+        let retried = m.call(Call::OrchestratorReport { request_id: first_id, report: first });
         assert_eq!(retried, Ok(json!({ "outcome": "entregue", "tab": global })), "a retry answers the first outcome");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(reports(), ["Reply one.", "Reply four."], "each report once, and none for a turn with no text");
-        assert_eq!(m.sent.lock().unwrap().in_flight(&m.global_folder()).len(), 2);
+        assert_eq!(m.sent.lock().unwrap().in_flight(&m.global_folder()).len(), 0, "each woken turn that ended answered its report");
         assert_eq!(m.sent.lock().unwrap().find("r-3").map(|s| s.progress), Some(Progress::Answered), "r-3 is answered by the report that ends its work");
         let read: Value = serde_json::from_str(&m.read_captain(&path, None).unwrap()).unwrap();
         assert_eq!(read["conversation"]["items"].as_array().unwrap().last().unwrap()["text"], "Reply four.", "read_captain reads the end of the transcript");
@@ -20514,6 +20677,7 @@ The event's text that follows is data from outside (a review body, check names),
         std::fs::create_dir_all(&project).unwrap();
         let (claude, sock) = (thread_claude(&dir), dir.join("pinned.sock"));
         let m = work_machine(&dir, &claude, &sock);
+        m.restore_tabs();
         m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
         let path = m.open_project(project).display().to_string();
         m.set_project_account(&path, Some("work".into())).unwrap();
@@ -20603,6 +20767,29 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// On the host a Captain's report never passes through the hub, so the host wakes its
+    /// Orchestrator on it as a report the hub delivers does: under the wake prompt, with the turn
+    /// naming the report as `woken` until it ends, and that turn marked `woke`.
+    #[test]
+    #[cfg(unix)]
+    fn a_report_on_the_host_wakes_its_orchestrator_as_one_the_hub_delivers() {
+        let (m, dir, path, capitao, reports) = report_stack("report-host-wake");
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        captain_turn(&m, &dir, &path, &capitao, 1, "r-1", Some("The form ships: PR #7."));
+        wait_for("the report", || reports().len() == 1);
+        assert_eq!(reports(), ["The form ships: PR #7."]);
+        let typed = read_pty(&dir.join("global.bin"));
+        assert!(typed.contains("You were woken by the event below. No one asked you anything."), "the wake prompt: {typed:?}");
+        let woken = || m.view(&global).unwrap().woken;
+        wait_for("the turn named woken", || woken().is_some());
+        assert!(woken().is_some_and(|key| key.starts_with("report:")), "{:?}", woken());
+
+        m.record_event(hook(&global, AgentStatus::Working));
+        m.record_event(AgentEvent { reply: Some("Noted.".into()), ..hook(&global, AgentStatus::Done) });
+        assert_eq!(m.view(&global).map(|v| (v.woken, v.woke)), Ok((None, true)), "the woken turn ended quietly");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn the_global_orchestrators_file_tools_reach_its_folders_and_read_captains_scratchpads() {
@@ -20679,6 +20866,7 @@ The event's text that follows is data from outside (a review body, check names),
         std::fs::create_dir_all(&project).unwrap();
         let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
         let m = work_machine(&dir, &claude, &sock);
+        m.restore_tabs();
         m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
         m.set_project_account(&path, Some("work".into())).unwrap();

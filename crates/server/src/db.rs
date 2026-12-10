@@ -2644,12 +2644,15 @@ impl Db {
     }
 
     /// Marks an event `machine` holds the claim of delivered to `tab`: true when it did, false when the claim is not `machine`'s.
+    /// A redelivery to the tab that already took it gives its try back: the machine held the event,
+    /// so a turn that runs long never spends its tries.
     pub async fn delivered_orchestrator_event(&self, account: Uuid, id: Uuid, tab: &str, machine: &str) -> Result<bool, String> {
         let updated = self
             .client()
             .await?
             .execute(
-                "update orchestrator_events set state = 'delivered', tab = $3, delivered_at = now() where account = $1 and id = $2 and state = 'claimed' and machine = $4",
+                "update orchestrator_events set state = 'delivered', tries = case when tab = $3 then greatest(tries - 1, 0) else tries end, tab = $3, delivered_at = now()
+                 where account = $1 and id = $2 and state = 'claimed' and machine = $4",
                 &[&account, &id, &tab, &machine],
             )
             .await

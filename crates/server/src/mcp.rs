@@ -787,6 +787,7 @@ mod tests {
             question: None,
             ask_detail: None,
             woken: None,
+            wakes: Vec::new(),
             woke: false,
             alive: running,
             starting: false,

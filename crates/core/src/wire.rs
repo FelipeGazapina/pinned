@@ -207,10 +207,14 @@ pub struct TabView {
     /// it waits on, read from its transcript, such as the command a permission prompt shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_detail: Option<String>,
-    /// The key of the wake event whose line waits in the global orchestrator's queue or started the
-    /// turn it runs. The hub marks the event done once it is gone.
+    /// The key of the wake event whose line started the turn the global orchestrator runs. A turn
+    /// the user started while a wake waits in the queue has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken: Option<String>,
+    /// The keys of the wake events whose line waits in the global orchestrator's queue or started
+    /// the turn it runs, oldest first. The hub marks an event done once no tab lists its key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<String>,
     /// The session's last finished turn was one a wake event started, which no one asked for. Its
     /// end raises a notice only when it asked the user something, as `question` says. Cleared when
     /// the next turn starts.
@@ -2311,6 +2315,7 @@ mod tests {
             question: None,
             ask_detail: None,
             woken: None,
+            wakes: Vec::new(),
             woke: false,
             alive: true,
             starting: false,
@@ -2449,8 +2454,11 @@ mod tests {
         assert_eq!(serde_json::to_value(&woken).unwrap()["woken"], json!("report:1"));
         let mut older = serde_json::to_value(tab_view()).unwrap();
         assert_eq!(older.get("woken"), None, "a tab no wake runs in sends no woken");
+        assert_eq!(older.get("wakes"), None, "nor wakes");
         older.as_object_mut().unwrap().remove("woken");
         assert_eq!(serde_json::from_value::<TabView>(older).unwrap().woken, None);
+        let queued = TabView { wakes: vec!["report:1".into()], ..tab_view() };
+        assert_eq!(serde_json::to_value(&queued).unwrap()["wakes"], json!(["report:1"]));
     }
 
     #[test]
