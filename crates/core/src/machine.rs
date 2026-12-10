@@ -2781,7 +2781,8 @@ impl Machine {
         users
     }
 
-    /// Who each account's CLI says is signed in, asked of every account at once.
+    /// Who each account's CLI last said is signed in. Only an account with no answer kept waits for
+    /// its CLI, all such accounts at once.
     pub fn list_accounts(&self) -> Vec<accounts::View> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = self.accounts.list().into_iter().map(|a| scope.spawn(move || self.view_account(a))).collect();
@@ -2789,8 +2790,11 @@ impl Machine {
         })
     }
 
+    /// The account with its kept status, which a change of sign-in forgets. A status five minutes
+    /// old is shown while its CLI is asked again off this call.
     fn view_account(&self, account: Account) -> accounts::View {
-        let status = self.status(&account);
+        let status = self.reported_status(&account).unwrap_or_else(|| self.status(&account));
+        self.refresh_status(account.clone(), accounts::STATUS_FRESH);
         let mut view = accounts::View::new(account, status);
         view.models = match view.account.provider {
             Provider::Claude if view.account.auth == Auth::OpenCodeGo => self.go_models(),
@@ -27133,6 +27137,25 @@ Review each worker's diff before you accept its work.";
         assert!(!signed_in(&m.report_state()), "the report still has the cached answer");
         assert!(signed_in(&m.state()), "the recheck before a refusal reads it live");
         assert!(signed_in(&m.report_state()), "and the live read is what the report has afterwards");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn listing_accounts_twice_runs_the_status_cli_once_and_a_sign_in_shows_on_the_next_list() {
+        let dir = temp("list-cached");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let signed_in = |listed: Value| listed.as_array().unwrap().iter().find(|a| a["id"] == "claude").unwrap()["signed_in"].clone();
+        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(false));
+        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(false));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_runs(&claude), 1, "two lists asked the CLI once");
+
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.sign_in_changed("claude");
+        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(true), "the list right after a sign-in shows it");
+        assert!(status_runs(&claude) > 1, "the sign-in asked the CLI again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
