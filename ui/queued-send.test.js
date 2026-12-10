@@ -23,6 +23,7 @@ function rig() {
   const notes = [];
   const paints = [];
   const timers = [];
+  const starts = [];
   const script = { prompt: () => Promise.resolve(null), pages: [] };
   const clock = { now: Date.now() };
   class FakeDate extends Date {
@@ -57,7 +58,11 @@ function rig() {
     saveDraft() {},
     autosize() {},
     toggleProjects() {},
-    startTab() {},
+    startTab(tab) {
+      starts.push(tab.view.id);
+    },
+    starts,
+    isGlobalOrchestratorTab: (tab) => tab?.view?.orchestrator_global === true,
     compactOffer: () => false,
     closeClaudeDialog: async () => true,
     clearComposer: () => {
@@ -488,4 +493,52 @@ test("the Orchestrator, a Captain and a plain thread all draw the row, each in i
   }
   assert.equal(kinds.filter((tab) => /message to global/.test(html(r, tab))).length, 1, "one thread's row stays out of the others");
   assert.equal(promptCalls(r).length, 3);
+});
+
+const stopped = (id = "global", view = {}) => tabOf(id, { running: false, orchestrator_global: true, ...view });
+
+test("a stopped global Orchestrator takes the message as its first prompt, and the composer does not start it", async () => {
+  const r = rig();
+  const tab = open(r, stopped());
+  await typeAndSend(r, "Where were we?");
+  assert.deepEqual(r.calls.map((c) => ({ ...c })), [{ cmd: "prompt", tab: "global", text: "Where were we?" }]);
+  assert.deepEqual(r.starts, []);
+  assert.equal(r.prompt.value, "", "the composer is cleared");
+  assert.deepEqual(rows(r, tab).map((p) => p.text), ["Where were we?"]);
+});
+
+test("a stopped global Orchestrator still sends one prompt when a compact is offered", async () => {
+  const r = rig();
+  open(r, stopped());
+  r.compactOffer = () => true;
+  await typeAndSend(r, "Where were we?");
+  assert.deepEqual(r.calls.map((c) => ({ ...c })), [{ cmd: "prompt", tab: "global", text: "Where were we?" }]);
+});
+
+test("a stopped global Orchestrator whose prompt call fails keeps the draft and shows the error", async () => {
+  const r = rig();
+  const tab = open(r, stopped());
+  r.script.prompt = () => Promise.reject(new Error("hub refused"));
+  await typeAndSend(r, "Where were we?");
+  assert.equal(r.prompt.value, "Where were we?", "the draft is back in the box");
+  assert.deepEqual(rows(r, tab), [], "the pending row is dropped");
+  assert.deepEqual(r.starts, []);
+  assert.equal(r.notes.at(-1).error, true);
+  assert.match(r.notes.at(-1).text, /hub refused/);
+});
+
+test("a stopped ordinary tab still starts its session and sends no prompt", async () => {
+  const r = rig();
+  open(r, tabOf("plain", { running: false }));
+  await typeAndSend(r, "Where were we?");
+  assert.deepEqual(r.starts, ["plain"]);
+  assert.deepEqual(r.calls, []);
+});
+
+test("a stopped global Orchestrator with an empty composer still starts its session", async () => {
+  const r = rig();
+  open(r, stopped());
+  await typeAndSend(r, "   ");
+  assert.deepEqual(r.starts, ["global"]);
+  assert.deepEqual(r.calls, []);
 });
