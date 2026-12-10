@@ -1369,7 +1369,15 @@ function onMachineEvent(machine, event) {
   if (tab.view.program !== "sign-in") return;
   accountsOf(machine, true).then(() => settingsOpen() && page === "accounts" && showAccountsPage(), console.warn);
 }
-listen("machine", (event) => onMachineEvent(LOCAL, event));
+// A page a session here asks to open goes through the hub to the device the user used last, which may be
+// this one; with no hub it opens here.
+listen("machine", (event) => (event.kind === "open-url" ? hub?.online || openSessionPage(event.url, sessionPageFrom(LOCAL, event)) : onMachineEvent(LOCAL, event)));
+
+/** The thread that asked for a page, as the notice names it. */
+function sessionPageFrom(machine, event) {
+  const tab = event.tab && tabByKey(keyOf(machine, event.tab));
+  return tab ? `“${threadTitle(tab)}”` : "A thread";
+}
 
 const usageMeter = document.getElementById("usage");
 const LIMITS = [
@@ -1655,11 +1663,13 @@ function connectHub(signedIn) {
       marksHub.hello(frame.account.id).catch(console.warn);
       showAgentConsent();
       globalThis.pinnedTelemetry?.hello(hub);
+      if (document.hasFocus?.()) sayInUse(true);
     },
     machines: (list, tabs) => showMachines(list, tabs),
     marks: (rows) => marksHub.push(rows),
-    // This Mac's own events come over Tauri, not back through the hub.
-    event: (machine, event) => machine !== account.machine_id && onMachineEvent(machine, event),
+    // This Mac's own events come over Tauri, not back through the hub, but for a page to open: the
+    // hub sends that only to the device the user used last.
+    event: (machine, event) => (event.kind === "open-url" ? openSessionPage(event.url, sessionPageFrom(machine === account.machine_id ? LOCAL : machine, event)) : machine !== account.machine_id && onMachineEvent(machine, event)),
     settings: (latest) => onHubSettings(latest),
     confirmations: (items) => onAgentConfirmations(items),
     team: (frame) => document.dispatchEvent(new CustomEvent("teams:event", { detail: frame })),
@@ -1674,6 +1684,17 @@ function connectHub(signedIn) {
     refused: () => (TAURI ? (document.body.dataset.hub = "refused") : signOutWeb("You were signed out. Sign in again.")),
   });
 }
+
+// The hub opens a page a session asks for on the device the user used last, so each use tells it,
+// a few seconds apart at most.
+let saidInUse = 0;
+function sayInUse(now = false) {
+  if (!hub?.online || document.hidden || (!now && Date.now() - saidInUse < 3000)) return;
+  saidInUse = Date.now();
+  hub.send({ type: "in_use" });
+}
+for (const type of ["pointerdown", "keydown", "focus"]) addEventListener(type, () => sayInUse(), true);
+document.addEventListener("visibilitychange", () => sayInUse(true));
 
 // Coming back to the window, or the network coming back, tries the hub at once instead of after the wait.
 addEventListener("online", () => hub?.retryNow());

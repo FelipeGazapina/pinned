@@ -139,6 +139,19 @@
             "required": [
               "type"
             ]
+          },
+          {
+            "description": "The user just used this client: typed, clicked, touched or brought it forward. The hub sends\n`MachineEvent::OpenUrl` to the client that sent it last. It has no answer.",
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "in_use"
+              }
+            },
+            "required": [
+              "type"
+            ]
           }
         ],
         "$defs": {
@@ -16638,6 +16651,19 @@
             "required": [
               "type"
             ]
+          },
+          {
+            "description": "The user just used this client: typed, clicked, touched or brought it forward. The hub sends\n`MachineEvent::OpenUrl` to the client that sent it last. It has no answer.",
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "in_use"
+              }
+            },
+            "required": [
+              "type"
+            ]
           }
         ],
         "$defs": {
@@ -33080,6 +33106,29 @@
                   "kind",
                   "on"
                 ]
+              },
+              {
+                "description": "A session on this machine asked to open `url` in a browser: an artifact Claude Code\npublished, or a link a tool opened through `BROWSER`. The hub passes it only to the client\nthe user used last (`ClientFrame::InUse`), so the page opens on the device in their hands\nand not on the machine that runs the session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open-url"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "url"
+                ]
               }
             ]
           },
@@ -46274,6 +46323,29 @@
                 "required": [
                   "kind",
                   "on"
+                ]
+              },
+              {
+                "description": "A session on this machine asked to open `url` in a browser: an artifact Claude Code\npublished, or a link a tool opened through `BROWSER`. The hub passes it only to the client\nthe user used last (`ClientFrame::InUse`), so the page opens on the device in their hands\nand not on the machine that runs the session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open-url"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "url"
                 ]
               }
             ]
@@ -85980,6 +86052,29 @@
                   "kind",
                   "on"
                 ]
+              },
+              {
+                "description": "A session on this machine asked to open `url` in a browser: an artifact Claude Code\npublished, or a link a tool opened through `BROWSER`. The hub passes it only to the client\nthe user used last (`ClientFrame::InUse`), so the page opens on the device in their hands\nand not on the machine that runs the session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open-url"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "url"
+                ]
               }
             ]
           },
@@ -91892,6 +91987,29 @@
                 "required": [
                   "kind",
                   "on"
+                ]
+              },
+              {
+                "description": "A session on this machine asked to open `url` in a browser: an artifact Claude Code\npublished, or a link a tool opened through `BROWSER`. The hub passes it only to the client\nthe user used last (`ClientFrame::InUse`), so the page opens on the device in their hands\nand not on the machine that runs the session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open-url"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "url"
                 ]
               }
             ]

@@ -1296,6 +1296,15 @@ pub enum MachineEvent {
     /// each change. A machine without the app never sends it. The hub keeps it as
     /// `MachineView::background` and passes the event to no client.
     Background { on: bool },
+    /// A session on this machine asked to open `url` in a browser: an artifact Claude Code
+    /// published, or a link a tool opened through `BROWSER`. The hub passes it only to the client
+    /// the user used last (`ClientFrame::InUse`), so the page opens on the device in their hands
+    /// and not on the machine that runs the session.
+    OpenUrl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<TabId>,
+        url: String,
+    },
 }
 
 /// Account-level calls, answered by the hub. Names and arguments match the app's Tauri
@@ -2104,6 +2113,9 @@ pub enum ClientFrame {
     /// Streams the tab's output as `MachineEvent::Output`, starting with what its screen holds.
     Attach(Target),
     Detach(Target),
+    /// The user just used this client: typed, clicked, touched or brought it forward. The hub sends
+    /// `MachineEvent::OpenUrl` to the client that sent it last. It has no answer.
+    InUse,
 }
 
 /// Hub to client.
@@ -2952,6 +2964,7 @@ mod tests {
             ClientFrame::Attach(Target { machine: "m1".into(), tab: "tab-2".into() }),
             json!({ "type": "attach", "machine": "m1", "tab": "tab-2" }),
         );
+        round_trip(ClientFrame::InUse, json!({ "type": "in_use" }));
     }
 
     #[test]
@@ -3094,6 +3107,8 @@ mod tests {
     fn run_in_the_background_round_trips_and_a_view_without_it_reads_as_none() {
         round_trip(Call::SetBackground { on: true }, json!({ "cmd": "set_background", "on": true }));
         round_trip(MachineEvent::Background { on: false }, json!({ "kind": "background", "on": false }));
+        round_trip(MachineEvent::OpenUrl { tab: Some("tab-1".into()), url: "https://claude.ai/code/artifact/a1".into() }, json!({ "kind": "open-url", "tab": "tab-1", "url": "https://claude.ai/code/artifact/a1" }));
+        round_trip(MachineEvent::OpenUrl { tab: None, url: "https://example.com".into() }, json!({ "kind": "open-url", "url": "https://example.com" }));
         let older: MachineView = serde_json::from_value(json!({ "id": "m1", "name": "vps", "os": "linux", "online": true, "last_seen": 0 })).unwrap();
         assert_eq!(older.background, None);
         let reported = MachineView { background: Some(true), ..older };
