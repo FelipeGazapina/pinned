@@ -1578,7 +1578,7 @@ pub struct Machine {
     usage: Mutex<BTreeMap<accounts::AccountId, Usage>>,
     /// When a Go account's allowance was last asked for, so a burst of statuslines makes one request.
     usage_refreshed: Mutex<BTreeMap<accounts::AccountId, Instant>>,
-    agents: Mutex<subagents::Cache>,
+    agents: subagents::Cache,
     delegates: crate::delegate::Delegates,
     /// When the end of each task run here for another machine's tab was last sent, by task, so
     /// an end the hub could not pass on is sent again at most every `REMOTE_LOOK`.
@@ -1865,7 +1865,7 @@ impl Machine {
             thread_watchers: Mutex::default(),
             usage: Mutex::default(),
             usage_refreshed: Mutex::default(),
-            agents: Mutex::default(),
+            agents: subagents::Cache::default(),
             delegates,
             remote_ends: Mutex::default(),
             remote_asks: Mutex::default(),
@@ -2575,7 +2575,7 @@ impl Machine {
             None => (thread::read(&file, from).map_err(failed)?, None),
         };
         let opening = start.filter(|s| *s > 0).and_then(|_| thread::opening(&file));
-        let mut agents = subagents::scan(&file.with_extension("").join("subagents"), &mut self.agents.lock().unwrap(), process);
+        let mut agents = subagents::scan(&file.with_extension("").join("subagents"), &self.agents, process);
         agents.extend(self.delegates.cards(tab));
         Ok(ThreadPage { session, items: page.items, next: page.next, reset: page.reset, context: page.context, branch: page.branch, todos: page.todos, agents, start, opening })
     }
