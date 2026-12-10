@@ -2556,8 +2556,35 @@ impl Db {
         Ok(rows.iter().map(orchestrator_event).collect())
     }
 
+    /// The accounts with an event a pass may claim.
+    pub async fn accounts_with_claimable_orchestrator_events(&self, redeliver_secs: i64) -> Result<Vec<Uuid>, String> {
+        let rows = self
+            .client()
+            .await?
+            .query(&format!("select distinct account from orchestrator_events where {}", orchestrator_event_claimable("$1")), &[&redeliver_secs])
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// The account's events delivered to `machine` whose turn has not ended yet.
+    pub async fn delivered_orchestrator_events(&self, account: Uuid, machine: &str) -> Result<Vec<OrchestratorEvent>, String> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                &format!("select {ORCHESTRATOR_EVENT_COLUMNS} from orchestrator_events where account = $1 and machine = $2 and state = 'delivered'"),
+                &[&account, &machine],
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(orchestrator_event).collect())
+    }
+
     /// Claims one event for `machine` for `lease_secs`, compare-and-set: Some for the one caller that won, None for every other.
-    /// An event already tried `max_tries` times is marked failed instead, and None comes back.
+    /// An event already tried `max_tries` times is marked failed instead, and None comes back. While
+    /// another event of the account is claimed or delivered and not claimable, none is claimed: the
+    /// Orchestrator's tab names one wake at a time.
     pub async fn claim_orchestrator_event(&self, account: Uuid, id: Uuid, machine: &str, lease_secs: i64, redeliver_secs: i64, max_tries: i32) -> Result<Option<OrchestratorEvent>, String> {
         let client = self.client().await?;
         let failed = client
@@ -2577,8 +2604,10 @@ impl Db {
             .query_opt(
                 &format!(
                     "update orchestrator_events set state = 'claimed', machine = $3, tries = tries + 1, lease_until = now() + make_interval(secs => $4::bigint)
-                     where account = $1 and id = $2 and {} returning {ORCHESTRATOR_EVENT_COLUMNS}",
-                    orchestrator_event_claimable("$5")
+                     where account = $1 and id = $2 and {claimable}
+                     and not exists (select 1 from orchestrator_events o where o.account = $1 and o.id <> $2 and o.state in ('claimed', 'delivered') and not {claimable})
+                     returning {ORCHESTRATOR_EVENT_COLUMNS}",
+                    claimable = orchestrator_event_claimable("$5")
                 ),
                 &[&account, &id, &machine, &lease_secs, &redeliver_secs],
             )

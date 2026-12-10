@@ -1,0 +1,153 @@
+//! Delivers the events that wake the global Orchestrator, stored in `orchestrator_events`, to the
+//! machine that hosts it. With no host online an event waits. A delivered event is done once the
+//! host's tabs show its turn ended: the Orchestrator's tab no longer names its key as `woken`.
+
+use crate::hub::{Account, Hub, Unanswered};
+use futures_util::future::join_all;
+use pinned_core::global_orchestrator::WakeEvent;
+use pinned_core::link::is_unknown_command;
+use pinned_core::wire::{Call, MachineId, TabView};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a claim holds before another pass may claim the event again.
+const LEASE_SECS: i64 = 120;
+/// How long a delivered event's turn may run before the event is delivered again.
+const REDELIVER_SECS: i64 = 900;
+/// The deliveries an event gets before it is marked failed.
+const MAX_TRIES: i32 = 5;
+/// The most events one delivery reads of an account.
+const BATCH: i64 = 20;
+/// How long the host has to take an event.
+const WAIT: Duration = Duration::from_secs(30);
+/// How often a pass delivers what waits on every account.
+const EVERY: Duration = Duration::from_secs(30);
+/// How often done and failed events older than `KEEP_DAYS` are deleted.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const KEEP_DAYS: i64 = 30;
+
+/// Where an account's events go now.
+enum Seat {
+    Machine(MachineId),
+    Wait,
+}
+
+/// The machine that hosts the account's global Orchestrator, else `Wait`.
+async fn seat(hub: &Hub, account: &Account) -> Seat {
+    match crate::relay::host(hub, account).await {
+        Ok((machine, _)) => Seat::Machine(machine),
+        Err(_) => Seat::Wait,
+    }
+}
+
+/// Runs `pass` every `EVERY` and prunes old events at boot and every `PRUNE_EVERY`.
+pub fn spawn(hub: &Arc<Hub>) {
+    let weak = Arc::downgrade(hub);
+    tokio::spawn(async move {
+        let mut pruned: Option<tokio::time::Instant> = None;
+        loop {
+            let Some(hub) = weak.upgrade() else { break };
+            if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+                match hub.db.prune_orchestrator_events(KEEP_DAYS).await {
+                    Ok(_) => pruned = Some(tokio::time::Instant::now()),
+                    Err(e) => eprintln!("pinned-server: could not prune the orchestrator's old wake events: {e}"),
+                }
+            }
+            if let Err(e) = pass(&hub).await {
+                eprintln!("pinned-server: the orchestrator's wake pass failed: {e}");
+            }
+            drop(hub);
+            tokio::time::sleep(EVERY).await;
+        }
+    });
+}
+
+/// Delivers what waits on each account this hub holds. An account no app of which is connected
+/// here has no host online here, so its events wait.
+pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
+    let accounts = hub.db.accounts_with_claimable_orchestrator_events(REDELIVER_SECS).await?;
+    join_all(accounts.into_iter().filter_map(|id| hub.loaded(id)).map(|account| deliver(hub.clone(), account))).await;
+    Ok(())
+}
+
+/// Claims each event of the account a pass may claim for the host and hands it over with
+/// `Call::OrchestratorWake`. An app too old to know the call, or a host gone offline, puts the event
+/// back to waiting with its try given back.
+pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
+    let events = match hub.db.claimable_orchestrator_events(account.id, REDELIVER_SECS, BATCH).await {
+        Ok(events) if !events.is_empty() => events,
+        Ok(_) => return,
+        Err(e) => return eprintln!("pinned-server: could not read account {}'s wake events: {e}", account.id),
+    };
+    let Seat::Machine(machine) = seat(&hub, &account).await else { return };
+    for event in events {
+        let claimed = match hub.db.claim_orchestrator_event(account.id, event.id, &machine, LEASE_SECS, REDELIVER_SECS, MAX_TRIES).await {
+            Ok(Some(claimed)) => claimed,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("pinned-server: could not claim wake event {} of account {}: {e}", event.id, account.id);
+                continue;
+            }
+        };
+        let wake: WakeEvent = match serde_json::from_value(claimed.body.clone()) {
+            Ok(wake) => wake,
+            Err(e) => {
+                eprintln!("pinned-server: wake event {} of account {} does not read: {e}", claimed.id, account.id);
+                continue;
+            }
+        };
+        let call = Call::OrchestratorWake { request_id: format!("ev:{}:{}", claimed.id, claimed.tries), key: claimed.key.clone(), event: wake };
+        match hub.call_machine(&account, &machine, call, WAIT).await {
+            Ok(answer) => {
+                let Some(tab) = answer["tab"].as_str() else { continue };
+                match hub.db.delivered_orchestrator_event(account.id, claimed.id, tab, &machine).await {
+                    // The turn may have ended before the event was marked delivered.
+                    Ok(true) => {
+                        settle(&hub, &account, &machine, &account.tabs_of(&machine).unwrap_or_default()).await;
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("pinned-server: could not mark wake event {} of account {} delivered: {e}", claimed.id, account.id),
+                }
+            }
+            Err(Unanswered::Refused(e)) if is_unknown_command(&e) || !account.is_online(&machine) => {
+                if let Err(e) = hub.db.release_orchestrator_event(account.id, claimed.id).await {
+                    eprintln!("pinned-server: could not put wake event {} of account {} back to waiting: {e}", claimed.id, account.id);
+                }
+            }
+            // Its lease runs out and a later pass tries again, counting this try.
+            Err(Unanswered::Refused(e) | Unanswered::Lost(e)) => eprintln!("pinned-server: machine {machine} did not take wake event {} of account {}: {e}", claimed.id, account.id),
+        }
+    }
+}
+
+/// Marks done each event delivered to `machine` whose tab in `tabs` no longer names it as `woken`,
+/// and delivers what waits behind it. Called with each tab list of a machine that has the global
+/// Orchestrator's tab open.
+pub async fn tabs_changed(hub: Arc<Hub>, account: Arc<Account>, machine: MachineId, tabs: Vec<TabView>) {
+    if settle(&hub, &account, &machine, &tabs).await {
+        deliver(hub, account).await;
+    }
+}
+
+/// Marks done each event delivered to `machine` whose tab in `tabs` no longer names it: whether any was.
+async fn settle(hub: &Hub, account: &Account, machine: &str, tabs: &[TabView]) -> bool {
+    let delivered = match hub.db.delivered_orchestrator_events(account.id, machine).await {
+        Ok(delivered) => delivered,
+        Err(e) => {
+            eprintln!("pinned-server: could not read account {}'s delivered wake events: {e}", account.id);
+            return false;
+        }
+    };
+    let mut done = false;
+    for event in delivered {
+        let ended = tabs.iter().any(|t| Some(&t.id) == event.tab.as_ref() && t.woken.as_deref() != Some(&event.key));
+        if !ended {
+            continue;
+        }
+        match hub.db.done_orchestrator_event(account.id, event.id).await {
+            Ok(()) => done = true,
+            Err(e) => eprintln!("pinned-server: could not mark wake event {} of account {} done: {e}", event.id, account.id),
+        }
+    }
+    done
+}
