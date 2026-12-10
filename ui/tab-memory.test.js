@@ -315,6 +315,7 @@ test("a read of a thread whose turn runs leaves the other threads as they are, a
   Object.assign(sandbox, {
     performance,
     setTimeout,
+    clearTimeout,
     THREAD_READ_GAP_MS: 0,
     THREAD_PAGE: 300,
     guiOn: () => false,

@@ -74,7 +74,12 @@ const sandbox = {
   machines: new Map([["box", {}]]),
   ui: { sidebarOpen: true },
   performance: { now: () => clock.now },
-  setTimeout: (run, ms = 0) => clock.timers.push({ at: clock.now + ms, run }),
+  setTimeout: (run, ms = 0) => {
+    const timer = { at: clock.now + ms, run };
+    clock.timers.push(timer);
+    return timer;
+  },
+  clearTimeout: (timer) => (clock.timers = clock.timers.filter((other) => other !== timer)),
   setInterval: () => 0,
   clearInterval() {},
   document: {
@@ -757,6 +762,8 @@ test("a workspace read asked again goes out once while the same read waits, and 
     active: null,
     guiOn: () => false,
     threadOf: (tab) => tab.thread,
+    setTimeout: () => {},
+    clearTimeout: () => {},
     callOn: (_machine, call) => {
       sent.push(call.tab);
       return new Promise((resolve) => held.push(() => resolve({ project: "/repo" })));
@@ -790,6 +797,47 @@ test("a workspace read asked again goes out once while the same read waits, and 
   await answerAll();
   assert.deepEqual(sent, ["tab-5", "tab-5"]);
   assert.deepEqual(asked.thread.workspace, { project: "/repo" });
+});
+
+test("reads that never answer give their places up after ten seconds, so the shown tab's read goes out, and their answers still come", async () => {
+  const sent = [];
+  const hung = [];
+  const timers = [];
+  let now = 0;
+  const context = {
+    navigator: { userAgent: "" },
+    active: null,
+    guiOn: () => false,
+    threadOf: (tab) => tab.thread,
+    setTimeout: (run, ms) => timers.push({ at: now + ms, run }),
+    clearTimeout: () => {},
+    callOn: (_machine, call) => {
+      sent.push(call.tab);
+      if (call.tab === "shown") return Promise.resolve({ project: "/shown" });
+      return new Promise((resolve) => hung.push(() => resolve({ project: `/${call.tab}` })));
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(between(gui, "async function fetchThread(", "async function fetchHistory"), context);
+  const advance = async (ms) => {
+    now += ms;
+    for (const timer of timers.filter((t) => t.at <= now)) timer.run();
+    await settle();
+  };
+  const tabOf = (id) => ({ key: `box:${id}`, machine: "box", view: { id, cwd: "/repo" }, thread: {} });
+  const others = ["tab-1", "tab-2", "tab-3", "tab-4"].map(tabOf);
+  for (const tab of others) context.fetchWorkspace(tab);
+  const shown = tabOf("shown");
+  context.active = shown;
+  context.fetchWorkspace(shown);
+  await advance(9_999);
+  assert.deepEqual(sent, ["tab-1", "tab-2", "tab-3", "tab-4"]);
+  await advance(1);
+  assert.deepEqual(sent, ["tab-1", "tab-2", "tab-3", "tab-4", "shown"]);
+  assert.deepEqual(shown.thread.workspace, { project: "/shown" });
+  hung.shift()();
+  await settle();
+  assert.deepEqual(others[0].thread.workspace, { project: "/tab-1" }, "the read that took long is still answered");
 });
 
 test("the threads of a machine that goes offline are kept until it lists its tabs again, and only those that changed meanwhile are read again", () => {

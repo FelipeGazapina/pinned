@@ -226,8 +226,10 @@ async function fetchThread(tab) {
 /** At most this many thread and workspace reads go to one machine at once. The app opening on many
  * tabs asks for all of them; the rest wait their turn, the shown tab's first. A read asked again
  * while the same one waits is that one. While the same one is out, it goes once more after it:
- * what it asks may have changed since it left. */
+ * what it asks may have changed since it left. A read out this long gives its place up, so reads
+ * that never answer do not hold the rest back; it is still answered when its answer comes. */
 const READS_AT_ONCE = 4;
+const READ_HOLD_MS = 10_000;
 const readQueues = new Map();
 
 function readOn(tab, call) {
@@ -249,10 +251,18 @@ function sendReads(machine, queue) {
     if (!read) break;
     queue.waiting.splice(queue.waiting.indexOf(read), 1);
     queue.out.add(read.key);
-    const settle = (answer) => (value) => {
+    let holding = true;
+    const free = () => {
+      if (!holding) return;
+      holding = false;
       queue.out.delete(read.key);
-      answer(value);
       sendReads(machine, queue);
+    };
+    const holdEnds = setTimeout(free, READ_HOLD_MS);
+    const settle = (answer) => (value) => {
+      clearTimeout(holdEnds);
+      answer(value);
+      free();
     };
     callOn(machine, read.call).then(settle(read.resolve), settle(read.reject));
   }
