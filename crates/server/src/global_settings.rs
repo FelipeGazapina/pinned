@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn a_resend_takes_the_saved_shared_fields_and_keeps_the_machines_host() {
-        let saved = Settings { name: "Admiral".into(), host: false, busy: BusyPolicy::Refuse, reports: ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "Merge docs only.".into(), approval_threshold: 80 };
+        let saved = Settings { name: "Admiral".into(), host: false, busy: BusyPolicy::Refuse, reports: ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: false, approve_every_pr: false, approval_profile: "Merge docs only.".into(), approval_threshold: 80 };
         let on_host = Settings { name: "Orchestrator".into(), host: true, auto_merge: true, ..Settings::default() };
         assert_eq!(resend(&saved, &on_host), Settings { host: true, ..saved.clone() });
         let elsewhere = Settings { host: false, auto_merge: true, ..Settings::default() };

@@ -4765,6 +4765,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -4787,6 +4792,7 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
+              "approve_every_pr",
               "approval_profile",
               "approval_threshold"
             ]
@@ -20997,6 +21003,11 @@
                 "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
+              },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
               },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
@@ -45208,6 +45219,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -45230,6 +45246,7 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
+              "approve_every_pr",
               "approval_profile",
               "approval_threshold"
             ]
@@ -57789,6 +57806,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -64922,6 +64944,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -64944,6 +64971,7 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
+              "approve_every_pr",
               "approval_profile",
               "approval_threshold"
             ]
@@ -65044,6 +65072,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -65132,6 +65165,11 @@
             "type": "boolean",
             "default": false
           },
+          "approve_every_pr": {
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+            "type": "boolean",
+            "default": true
+          },
           "approval_profile": {
             "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
@@ -65154,6 +65192,7 @@
           "group_reports",
           "read_aloud",
           "auto_merge",
+          "approve_every_pr",
           "approval_profile",
           "approval_threshold"
         ],
@@ -65228,6 +65267,11 @@
             "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
+          },
+          "approve_every_pr": {
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+            "type": "boolean",
+            "default": true
           },
           "approval_profile": {
             "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
@@ -100002,6 +100046,11 @@
                 "type": "boolean",
                 "default": false
               },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
+              },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
@@ -100024,6 +100073,7 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
+              "approve_every_pr",
               "approval_profile",
               "approval_threshold"
             ]
@@ -106127,6 +106177,11 @@
                 "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
+              },
+              "approve_every_pr": {
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run, which only scores it and\nreports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or\na worker finishes gets one too, and auto-merge decides whether one of those merges.",
+                "type": "boolean",
+                "default": true
               },
               "approval_profile": {
                 "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
