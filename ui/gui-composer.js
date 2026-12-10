@@ -219,6 +219,7 @@ function renderComposer(tab) {
   const t = tab && threadOf(tab);
   renderSend(tab);
   document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
+  renderApproval(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
   if (typeof renderWorkerBanner === "function") renderWorkerBanner();
   renderBanners(tab);
