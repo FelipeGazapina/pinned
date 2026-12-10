@@ -15,12 +15,33 @@ globalThis.window = {
 };
 globalThis.document = { documentElement: { dataset: {} } };
 
-test("update_self and list_projects are waiting calls and tabs is not", async () => {
+test("update_self, list_projects and tabs are waiting calls and write_input is not", async () => {
   await import("./transport.js");
   const transport = globalThis.localTransport;
   assert.equal(await transport.call({ cmd: "update_self" }), "machine_call_slow");
   assert.equal(await transport.call({ cmd: "list_projects" }), "machine_call_slow");
-  assert.equal(await transport.call({ cmd: "tabs" }), "machine_call");
+  assert.equal(await transport.call({ cmd: "tabs" }), "machine_call_slow");
+  assert.equal(await transport.call({ cmd: "write_input" }), "machine_call");
+});
+
+/** `source` from `from` to the first `until` after it. */
+function between(source, from, until) {
+  const start = source.indexOf(from);
+  return source.slice(start, source.indexOf(until, start));
+}
+/** A `Call` variant's `cmd`, as serde's `rename_all = "snake_case"` writes it. */
+const snake = (name) => name.replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
+
+test("the app runs off its main thread exactly the calls Call::may_wait runs off the hub's queue", async () => {
+  const { readFileSync } = await import("node:fs");
+  const wire = readFileSync(new URL("../crates/core/src/wire.rs", import.meta.url), "utf8");
+  const variants = [...between(wire, "pub enum Call {", "\n}\n").matchAll(/^ {4}([A-Z]\w*)\b/gm)].map((m) => snake(m[1]));
+  const waiting = new Set([...between(wire, "pub fn may_wait(&self)", "\n    }\n").matchAll(/(?:\||self,)\s+Call::(\w+)/g)].map((m) => snake(m[1])));
+  assert.ok(variants.includes("write_input") && waiting.has("thread"), "read the Call enum and may_wait from wire.rs");
+  const transport = globalThis.localTransport;
+  const lane = async (cmd) => [cmd, (await transport.call({ cmd })) === "machine_call_slow"];
+  const lanes = Object.fromEntries(await Promise.all(variants.map(lane)));
+  assert.deepEqual(lanes, Object.fromEntries(variants.map((cmd) => [cmd, waiting.has(cmd)])));
 });
 
 test("localTransport passes per-tab dedup keys to pinnedPerf.startRpc", async () => {

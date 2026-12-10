@@ -1373,6 +1373,38 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_hears_the_tabs_and_the_settings_while_the_call_queue_waits_on_a_starting_session() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-reads-off-the-queue", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, _held_by_a_start) = mpsc::channel();
+        let reads = [Call::Tabs, Call::SyncStopped, Call::SyncLimit, Call::GlobalOrchestratorSettings, Call::AutoArchiveSettings, Call::CompactionSettings];
+        for (id, call) in reads.iter().enumerate() {
+            let frame = serde_json::to_string(&ToMachine::Call { id: id as u64, call: call.clone() }).unwrap();
+            super::answer(&shared, &machine, &out, &calls, &frame, "0.0.0-test");
+        }
+        let start = Instant::now();
+        let mut replies = std::collections::BTreeMap::new();
+        while replies.len() < reads.len() && start.elapsed() < Duration::from_secs(10) {
+            match frames.try_recv() {
+                Ok(sent) => {
+                    let reply = serde_json::from_str::<Value>(&sent.text).unwrap();
+                    replies.insert(reply["id"].as_u64().unwrap(), reply["ok"].clone());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let expected: std::collections::BTreeMap<u64, Value> = reads.iter().enumerate().map(|(id, call)| (id as u64, machine.call(call.clone()).unwrap())).collect();
+        assert_eq!(replies, expected);
+        assert_eq!(replies[&0], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_act_for_from_a_hub_older_than_full_and_global_speaks_for_neither() {
         let frame = r#"{"type":"call","id":4,"call":{"cmd":"act_for","caller":"","call":{"cmd":"open_tab","path":"/w/site","bypass":true}}}"#;
         let Ok(ToMachine::Call { id: 4, call }) = serde_json::from_str::<ToMachine>(frame) else { panic!("{frame}") };
