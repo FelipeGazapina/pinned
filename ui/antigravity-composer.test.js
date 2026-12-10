@@ -122,8 +122,8 @@ test("a conversation that ended asks first too, and Move to offers it no account
   assert.deepEqual(Array.from(fresh.run("switchTargets(tab).map((a) => a.id)")), ["antigravity"], "a thread that never held one starts on any provider");
 });
 
-test("a thread whose machine says it holds no conversation, as one a fresh start left, moves to another provider without asking", async () => {
-  for (const view of [{ running: false, conversation: "s0" }]) {
+test("a thread whose machine says it holds no conversation, as one /clear left or one a fresh start left, moves to another provider without asking", async () => {
+  for (const view of [{ session: "s1" }, { running: false, conversation: "s0" }]) {
     const { run, sent, asked, settled } = thread({ account: "claude", ...view });
     assert.deepEqual(Array.from(run("switchTargets(tab).map((a) => a.id)")), ["antigravity"]);
     run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);

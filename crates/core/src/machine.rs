@@ -1219,6 +1219,9 @@ impl Tab {
     /// runs unless `/clear` left it, else the one that ended here, else the finished headless child's
     /// that its launch resumes. One a fresh start left is no longer the thread's.
     fn conversation(&self) -> Option<&String> {
+        if self.cleared {
+            return None;
+        }
         self.claude_session.as_ref().or(self.ended_session.as_ref()).or(self.child_session.as_ref().filter(|child| self.launch.contains(child)))
     }
 
@@ -16392,6 +16395,25 @@ pub(crate) mod tests {
         assert!(!resumes(&args), "Antigravity has no k1 to resume: {args:?}");
         assert!(args.contains(&carried("Claude Code", "Check the boards", "They match.")), "its first prompt is the child's conversation: {args:?}");
         assert_eq!(m.tab(&thread, |t| (t.account.id.clone(), t.child_session.clone(), t.left_session.clone())).unwrap(), ("google".into(), None, Some("k1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_conversation_the_user_cleared_is_not_carried_to_another_provider() {
+        let (m, dir, pinned) = antigravity_machine("switch-cleared");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&dir.join("claude"), &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        m.tab(&tab, |t| t.cleared = true).unwrap();
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.session.as_deref(), view.holds_conversation), (Some("c1"), false), "the app asks nothing");
+
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", false).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(!resumes(&args) && !args.iter().any(|a| a.contains("Fix the form")), "a new session told nothing: {args:?}");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.left_session.clone())).unwrap(), ("google".into(), None, Some("c1".into())));
         let _ = std::fs::remove_dir_all(dir);
     }
 
