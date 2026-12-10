@@ -776,8 +776,12 @@ impl Screen {
 
     /// Claude Code shows the turn the user interrupted as over: the last line above its prompt box
     /// asks what to do instead, where a running turn shows its spinner. Probed on Claude Code
-    /// 2.1.341 with Esc and with Ctrl-C mid-turn; neither runs a Stop hook.
+    /// 2.1.341 with Esc and with Ctrl-C mid-turn; neither runs a Stop hook. A menu or dialog drawn
+    /// in place of the prompt box shows no such prompt.
     fn shows_interrupt(&mut self) -> bool {
+        if self.blocker().is_some() {
+            return false;
+        }
         let lines = self.lines();
         let rule = |line: &String| {
             let text = line.trim();
@@ -1051,10 +1055,14 @@ struct Tab {
     headless: bool,
     /// Why the last session ended mid-turn, until a new session or input.
     stopped: Option<String>,
-    /// The screen's `fed` when the user pressed Esc or Ctrl-C with no dialog open while a wake's
-    /// turn ran. Claude Code runs no Stop hook for an interrupt: the turn is over once the screen
-    /// shows it after that key.
-    interrupt_key: Option<u64>,
+    /// The wake whose turn ran and the screen's `fed` when the user pressed Esc or Ctrl-C there with
+    /// no dialog open. Claude Code runs no Stop hook for an interrupt: the turn is over once the
+    /// screen shows it after that key, while that wake still runs. A submitted prompt, a hook or
+    /// the session's end drops it.
+    interrupt_key: Option<(String, u64)>,
+    /// The app's Stops still typing their keys (`stop_turn`). No line goes in before their last
+    /// Esc, which would interrupt the turn it starts.
+    stopping: u32,
 }
 
 /// A Captain or the Global Orchestrator: the sessions that open with bypass, and the only ones that
@@ -1449,7 +1457,7 @@ impl Tab {
     }
 
     fn notice_idle(&self) -> bool {
-        if self.session.is_none() || self.submit_pending() || !self.draft.empty() {
+        if self.session.is_none() || self.stopping > 0 || self.submit_pending() || !self.draft.empty() {
             return false;
         }
         if self.account.provider == Provider::Cursor {
@@ -3993,18 +4001,30 @@ impl Machine {
     /// What the app's Stop types. Esc alone ends the turn but leaves background agents and workflows
     /// running, so claude's ctrl+x ctrl+k stops them first; their "stopped by the user" notices then
     /// wake claude for a turn of its own, which the last Esc ends.
+    /// No line waiting for the tab goes in until the last Esc did: typed earlier, that Esc would
+    /// interrupt the turn the line starts.
     pub fn stop_turn(&self, tab: &str) -> Result<(), String> {
         const KILL_AGENTS: &[u8] = b"\x18\x0b";
+        let keys = || {
+            for keys in [KILL_AGENTS, KILL_AGENTS, b"\x1b"] {
+                self.write_input(tab, keys)?;
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            self.write_input(tab, b"\x1b")
+        };
+        if Shells::owns(tab) {
+            return keys();
+        }
         // A session that sleeps runs no turn, and the keys would start it.
-        if !Shells::owns(tab) && self.tab(tab, |t| t.asleep)? {
+        if self.tab(tab, |t| t.asleep)? {
             return Ok(());
         }
-        for keys in [KILL_AGENTS, KILL_AGENTS, b"\x1b"] {
-            self.write_input(tab, keys)?;
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        std::thread::sleep(Duration::from_millis(1200));
-        self.write_input(tab, b"\x1b")
+        self.tab(tab, |t| t.stopping += 1)?;
+        let stopped = keys();
+        let _ = self.tab(tab, |t| t.stopping -= 1);
+        self.maybe_deliver(tab);
+        stopped
     }
 
     pub fn write_input(&self, tab: &str, data: &[u8]) -> Result<(), String> {
@@ -4016,13 +4036,17 @@ impl Machine {
         let mut cleared = false;
         let (submitted, mode_unknown) = self.tab(tab, |t| {
             if interrupt_key.is_some() {
-                t.interrupt_key = interrupt_key;
+                t.interrupt_key = interrupt_key.clone();
             }
             let submitted = note_draft(&mut t.draft, data);
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
             if submitted {
                 t.note_submit(t.draft.sent_local);
+                // A prompt starts the user's own turn, which no interrupt before it ends.
+                if !t.draft.sent_local {
+                    t.interrupt_key = None;
+                }
             }
             let mode_unknown = t.account.provider.spec().harness && !t.permission_unknown && data.windows(3).any(|window| window == b"\x1b[Z");
             if mode_unknown {
@@ -4056,15 +4080,16 @@ impl Machine {
         Ok(())
     }
 
-    /// The screen's `fed` when `data` is the user's Esc or Ctrl-C into a woken turn, unless it
-    /// closes a dialog the screen shows.
-    fn interrupt_key(&self, tab: &str, data: &[u8]) -> Option<u64> {
-        if !matches!(data, b"\x1b" | b"\x03") || self.woken_key(tab).is_none() {
+    /// The running wake and the screen's `fed` when `data` is the user's Esc or Ctrl-C into a
+    /// woken turn, unless it closes a dialog the screen shows.
+    fn interrupt_key(&self, tab: &str, data: &[u8]) -> Option<(String, u64)> {
+        if !matches!(data, b"\x1b" | b"\x03") {
             return None;
         }
+        let wake = self.woken_key(tab)?;
         let screen = self.tab(tab, |t| t.screen.clone()).ok()?;
         let mut screen = screen.lock().unwrap();
-        (screen.blocker() != Some(Blocker::Dialog)).then_some(screen.fed)
+        (screen.blocker() != Some(Blocker::Dialog)).then_some((wake, screen.fed))
     }
 
     pub fn resize_pty(&self, tab: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -7544,6 +7569,10 @@ impl Machine {
                 let local = user && local_command(text) && !t.prompt_pending();
                 let now = Instant::now();
                 (t.turn_pending, t.typed_at) = (Some(now), local.then_some(now));
+                // A prompt starts a turn of its own, which no interrupt before it ends.
+                if !local {
+                    t.interrupt_key = None;
+                }
                 Ok(true)
             }
             Some(_) => {
@@ -9246,26 +9275,27 @@ impl Machine {
     /// Stop hook would: its wake is answered and the next line waiting for the tab goes in. A mark
     /// whose wake no longer runs, since its turn ended or its session did, is dropped.
     fn end_interrupted_wakes(&self) {
-        let marked: Vec<(TabId, u64, Arc<Mutex<Screen>>)> = self.tabs.lock().unwrap().iter().filter_map(|(id, t)| Some((id.clone(), t.interrupt_key?, t.screen.clone()))).collect();
+        let marked: Vec<(TabId, (String, u64), Arc<Mutex<Screen>>)> = self.tabs.lock().unwrap().iter().filter_map(|(id, t)| Some((id.clone(), t.interrupt_key.clone()?, t.screen.clone()))).collect();
         let mut ended = false;
-        for (tab, key, screen) in marked {
-            let running = self.woken_key(&tab).is_some();
+        for (tab, mark, screen) in marked {
+            let running = self.woken_key(&tab).as_ref() == Some(&mark.0);
             let shown = running && {
                 let mut screen = screen.lock().unwrap();
-                screen.fed > key && screen.shows_interrupt()
+                screen.fed > mark.1 && screen.shows_interrupt()
             };
             if running && !shown {
                 continue;
             }
             let _ = self.tab(&tab, |t| {
-                t.interrupt_key = None;
+                t.interrupt_key = t.interrupt_key.take().filter(|now| *now != mark);
                 if shown {
                     (t.status, t.interrupted, t.turn_pending, t.background_wait) = (Some(AgentStatus::Done), false, None, None);
                     (t.message, t.ask_detail, t.question, t.updated) = (None, None, None, Some(unix_now()));
                 }
             });
             if shown {
-                self.sent.lock().unwrap().answer_wakes(&tab);
+                let woke = self.sent.lock().unwrap().answer_wakes(&tab);
+                let _ = self.tab(&tab, |t| t.woke = woke);
                 self.maybe_deliver(&tab);
                 ended = true;
             }
@@ -9808,6 +9838,7 @@ impl Machine {
             headless: false,
             stopped: None,
             interrupt_key: None,
+            stopping: 0,
             asleep: false,
             bare: false,
             waking: false,
@@ -9925,7 +9956,7 @@ impl Machine {
         self.approver_ended_without_verdict(tab, format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}"))));
         self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
-            (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
+            (t.session, t.background_wait, t.mcp, t.own_settings, t.interrupt_key) = (None, None, None, None, None);
             if !t.headless && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput)) {
                 (t.status, t.stopped) = (None, Some(reason));
             }
@@ -10197,6 +10228,8 @@ impl Machine {
             }
             t.ask_detail = detail;
             t.stopped_on_error = stopped;
+            // A hook speaks for the turn as it is now, so an Esc's mark from before it is stale.
+            t.interrupt_key = None;
             t.status = Some(event.status);
             t.owes_turn &= event.status == AgentStatus::NeedsInput;
             // The turn that starts may end the shells an earlier one left, and its end says which still run.
