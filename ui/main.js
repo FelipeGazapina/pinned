@@ -147,7 +147,17 @@ function setTabs(machine, views, { forget = true } = {}) {
  * comes back on screen, unless another thread was picked meanwhile. */
 let lost = null;
 
-const refreshTabs = async (machine) => setTabs(machine, await callOn(machine, { cmd: "tabs" }));
+// `tabs` calls run at once, so their replies can come back out of order: one asked before the
+// list on screen is older than it, and would bring back a tab closed since.
+let tabsAsked = 0;
+const tabsShown = new Map();
+const refreshTabs = async (machine) => {
+  const asked = ++tabsAsked;
+  const views = await callOn(machine, { cmd: "tabs" });
+  if (asked < (tabsShown.get(machine) ?? 0)) return;
+  tabsShown.set(machine, asked);
+  setTabs(machine, views);
+};
 
 const tabListed = [];
 const TAB_LIST_WAIT_MS = 2000;

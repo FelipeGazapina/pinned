@@ -374,3 +374,25 @@ test("a thread closed elsewhere does not come back when a later restart lists it
   list("box", restarted);
   assert.equal(context.active.key, "mini:tab-m-1");
 });
+
+test("a tab list that comes back after a later one does not replace it", async () => {
+  const context = runSlice("let tabsAsked", "const tabListed");
+  const replies = [];
+  const applied = [];
+  context.callOn = (machine, call) => new Promise((resolve) => replies.push({ machine, cmd: call.cmd, resolve }));
+  context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+  const refresh = vm.runInContext("refreshTabs", context);
+
+  const older = refresh("box");
+  const newer = refresh("box");
+  const other = refresh("mini");
+  assert.deepEqual(replies.map((reply) => `${reply.machine}:${reply.cmd}`), ["box:tabs", "box:tabs", "mini:tabs"]);
+  replies[1].resolve([{ id: "tab-1" }]);
+  await newer;
+  replies[0].resolve([{ id: "tab-1" }, { id: "tab-closed" }]);
+  await older;
+  replies[2].resolve([{ id: "tab-m" }]);
+  await other;
+
+  assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }, { machine: "mini", ids: ["tab-m"] }]);
+});
