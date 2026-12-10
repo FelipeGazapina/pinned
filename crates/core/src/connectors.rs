@@ -19849,6 +19849,7 @@ mod tests {
             work: None,
             question: None,
             ask_detail: None,
+            woken: None,
             alive: true,
             starting: false,
             asleep: false,

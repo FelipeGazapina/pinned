@@ -23,7 +23,7 @@ use crate::scripts::Script;
 use crate::panel::{Candidates, MergeMethod, PrChange, ReviewComment, ReviewEvent, StackAction, StackHead};
 use crate::workspace::{DiffScope, PrAction};
 use crate::stats::{PrLink, ThreadStats};
-use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, RelayTo};
+use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, RelayTo, WakeEvent};
 use crate::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use crate::{pulls, subagents, sync, thread, usage};
 use base64::Engine;
@@ -207,6 +207,10 @@ pub struct TabView {
     /// it waits on, read from its transcript, such as the command a permission prompt shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_detail: Option<String>,
+    /// The key of the wake event whose line waits in the global orchestrator's queue or started the
+    /// turn it runs. The hub marks the event done once it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<String>,
     /// A process runs the tab's session now. `running` also holds for a conversation that sleeps.
     #[serde(default)]
     pub alive: bool,
@@ -441,6 +445,10 @@ pub enum Call {
     /// orchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A
     /// repeat of `request_id` answers the first outcome and types nothing.
     OrchestratorReport { request_id: String, report: CaptainReport },
+    /// `global_orchestrator::Handoff`. Types a wake event's line into this machine's global
+    /// orchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn
+    /// it starts ends. A repeat of `request_id` answers the first outcome and types nothing.
+    OrchestratorWake { request_id: String, key: String, event: WakeEvent },
     /// Delivers a relayed permission, startup trust, or question escalation to this machine's
     /// Captain or global orchestrator. From the hub only.
     EscalationRequest { escalation: crate::escalation::RelayEscalation },
@@ -964,6 +972,7 @@ impl Call {
                 | Call::OpenRun { .. }
                 | Call::Deliver { .. }
                 | Call::OrchestratorReport { .. }
+                | Call::OrchestratorWake { .. }
                 | Call::EscalationRequest { .. }
                 | Call::EscalationDecision { .. }
                 | Call::Delegate { .. }
@@ -2296,6 +2305,7 @@ mod tests {
             work: None,
             question: None,
             ask_detail: None,
+            woken: None,
             alive: true,
             starting: false,
             asleep: false,
@@ -2420,6 +2430,21 @@ mod tests {
         }
         let read: TabView = serde_json::from_value(older).unwrap();
         assert_eq!((read.branch, read.pr, read.last_message_at, read.prompt_title), (None, None, None, None));
+    }
+
+    #[test]
+    fn a_wake_event_round_trips_and_a_tab_names_the_wake_it_runs() {
+        let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done.".into(), answers: vec![] };
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report } },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:1:1", "key": "report:1", "event": { "kind": "report", "report": { "machine": "m1", "machine_name": "MacBook", "project": "site", "path": "/w/site", "tab": "tab-1a-3", "text": "Done." } } }),
+        );
+        let woken = TabView { woken: Some("report:1".into()), ..tab_view() };
+        assert_eq!(serde_json::to_value(&woken).unwrap()["woken"], json!("report:1"));
+        let mut older = serde_json::to_value(tab_view()).unwrap();
+        assert_eq!(older.get("woken"), None, "a tab no wake runs in sends no woken");
+        older.as_object_mut().unwrap().remove("woken");
+        assert_eq!(serde_json::from_value::<TabView>(older).unwrap().woken, None);
     }
 
     #[test]

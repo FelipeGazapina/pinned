@@ -4,7 +4,7 @@ use crate::team_call::TEAM_BOX_ENV;
 use crate::stats::{ThreadStats, Tally};
 use crate::pinned_lines;
 use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
-use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
+use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress, WakeEvent};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
 use crate::panel::{DeviceHub, FileServer, Shells};
@@ -1366,6 +1366,7 @@ impl Tab {
             work: work.get(id).map(|cost| cost.clone().with_own(self.tally.stats().cost_usd).total()),
             question: self.question.clone(),
             ask_detail: self.ask_detail.clone().filter(|_| self.status == Some(AgentStatus::NeedsInput)),
+            woken: None,
             alive: self.session.is_some(),
             starting: self.starting,
             asleep: self.asleep,
@@ -1629,6 +1630,8 @@ pub struct Machine {
     sent: Mutex<global::Ledger>,
     /// The ledger's projects in flight, which a tab's view reads while a hand-off holds `sent`.
     turns: global::Turns,
+    /// The ledger's wake events not yet answered, by tab, read as `turns` is.
+    woken: global::Woken,
     /// The questionnaires agents put to the user here. Takes no other lock while held.
     questions: Mutex<crate::questions::Questions>,
     /// Every Captain session's plans, by its Claude session id.
@@ -1889,6 +1892,7 @@ impl Machine {
             compaction: Mutex::new(crate::compaction::Settings::load(dir.as_deref())),
             global_dir,
             turns: sent.turns(),
+            woken: sent.woken(),
             sent: Mutex::new(sent),
             questions: Mutex::new(crate::questions::Questions::load(dir.as_deref())),
             plans: Mutex::new(crate::plan_store::PlanStore::load(dir.as_deref())),
@@ -2202,6 +2206,7 @@ impl Machine {
             Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
             Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
+            Call::OrchestratorWake { request_id, key, event } => json(self.deliver_wake(&request_id, &key, &event)?),
             Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
             Call::EscalationDecision { id, tier, decision } => json(self.receive_escalation_decision(&id, tier, decision)?),
             Call::OpenGlobalOrchestrator => json(self.open_global_orchestrator()?),
@@ -2678,6 +2683,7 @@ impl Machine {
 
     /// `view` with the questionnaire open on its tab, which makes it a question mid-turn.
     fn shown(&self, view: TabView) -> TabView {
+        let view = TabView { woken: self.woken.lock().unwrap().get(&view.id).cloned(), ..view };
         match self.questions.lock().unwrap().open_on(&view.id) {
             Some(open) => crate::questions::shown(view, open),
             None => view,
@@ -4855,7 +4861,7 @@ impl Machine {
                         _ => Handoff::Started { tab: opened["tab"].as_str().unwrap_or_default().to_owned() },
                     };
                     let sender = signed_as(sender, self.global_settings().name);
-                    let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress: Progress::Answered, at: unix_now(), waiting_for_memory: None, boxed: Some(opened.clone()) };
+                    let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress: Progress::Answered, at: unix_now(), waiting_for_memory: None, boxed: Some(opened.clone()), woken: None };
                     self.sent.lock().unwrap().record(handed);
                     return Ok(opened);
                 }
@@ -4943,7 +4949,7 @@ impl Machine {
         // A stopped Capitão that memory lets start, with messages still queued, starts on them all with this one last.
         if waiting_for_memory.is_none() && !runs && sent.queued_on(&tab) > 0 {
             let handoff = self.queue_line(&tab, line, request_id, sent.queued_on(&tab) + 1)?;
-            sent.record(global::Sent { request_id: request_id.to_owned(), sender, project: project.clone(), handoff, progress: Progress::Queued, at: unix_now(), waiting_for_memory: None, boxed: None });
+            sent.record(global::Sent { request_id: request_id.to_owned(), sender, project: project.clone(), handoff, progress: Progress::Queued, at: unix_now(), waiting_for_memory: None, boxed: None, woken: None });
             if let Err(e) = self.start_on_queue(&mut sent, &tab) {
                 eprintln!("pinned: could not start the Capitão of {} on its queue: {e}", project.display());
             }
@@ -4961,7 +4967,7 @@ impl Machine {
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
-        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory, boxed: None };
+        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory, boxed: None, woken: None };
         let answer = handed.answer();
         sent.record(handed);
         drop(sent);
@@ -5081,6 +5087,18 @@ impl Machine {
     /// opening it when missing. It never refuses as busy. A repeat of `request_id` answers the first
     /// outcome without typing.
     pub fn deliver_report(&self, request_id: &str, report: &CaptainReport) -> Result<Handoff, String> {
+        self.deliver_global(request_id, &report.line(), &report.project, None)
+    }
+
+    /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line`, as
+    /// `deliver_report` does, and shows `key` as the tab's `woken` until the turn it starts ends.
+    pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
+        let handoff = self.deliver_global(request_id, &event.line(), "hub", Some(key.to_owned()))?;
+        self.emit_tabs();
+        Ok(handoff)
+    }
+
+    fn deliver_global(&self, request_id: &str, line: &str, sender: &str, woken: Option<String>) -> Result<Handoff, String> {
         let request_id = request_id.trim();
         if request_id.is_empty() {
             return Err("request_id is required".into());
@@ -5090,9 +5108,9 @@ impl Machine {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
         }
         let tab = self.open_global_orchestrator()?;
-        let handoff = self.hand_to(&tab, &report.line(), request_id, BusyPolicy::Queue, &sent)?;
+        let handoff = self.hand_to(&tab, line, request_id, BusyPolicy::Queue, &sent)?;
         let progress = if matches!(handoff, Handoff::Queued { .. }) { Progress::Queued } else { Progress::InFlight };
-        sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now(), waiting_for_memory: None, boxed: None });
+        sent.record(global::Sent { request_id: request_id.to_owned(), sender: sender.to_owned(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now(), waiting_for_memory: None, boxed: None, woken });
         Ok(handoff)
     }
 
@@ -9509,8 +9527,12 @@ impl Machine {
                 }
                 _ => {}
             }
-            self.record_turn(tab, &event);
             let turn_ended = matches!(event.status, AgentStatus::Done | AgentStatus::Failed);
+            // Before the queue types its next line.
+            if turn_ended {
+                self.sent.lock().unwrap().answer_wakes(tab);
+            }
+            self.record_turn(tab, &event);
             if new_session || turn_ended {
                 self.refresh_stats(tab, turn_ended);
             }
@@ -19947,6 +19969,27 @@ while True:
         let folder = dir.join("config/home/.pinned/orquestrador").display().to_string();
         assert_eq!(started(&claude, &global), [&folder, "global-orchestrator", "", "--settings", hooks::GLOBAL_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.", "--append-system-prompt", &format!("{}\n\n{}", global::prompt("Orchestrator", &crate::account::hostname(), 8), taste::Taste::default().brief())]);
         assert_eq!(call(), Ok(first), "a repeated report answers the first outcome");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_wake_types_its_line_once_and_names_its_key_until_its_turn_ends() {
+        let dir = temp("global-wake");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+        let call = || m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report: report.clone() } });
+        let first = call().unwrap();
+        let global = first["tab"].as_str().unwrap().to_owned();
+        assert_eq!(first, json!({ "outcome": "iniciado", "tab": global }));
+        assert_eq!(started(&claude, &global)[8], "[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.");
+        assert_eq!(call(), Ok(first), "a repeated request_id answers the first outcome");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and types nothing");
+        let woken = || m.view(&global).unwrap().woken;
+        assert_eq!(woken(), Some("report:1".into()));
+        m.record_event(hook(&global, AgentStatus::Done));
+        assert_eq!(woken(), None, "the turn the wake started ended");
         let _ = std::fs::remove_dir_all(dir);
     }
 

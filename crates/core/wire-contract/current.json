@@ -1130,6 +1130,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -3860,6 +3885,27 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -17638,6 +17684,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -20344,6 +20415,27 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -33399,6 +33491,13 @@
               },
               "ask_detail": {
                 "description": "While the session waits on an approval or a question mid-turn: the tool call or the question\nit waits on, read from its transcript, such as the command a permission prompt shows.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
                 "type": [
                   "string",
                   "null"
@@ -46617,6 +46716,13 @@
               },
               "ask_detail": {
                 "description": "While the session waits on an approval or a question mid-turn: the tool call or the question\nit waits on, read from its transcript, such as the command a permission prompt shows.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
                 "type": [
                   "string",
                   "null"
@@ -79276,6 +79382,13 @@
               "null"
             ]
           },
+          "woken": {
+            "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "alive": {
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
@@ -79955,6 +80068,13 @@
           },
           "ask_detail": {
             "description": "While the session waits on an approval or a question mid-turn: the tool call or the question\nit waits on, read from its transcript, such as the command a permission prompt shows.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "woken": {
+            "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
             "type": [
               "string",
               "null"
@@ -85397,6 +85517,13 @@
               },
               "ask_detail": {
                 "description": "While the session waits on an approval or a question mid-turn: the tool call or the question\nit waits on, read from its transcript, such as the command a permission prompt shows.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
                 "type": [
                   "string",
                   "null"
@@ -91343,6 +91470,13 @@
               },
               "ask_detail": {
                 "description": "While the session waits on an approval or a question mid-turn: the tool call or the question\nit waits on, read from its transcript, such as the command a permission prompt shows.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line waits in the global orchestrator's queue or started the\nturn it runs. The hub marks the event done once it is gone.",
                 "type": [
                   "string",
                   "null"
@@ -97772,6 +97906,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -100502,6 +100661,27 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -103945,6 +104125,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -106651,6 +106856,27 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              }
             ]
           },
           "RelayEscalation": {

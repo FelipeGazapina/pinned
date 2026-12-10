@@ -786,6 +786,7 @@ mod tests {
             work: None,
             question: None,
             ask_detail: None,
+            woken: None,
             alive: running,
             starting: false,
             asleep: false,

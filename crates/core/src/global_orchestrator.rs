@@ -9,7 +9,7 @@ use crate::history;
 use crate::stats::PrLink;
 use crate::wire::{MachineId, ProjectView, TabId, TabView};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -253,6 +253,9 @@ pub struct Sent {
     /// held its start here. A repeat answers it again and opens nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boxed: Option<serde_json::Value>,
+    /// The key of the wake event this message is the line of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<String>,
 }
 
 impl Sent {
@@ -273,6 +276,9 @@ impl Sent {
 /// The projects whose Capitão runs a turn that a message from the orchestrator started.
 pub type Turns = Arc<Mutex<HashSet<PathBuf>>>;
 
+/// Each tab's wake event whose line waits in its queue or started the turn in flight, by key.
+pub type Woken = Arc<Mutex<HashMap<TabId, String>>>;
+
 /// Every message handed on this machine, newest last, saved with each change.
 pub struct Ledger {
     dir: Option<PathBuf>,
@@ -283,18 +289,24 @@ pub struct Ledger {
     /// What `sent` holds in flight, shared so a tab's view reads it without the ledger's lock,
     /// which a hand-off holds while it starts the tab.
     turns: Turns,
+    /// What `sent` holds of wake events not yet answered, shared as `turns` is.
+    woken: Woken,
 }
 
 impl Ledger {
     pub fn load(dir: Option<&Path>) -> Self {
         let read = |name| dir.map(|d| read_entries(&d.join(name))).unwrap_or_default();
-        let ledger = Ledger { dir: dir.map(Path::to_path_buf), sent: read(LEDGER_FILE), cancelled: read(CANCELLED_FILE), turns: Turns::default() };
+        let ledger = Ledger { dir: dir.map(Path::to_path_buf), sent: read(LEDGER_FILE), cancelled: read(CANCELLED_FILE), turns: Turns::default(), woken: Woken::default() };
         ledger.count_turns();
         ledger
     }
 
     pub fn turns(&self) -> Turns {
         self.turns.clone()
+    }
+
+    pub fn woken(&self) -> Woken {
+        self.woken.clone()
     }
 
     /// The message `request_id`. One taken back is found as cancelled, even while `LEDGER_FILE`
@@ -420,6 +432,18 @@ impl Ledger {
         answered
     }
 
+    /// Marks the wake events in flight on `tab` answered: the turn they started ended.
+    pub fn answer_wakes(&mut self, tab: &str) {
+        let mut changed = false;
+        for sent in self.sent.iter_mut().filter(|s| s.woken.is_some() && s.progress == Progress::InFlight && s.handoff.tab() == tab) {
+            sent.progress = Progress::Answered;
+            changed = true;
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
     /// Makes the message look sent `secs` earlier, to test what age changes.
     #[cfg(test)]
     pub fn backdate(&mut self, request_id: &str, secs: u64) {
@@ -430,6 +454,8 @@ impl Ledger {
 
     fn count_turns(&self) {
         *self.turns.lock().unwrap() = self.sent.iter().filter(|s| s.progress == Progress::InFlight).map(|s| s.project.clone()).collect();
+        let open = self.sent.iter().filter(|s| s.progress != Progress::Answered);
+        *self.woken.lock().unwrap() = open.filter_map(|s| Some((s.handoff.tab().to_owned(), s.woken.clone()?))).collect();
     }
 
     fn changed(&self) {
@@ -515,6 +541,22 @@ impl CaptainReport {
         let id = |text: &str| Some(text.trim()).filter(|t| !t.is_empty() && !t.contains(char::is_whitespace) && !t.contains(']')).unwrap_or("-").to_owned();
         let project = Some(clean(&self.project)).filter(|p| !p.is_empty()).unwrap_or_else(|| "?".into());
         format!("[pinned] Capitão {project} ({}) [{} {}]: {}", clean(&self.machine_name), id(&self.machine), id(&self.tab), crate::pinned_lines::guard(&self.text))
+    }
+}
+
+/// What woke the global Orchestrator, as the hub stores and delivers it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeEvent {
+    Report { report: CaptainReport },
+}
+
+impl WakeEvent {
+    /// The line typed into the Orchestrator's tab.
+    pub fn line(&self) -> String {
+        match self {
+            WakeEvent::Report { report } => report.line(),
+        }
     }
 }
 
@@ -1775,7 +1817,7 @@ mod tests {
         let mut ledger = Ledger::load(Some(dir.path()));
         let turns = ledger.turns();
         let in_turn = || turns.lock().unwrap().iter().cloned().collect::<Vec<PathBuf>>();
-        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1, waiting_for_memory: None, boxed: None };
+        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1, waiting_for_memory: None, boxed: None, woken: None };
         ledger.record(sent("r1", "/p", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
         ledger.record(sent("r0", "/q", Handoff::Queued { tab: "u".into(), position: 1 }, Progress::Queued));
         assert_eq!(in_turn(), Vec::<PathBuf>::new(), "a queued message starts no turn");
@@ -1862,11 +1904,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
         let why = "Linux memory pressure is critical on mac.";
-        ledger.record(Sent { request_id: "r1".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None });
+        ledger.record(Sent { request_id: "r1".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None, woken: None });
         let mut ledger = Ledger::load(Some(dir.path()));
         assert_eq!(ledger.held_for_memory(), BTreeSet::from([PathBuf::from("/p")]));
         assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "na_fila", "tab": "t", "position": 1, "waiting_for_memory": why })));
-        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 2 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None });
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 2 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None, woken: None });
         ledger.cancel("r2");
         assert_eq!(ledger.find("r2").map(Sent::answer), Some(serde_json::json!({ "outcome": "cancelado", "tab": "t" })), "one taken back waits for nothing");
         ledger.forget_cancelled("r2");
@@ -1882,7 +1924,7 @@ mod tests {
         use before_unqueue as old;
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7, waiting_for_memory: None, boxed: None };
+        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7, waiting_for_memory: None, boxed: None, woken: None };
         ledger.record(sent("r1", Handoff::Delivered { tab: "t".into() }, Progress::InFlight));
         ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
         ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2 }, Progress::Queued));
@@ -1913,7 +1955,7 @@ mod tests {
     fn a_cancelled_request_that_an_older_app_then_typed_still_answers_cancelado() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: None, boxed: None });
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: None, boxed: None, woken: None });
         ledger.cancel("r2");
         ledger.forget_cancelled("r2");
         let older = serde_json::json!([{ "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "in_flight", "at": 9 }]);
