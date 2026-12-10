@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn a_box_may_send_the_news_of_a_pull_request_it_watches() {
         let news = serde_json::json!({ "url": "https://github.com/o/r/pull/41", "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": ["lint"] } });
-        let relay = call(serde_json::json!({ "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234:lint", "to": { "kind": "pull_request", "tab": "tab-1", "news": news } }));
+        let relay = call(serde_json::json!({ "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234:da966368ea663ea5", "to": { "kind": "pull_request", "tab": "tab-1", "news": news } }));
         assert_eq!(box_may_send(&relay), Ok(()));
     }
 

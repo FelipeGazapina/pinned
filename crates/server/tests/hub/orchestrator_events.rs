@@ -404,6 +404,42 @@ fn a_captain_report_with_the_host_online_answers_entregue() {
     assert_eq!(launches(&dir, &global.id).lines().filter(|l| *l == captain_report(&mac, &path, &captain).line()).count(), 1, "typed once into the host's Orchestrator");
 }
 
+#[test]
+fn a_captain_report_is_keyed_apart_from_a_pull_requests_news_and_settles_when_its_turn_ends() {
+    let hub = TestHub::start("orch_report_key");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let (_mac, mac, path, captain) = node_with_captain(&hub, &mut client, "mac");
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let failed = pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
+    let ci = failed["request_id"].as_str().unwrap().to_owned();
+
+    // A report sent under the key the pull request's news will have.
+    let report = serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap();
+    let answer = client.hub(json!({ "cmd": "relay", "request_id": ci, "to": { "kind": "orchestrator", "report": report } }));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(answer, Ok(json!({ "outcome": "entregue", "tab": global.id })));
+    let key = format!("report:{ci}");
+    let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap();
+    assert_eq!(row.map(|e| (e.kind, e.state)), Some(("report".to_owned(), "delivered".to_owned())), "the report is stored under report:");
+    assert_eq!(node.machine.tabs().into_iter().find(|t| t.id == global.id).unwrap().woken, Some(key.clone()));
+    assert_eq!(vps.ask(failed), Ok(json!({ "key": ci, "stored": true })), "the report took nothing from the news");
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    let id = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().id;
+    wait_for("the report done once its turn ended", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
+    let again = json!({ "cmd": "relay", "request_id": ci, "to": { "kind": "orchestrator", "report": serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap() } });
+    assert_eq!(client.hub(again), Ok(json!({ "outcome": "entregue", "tab": global.id })), "the same request id again answers the outcome it has");
+}
+
 /// A prompt task of the account `ann` saved as the hub keeps it, with `next_at` set to `next_at`: a
 /// one-time task dated in the past, so it is due. Returns its id.
 fn prompt_task(hub: &TestHub, ann: Uuid, target: Value, next_at: i64) -> String {
@@ -575,7 +611,7 @@ fn a_pull_requests_failed_checks_are_stored_once_wait_for_an_offline_host_and_re
     let vps = machine_with_a_worker(&hub, &mut client, &token);
     let ann = Uuid::parse_str(&view.id).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
     let failed = || pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
 
     assert_eq!(vps.ask(failed()), Ok(json!({ "key": key, "stored": true })));
@@ -614,8 +650,8 @@ fn a_rerun_that_fails_again_wakes_the_orchestrator_again() {
     let ann = Uuid::parse_str(&view.id).unwrap();
     let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let first = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/1";
-    let again = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/2";
+    let first = "ci:https://github.com/o/r/pull/41:abc1234def5678:2b398b0499d64bb9";
+    let again = "ci:https://github.com/o/r/pull/41:abc1234def5678:a7833c40d689ff1b";
     let failed = |run: &str| pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"], "runs": [run] }));
 
     assert_eq!(vps.ask(failed("https://ci/run/1")), Ok(json!({ "key": first, "stored": true })));
@@ -651,6 +687,41 @@ fn a_rerun_that_fails_again_wakes_the_orchestrator_again() {
 }
 
 #[test]
+fn a_pull_requests_news_is_held_to_sane_sizes_before_the_hub_stores_it() {
+    let hub = TestHub::start("orch_pr_bounds");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let relay = |news: Value| vps.ask(json!({ "cmd": "relay", "request_id": "x", "to": { "kind": "pull_request", "tab": "tab-w", "news": news } }));
+
+    let long_url = format!("https://github.com/o/r/pull/41?{}", "a".repeat(600));
+    let refused = relay(json!({ "url": long_url, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": ["lint"] } }));
+    assert_eq!(refused, Err("a pull request's url is longer than 500 bytes, so the hub does not store it".into()));
+    let refused = relay(json!({ "url": PR, "number": 41, "happened": { "kind": "reviewed", "author": "m".repeat(201), "submitted_at": "2026-12-10T09:05:00Z" } }));
+    assert_eq!(refused, Err("a pull request's author is longer than 200 bytes, so the hub does not store it".into()));
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 0, "nothing refused is stored");
+
+    let review = json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:05:00Z", "state": "S".repeat(900), "body": "é".repeat(10_000) });
+    let key = relay(json!({ "url": PR, "number": 41, "happened": review })).unwrap()["key"].as_str().unwrap().to_owned();
+    let stored = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().body;
+    let happened = &stored["news"]["happened"];
+    assert_eq!((happened["state"].as_str().unwrap().chars().count(), happened["body"].as_str().unwrap().chars().count()), (500, 2000), "the text is cut");
+
+    let checks: Vec<String> = (0..150).rev().map(|i| format!("job-{i:03}-{}", "x".repeat(900))).collect();
+    let runs: Vec<String> = (0..150).rev().map(|i| format!("https://ci/run/{i:03}")).collect();
+    let key = relay(json!({ "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": checks, "runs": runs } })).unwrap()["key"].as_str().unwrap().to_owned();
+    let stored = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().body;
+    let happened = &stored["news"]["happened"];
+    let (checks, runs) = (happened["checks"].as_array().unwrap(), happened["runs"].as_array().unwrap());
+    assert_eq!((checks.len(), runs.len()), (100, 100), "the first 100 checks, by name");
+    assert!(checks[0].as_str().unwrap().starts_with("job-000-") && checks[99].as_str().unwrap().starts_with("job-099-"), "{}", checks[0]);
+    assert_eq!((checks[0].as_str().unwrap().chars().count(), runs[0].as_str().unwrap()), (500, "https://ci/run/000"), "each name cut, and still beside its run");
+}
+
+#[test]
 fn a_review_reaches_the_online_hosts_orchestrator_as_one_line() {
     let hub = TestHub::start("orch_pr_review");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
@@ -677,6 +748,34 @@ fn a_review_reaches_the_online_hosts_orchestrator_as_one_line() {
 }
 
 #[test]
+fn a_woken_orchestrators_remind_me_is_saved_on_the_hub_and_its_activity_says_alone() {
+    let hub = TestHub::start("orch_woken_remind");
+    let (token, _) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let failed = pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
+    let key = vps.ask(failed).unwrap()["key"].as_str().unwrap().to_owned();
+    wait_for("the Orchestrator woken by the failure", || node.machine.tabs().into_iter().any(|t| t.orchestrator_global && t.woken.as_deref() == Some(key.as_str())));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    client.wait("the woken tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global.id.as_str() && t["woken"] == key.as_str()));
+
+    let answer = ask_socket(&dir, &json!({ "kind": "remind", "message": "Check CI again", "when": { "in-minutes": 30 }, "tab": global.id }));
+    assert!(answer["Ok"].as_str().is_some_and(|a| a.starts_with("Reminder ") && a.contains("The hub keeps it")), "{answer}");
+    let rows = client.hub(json!({ "cmd": "agent_audit" })).unwrap();
+    let row = rows.as_array().unwrap().iter().find(|r| r["tab"] == global.id.as_str() && r["action"] == "save_schedule").unwrap_or_else(|| panic!("{rows}"));
+    assert_eq!(row["outcome"], "done", "{row}");
+    let detail = row["detail"].as_str().unwrap();
+    let alone = format!("alone · {key} · {} · saved \"Check CI again\"; next: ", pinned_core::reminders::HUB_REASON);
+    assert!(detail.starts_with(&alone), "{detail}");
+}
+
+#[test]
 fn an_older_host_leaves_a_pull_requests_news_waiting() {
     let hub = TestHub::start("orch_pr_old");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
@@ -690,7 +789,7 @@ fn an_older_host_leaves_a_pull_requests_news_waiting() {
     client.wait_machines(&[("old", true)]);
     let ann = Uuid::parse_str(&view.id).unwrap();
     let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
-    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
     let body = json!({ "kind": "pull_request", "news": { "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] } } });
     assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, key, "pull_request", &body)).unwrap());
 

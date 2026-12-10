@@ -110,6 +110,10 @@ impl Reminders {
     }
 }
 
+/// The reason the `save_schedule` of `remind_me` carries to the hub, which a turn a wake event
+/// started needs for every Write act: its Agent activity reads `alone · <event> · <this>`.
+pub const HUB_REASON: &str = "it set itself a reminder to check back (remind_me)";
+
 /// The one-time task on the hub that `remind_me` in the global Orchestrator's tab `tab` saves: it
 /// types `message` into the Orchestrator at `due`, on whichever machine hosts it then. Written in
 /// UTC, the zone every hub reads.
