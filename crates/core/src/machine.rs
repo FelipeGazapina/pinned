@@ -753,11 +753,7 @@ impl Screen {
                 return blocker;
             }
         }
-        let (rows, cols) = self.size;
-        let mut parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-        parser.process(self.kept.make_contiguous());
-        let (_, width) = parser.screen().size();
-        let lines: Vec<String> = parser.screen().rows(0, width).collect();
+        let lines = self.lines();
         let blocker = if crate::menu_watch::menu_top(&lines).is_some() {
             Some(Blocker::Menu)
         } else if crate::menu_watch::dialog_on(&lines) {
@@ -767,6 +763,25 @@ impl Screen {
         };
         self.read = Some((self.fed, blocker));
         blocker
+    }
+
+    /// The screen's rows, from the kept bytes replayed into a terminal of the session's size.
+    fn lines(&mut self) -> Vec<String> {
+        let (rows, cols) = self.size;
+        let mut parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+        parser.process(self.kept.make_contiguous());
+        let (_, width) = parser.screen().size();
+        parser.screen().rows(0, width).collect()
+    }
+
+    /// Whether the menu that opened when the session asked is still up, unanswered, and shows
+    /// `text`, so a key typed now answers that menu.
+    fn asks_with(&mut self, text: &str) -> bool {
+        if !self.watch.as_ref().is_some_and(|watch| !watch.answered(Instant::now())) {
+            return false;
+        }
+        let lines = self.lines();
+        crate::menu_watch::menu_top(&lines).is_some() && lines.iter().any(|line| line.contains(text))
     }
 
     /// Replays the screen to `sink`, then keeps it for live output. Holding the lock across both
@@ -3773,6 +3788,8 @@ impl Machine {
         // Only once the screen has moved on: dropping a session echoes the EOF it sends as "^D", which
         // would otherwise reach the viewers. It kills it silently, so its exit can't be mistaken for the new one's.
         drop(old);
+        // What the old session asked can't be answered in the new one.
+        self.escalations.cancel_for_tab(tab);
         let started = SystemTime::now();
         let (me, exited) = (self.me.clone(), tab.to_owned());
         let pty = pty::Session::spawn(
@@ -4025,6 +4042,7 @@ impl Machine {
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
         self.escalations.cancel_for_tab(tab);
+        self.escalations.decider_gone(tab);
         self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
         let path = self.launch.path_env.clone();
         for id in self.delegates.running_under(tab) {
@@ -5210,12 +5228,18 @@ impl Machine {
         Ok(true)
     }
 
-    /// Resolves a permission, startup screen, or open question through Tier 1 (Captain) -> Tier 2
-    /// (Global Orchestrator) -> Tier 3 (`AskHuman`). A worker's tool permission is held: its
-    /// Captain may still decide it once the Global Orchestrator is asked too, and it reaches the
-    /// user only when the Global Orchestrator passes it on, no one is there to ask, or no one
-    /// decides within `HELD_WAIT`.
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
+        self.escalate_watched(tab, subject, None)
+    }
+
+    /// Resolves a permission, startup screen, or open question through Tier 1 (Captain) -> Tier 2
+    /// (Global Orchestrator) -> Tier 3 (`AskHuman`). A worker's tool permission is held for
+    /// `escalation::HOLD`: its Captain may still decide it once the Global Orchestrator is asked
+    /// too, and it goes to the user, in Claude Code's own dialog, when the Global Orchestrator
+    /// passes it on, no one is there to ask, the hold ends, its hook hangs up or the user answers
+    /// that dialog first. A hook waits on `peer`: once it hangs up, as when Claude Code cut it off
+    /// or ended, no decision could reach Claude Code through it.
+    fn escalate_watched(&self, tab: &str, subject: crate::escalation::Subject, peer: Option<hooks::Peer>) -> crate::escalation::Outcome {
         use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
         let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
@@ -5254,9 +5278,17 @@ impl Machine {
         };
 
         let (id, _guard) = self.escalations.open_local(tab, subject.clone(), Decider::Captain, None);
+        if held {
+            self.escalations.hold(&id);
+        }
+        if let Some(peer) = peer {
+            let releaser = self.escalations.releaser(&id);
+            peer.on_hangup(move || releaser.release());
+        }
         let mut captain_note: Option<String> = None;
         let wait_orchestrator = |id: &str| if held { self.escalations.wait_held(id, Decider::Orchestrator) } else { self.escalations.wait_tier(id, Decider::Orchestrator) };
-        // With no Global Orchestrator to ask, a held permission stays with the Captain it went to.
+        // With no Global Orchestrator to ask, a held permission stays with the Captain it went to,
+        // while its tab is open.
         let unreached = |id: &str, reason: String| {
             if !held || !self.escalations.back_to_captain(id) {
                 return Outcome::AskHuman { reason };
@@ -5443,20 +5475,48 @@ impl Machine {
             other => return Err(format!("unknown decision {other:?}: use allow, deny, answer, or escalate")),
         };
         match self.escalations.apply_decision(id, actor, tab, full_access, read_only, parsed)? {
-            ApplyResult::Local(summary) => Ok(summary),
             ApplyResult::RelayBack { origin_machine, id, decision, summary } => {
-                self.call_hub(HubCall::Relay {
+                let answered = self.call_hub(HubCall::Relay {
                     request_id: format!("esc-dec:{id}"),
                     to: global::RelayTo::EscalationDecision { machine: origin_machine, id, tier: actor, decision },
                 })?;
-                Ok(summary)
+                // The origin answers what became of it. An origin older than that answers "recorded" only.
+                Ok(answered.as_str().filter(|answer| *answer != "recorded").map_or(summary, str::to_owned))
             }
+            applied => Ok(self.finish_decision(id, applied)),
         }
     }
 
     pub fn receive_escalation_decision(&self, id: &str, tier: crate::escalation::Decider, decision: crate::escalation::Decision) -> Result<String, String> {
-        self.escalations.apply_remote_decision(id, tier, decision)?;
-        Ok("recorded".into())
+        let applied = self.escalations.apply_remote_decision(id, tier, decision)?;
+        Ok(self.finish_decision(id, applied))
+    }
+
+    /// What a decision on `id` here did. One that came once its hook ended is typed into the dialog
+    /// of Claude Code the worker shows for it: `1`, its Yes, to allow, Esc to deny. Only while the
+    /// menu that opened with it is up, unanswered and shows the call: else nothing is typed, and
+    /// the id is the user's from then on.
+    fn finish_decision(&self, id: &str, applied: crate::escalation::ApplyResult) -> String {
+        use crate::escalation::{summarize_tool, ApplyResult, Decision, Subject};
+        let (tab, subject, decision, summary) = match applied {
+            ApplyResult::Dialog { tab, subject, decision, summary } => (tab, subject, decision, summary),
+            ApplyResult::Local(summary) | ApplyResult::RelayBack { summary, .. } => return summary,
+        };
+        let shown = match &subject {
+            Subject::ToolPermission { tool, input, detail } if detail.is_empty() => summarize_tool(tool, input),
+            Subject::ToolPermission { detail, .. } => detail.clone(),
+            _ => String::new(),
+        };
+        let line: String = shown.lines().next().unwrap_or_default().trim().chars().take(40).collect();
+        let open = !line.is_empty() && self.tab(&tab, |t| t.screen.clone()).is_ok_and(|screen| screen.lock().unwrap().asks_with(&line));
+        let key: &[u8] = if matches!(decision, Decision::Allow { .. }) { b"1" } else { b"\x1b" };
+        if !open || self.write_input(&tab, key).is_err() {
+            return self.escalations.dialog_gone(id);
+        }
+        match decision {
+            Decision::Allow { .. } => format!("{summary} Typed into the worker's open dialog of Claude Code, after its hook stopped waiting."),
+            _ => format!("{summary} The worker's open dialog of Claude Code was refused with Esc, after its hook stopped waiting: the worker stopped, and your reason did not reach it, so send it to the worker."),
+        }
     }
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
@@ -5735,6 +5795,7 @@ impl Machine {
     /// What waits on the user across the account's machines, for the `waiting` tool.
     fn waiting(&self) -> Result<Vec<global::Waiting>, String> {
         let mut waiting = self.projects_overview()?.waiting;
+        self.list_held(&mut waiting);
         waiting.extend(self.confirmations_waiting());
         Ok(waiting)
     }
@@ -5759,8 +5820,43 @@ impl Machine {
                 machine_name: confirmation.machine_name,
                 tab: confirmation.tab,
                 questions: None,
+                escalation: None,
             })
             .collect()
+    }
+
+    /// Puts each held permission of this machine in `waiting` with its id: on the entry of the
+    /// tab that asked, when it has none yet, else as one of its own.
+    fn list_held(&self, waiting: &mut Vec<global::Waiting>) {
+        use crate::escalation::{summarize_tool, Subject};
+        let (machine, machine_name) = self.machine_ids();
+        for held in self.escalations.held() {
+            let escalation = Some(global::WaitingEscalation { id: held.id, state: held.state });
+            if let Some(listed) = waiting.iter_mut().find(|w| w.machine == machine && w.tab == held.tab && w.escalation.is_none()) {
+                listed.escalation = escalation;
+                continue;
+            }
+            let (tool, detail) = match held.subject {
+                Subject::ToolPermission { tool, input, detail } => (Some(tool.clone()), Some(if detail.is_empty() { summarize_tool(&tool, &input) } else { detail })),
+                _ => (None, None),
+            };
+            let (project, title) = self.tab(&held.tab, |t| (Some(t.cwd.display().to_string()), t.title.clone())).unwrap_or_default();
+            waiting.push(global::Waiting {
+                machine: machine.clone(),
+                machine_name: machine_name.clone(),
+                tab: held.tab,
+                kind: global::WaitingKind::NeedsInput,
+                ask: Some(global::AskKind::Approval),
+                tool,
+                detail,
+                project,
+                title,
+                message: None,
+                since: None,
+                questions: None,
+                escalation,
+            });
+        }
     }
 
     /// The latest replies of `project`'s Capitão, for the `read_captain` tool, as the hub's MCP
@@ -7665,7 +7761,7 @@ impl Machine {
     /// them; every other message, a connector session's callbacks and the reminders tools, goes to `other`.
     pub fn listen(&self, other: impl Fn(Message) -> Result<String, String> + Send + Sync + 'static) -> std::io::Result<()> {
         let me = self.me.clone();
-        hooks::answer(self.launch.sock.clone(), move |message| {
+        hooks::answer(self.launch.sock.clone(), move |message, peer| {
             let Some(machine) = me.upgrade() else { return hooks::Answer::from(Err("pinned is shutting down".to_owned())) };
             let reply = match message {
                 Message::Agent(event) => {
@@ -7708,7 +7804,7 @@ impl Machine {
                 Message::Team { tab, task, tool } => machine.team_tool(tab.as_deref(), task.as_deref(), tool),
                 Message::Bunny { tab, task, call } => machine.bunny(tab.as_deref(), task.as_deref(), call),
                 Message::Guard { tab, tool, input } => machine.guard(&tab, &tool, &input),
-                Message::Escalate { tab, subject } => serde_json::to_string(&machine.escalate(&tab, subject)).map_err(|e| e.to_string()),
+                Message::Escalate { tab, subject } => serde_json::to_string(&machine.escalate_watched(&tab, subject, Some(peer))).map_err(|e| e.to_string()),
                 message => other(message),
             };
             reply.into()
@@ -9063,6 +9159,7 @@ impl Machine {
                 }
                 screen.watch = None;
             }
+            self.escalations.answered_on_screen(&tab);
             changed |= self
                 .tab(&tab, |t| {
                     let asked = t.status == Some(AgentStatus::NeedsInput) && t.interrupted;
@@ -9715,6 +9812,7 @@ impl Machine {
         if screen.lock().unwrap().session != session {
             return;
         }
+        self.escalations.cancel_for_tab(tab);
         if let Some(account) = signing_in {
             self.sign_in_changed(&account);
         }
@@ -28302,6 +28400,243 @@ Review each worker's diff before you accept its work.";
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A machine that hosts the Global Orchestrator, with the Captain of `app`, the Global
+    /// Orchestrator and a worker of that Captain, each a pty running cat, which writes what it is
+    /// typed to its own file.
+    #[cfg(unix)]
+    struct Ladder {
+        m: Arc<Machine>,
+        dir: PathBuf,
+        captain: TabId,
+        global: TabId,
+        worker: TabId,
+        cap_inbox: PathBuf,
+        global_inbox: PathBuf,
+        worker_inbox: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn ladder(name: &str, host: bool) -> Ladder {
+        let dir = temp(name);
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox, worker_inbox) = (dir.join("cap.bin"), dir.join("global.bin"), dir.join("worker.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        m.set_global_settings(global::Settings { host, ..global::Settings::default() }).unwrap();
+        let worker = add_worker_for(&m, &project, &captain);
+        let (seen, sink) = viewer();
+        m.spawn(&worker, sh(&format!("stty raw -echo; echo ready; exec cat > '{}'", worker_inbox.display())), pty::size(80, 24)).unwrap();
+        m.attach(&worker, "test".into(), sink).unwrap();
+        wait_for("worker stty", || text(&seen).contains("ready"));
+        Ladder { m, dir, captain, global, worker, cap_inbox, global_inbox, worker_inbox }
+    }
+
+    #[cfg(unix)]
+    fn bash(command: &str) -> crate::escalation::Subject {
+        crate::escalation::Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": command }), detail: command.into() }
+    }
+
+    /// The worker's permission for Bash `command`, asked on a thread, and where its outcome arrives.
+    #[cfg(unix)]
+    fn ask_held(l: &Ladder, command: &str) -> std::sync::mpsc::Receiver<crate::escalation::Outcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (m, worker, subject) = (l.m.clone(), l.worker.clone(), bash(command));
+        std::thread::spawn(move || {
+            let _ = tx.send(m.escalate(&worker, subject));
+        });
+        rx
+    }
+
+    /// The worker draws Claude Code's permission menu for `command` mid-turn, as its hooks report it.
+    #[cfg(unix)]
+    fn worker_shows_menu(l: &Ladder, command: &str) {
+        l.m.record_event(AgentEvent { session: Some("s-worker".into()), ..hook(&l.worker, AgentStatus::Working) });
+        show(&l.m, &l.worker, &format!("\x1b[2J\x1b[H Bash command\r\n\r\n   {command}\r\n\r\n Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No, and tell Claude what to do differently (esc)\r\n"));
+        l.m.record_event(AgentEvent { message: Some("Claude needs your permission to use Bash".into()), session: Some("s-worker".into()), ..hook(&l.worker, AgentStatus::NeedsInput) });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_permission_the_user_answers_in_claude_codes_dialog_ends_its_hold_and_takes_no_decision_after() {
+        use crate::escalation::Outcome;
+        let l = ladder("held-on-screen", true);
+        l.m.escalations.set_waits(Duration::from_millis(100), Duration::from_millis(100));
+        let asked = ask_held(&l, "cargo test");
+        let id = wait_escalation_id(&l.cap_inbox, 0);
+        worker_shows_menu(&l, "cargo test");
+        assert!(l.m.escalations.has_pending_for_tab(&l.worker));
+        show(&l.m, &l.worker, "\x1b[5;1H\x1b[J \u{23fa} Bash(cargo test)\r\n   Running\u{2026}\r\n");
+        l.m.clear_answered_asks(Instant::now() + crate::menu_watch::SETTLE * 2);
+        assert_eq!(asked.recv_timeout(Duration::from_secs(5)), Ok(Outcome::AskHuman { reason: "decidido na tela do usuário".into() }), "the hook lets go once the user answered");
+        assert!(!l.m.escalations.has_pending_for_tab(&l.worker), "the task's time limit counts again");
+        let on_screen = Ok(format!("escalation {id}: decidido na tela do usuário. This decision was not applied."));
+        assert_eq!(l.m.decide_permission(&l.global, &id, "allow", None, None), on_screen);
+        assert_eq!(l.m.decide_permission(&l.captain, &id, "deny", Some("no".into()), None), on_screen);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read(&l.worker_inbox).unwrap(), b"", "nothing was typed into the worker");
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_late_decision_on_a_held_permission_is_typed_into_its_open_dialog_once_and_waiting_lists_it_till_then() {
+        use crate::escalation::Outcome;
+        let l = ladder("held-late", true);
+        l.m.escalations.set_waits(Duration::from_millis(100), Duration::from_millis(100));
+        l.m.escalations.set_hold(Duration::from_millis(1500));
+        let asked = ask_held(&l, "cargo test");
+        let id = wait_escalation_id(&l.cap_inbox, 0);
+        worker_shows_menu(&l, "cargo test");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(5)), Ok(Outcome::AskHuman { reason: "no Captain or Global Orchestrator decided within the hold".into() }));
+        assert!(!l.m.escalations.has_pending_for_tab(&l.worker), "the hold no longer pauses the task's time limit");
+        let listed = |m: &Machine| m.waiting().unwrap().into_iter().filter_map(|w| Some((w.tab, w.escalation?))).collect::<Vec<_>>();
+        let in_dialog = global::WaitingEscalation { id: id.clone(), state: "in Claude Code's dialog on the user's screen: a decision now is typed into it, unless the user answers it first, which leaves it decidido na tela do usuário".into() };
+        assert_eq!(listed(&l.m), vec![(l.worker.clone(), in_dialog)]);
+
+        assert_eq!(l.m.decide_permission(&l.captain, &id, "allow", None, None), Ok("Approved by Captain. Typed into the worker's open dialog of Claude Code, after its hook stopped waiting.".into()));
+        assert_eq!(typed(&l.worker_inbox, b"1"), b"1", "its Yes");
+        assert_eq!(l.m.decide_permission(&l.global, &id, "allow", None, None), Ok(format!("escalation {id} was already decided: Approved by Captain. This decision was dropped.")));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read(&l.worker_inbox).unwrap(), b"1", "typed once");
+        assert_eq!(listed(&l.m), vec![], "a decided permission waits on no one");
+
+        // A dialog the user answers after the hold is theirs: waiting says so, and no key is typed.
+        l.m.record_event(hook(&l.captain, AgentStatus::Done));
+        l.m.record_event(hook(&l.global, AgentStatus::Done));
+        let asked = ask_held(&l, "cargo build");
+        let id = wait_escalation_id(&l.cap_inbox, 1);
+        worker_shows_menu(&l, "cargo build");
+        assert!(asked.recv_timeout(Duration::from_secs(5)).is_ok());
+        show(&l.m, &l.worker, "\x1b[5;1H\x1b[J \u{23fa} Bash(cargo build)\r\n   Running\u{2026}\r\n");
+        l.m.clear_answered_asks(Instant::now() + crate::menu_watch::SETTLE * 2);
+        assert_eq!(listed(&l.m), vec![(l.worker.clone(), global::WaitingEscalation { id: id.clone(), state: "decidido na tela do usuário".into() })]);
+        assert_eq!(l.m.decide_permission(&l.global, &id, "allow", None, None), Ok(format!("escalation {id}: decidido na tela do usuário. This decision was not applied.")));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read(&l.worker_inbox).unwrap(), b"1");
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_permission_whose_captain_closes_goes_on_at_once() {
+        use crate::escalation::Outcome;
+        // To the Global Orchestrator.
+        let l = ladder("held-captain-closes", true);
+        l.m.escalations.set_waits(Duration::from_secs(30), Duration::from_secs(30));
+        let asked = ask_held(&l, "cargo test");
+        let id = wait_escalation_id(&l.cap_inbox, 0);
+        let closed = Instant::now();
+        l.m.close_tab(&l.captain);
+        assert_eq!(wait_escalation_id(&l.global_inbox, 0), id);
+        assert!(closed.elapsed() < Duration::from_secs(10), "it did not wait out the Captain's turn");
+        assert_eq!(l.m.decide_permission(&l.global, &id, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
+        assert_eq!(asked.recv_timeout(Duration::from_secs(5)), Ok(Outcome::Allow { by: crate::escalation::Decider::Orchestrator, note: None }));
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+
+        // With no Global Orchestrator, to the user's dialog.
+        let l = ladder("held-captain-closes-alone", false);
+        l.m.escalations.set_waits(Duration::from_secs(30), Duration::from_secs(30));
+        let asked = ask_held(&l, "cargo test");
+        wait_escalation_id(&l.cap_inbox, 0);
+        l.m.close_tab(&l.captain);
+        assert!(matches!(asked.recv_timeout(Duration::from_secs(5)), Ok(Outcome::AskHuman { .. })), "not kept for a Captain that is gone");
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_permission_ends_when_its_session_restarts_or_exits_and_frees_the_time_limit() {
+        use crate::escalation::Outcome;
+        let l = ladder("held-session-ends", true);
+        l.m.escalations.set_waits(Duration::from_secs(30), Duration::from_secs(30));
+        let asked = ask_held(&l, "cargo test");
+        let id = wait_escalation_id(&l.cap_inbox, 0);
+        assert!(l.m.escalations.has_pending_for_tab(&l.worker));
+        // Started again, as set_model or an account switch does.
+        l.m.spawn(&l.worker, sh("exec sleep 30"), pty::size(80, 24)).unwrap();
+        assert_eq!(asked.recv_timeout(Duration::from_secs(5)), Ok(Outcome::AskHuman { reason: "session closed".into() }));
+        assert!(!l.m.escalations.has_pending_for_tab(&l.worker));
+        assert_eq!(l.m.decide_permission(&l.captain, &id, "allow", None, None), Ok(format!("escalation {id}: its session ended before a decision, so this decision was not applied.")));
+
+        l.m.record_event(hook(&l.captain, AgentStatus::Done));
+        l.m.spawn(&l.worker, sh("sleep 1; exit 3"), pty::size(80, 24)).unwrap();
+        let asked = ask_held(&l, "cargo build");
+        wait_escalation_id(&l.cap_inbox, 1);
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)), Ok(Outcome::AskHuman { reason: "session closed".into() }), "claude exited, or crashed");
+        assert!(!l.m.escalations.has_pending_for_tab(&l.worker));
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_permission_ends_when_its_hook_hangs_up() {
+        let l = ladder("held-hangup", true);
+        l.m.escalations.set_waits(Duration::from_secs(30), Duration::from_secs(30));
+        l.m.listen(|_| Ok(String::new())).unwrap();
+        let mut hook = crate::ipc::UnixStream::connect(l.dir.join("pinned.sock")).unwrap();
+        std::io::Write::write_all(&mut hook, format!("{}\n", serde_json::to_string(&Message::Escalate { tab: l.worker.clone(), subject: bash("cargo test") }).unwrap()).as_bytes()).unwrap();
+        let id = wait_escalation_id(&l.cap_inbox, 0);
+        assert!(l.m.escalations.has_pending_for_tab(&l.worker));
+        drop(hook);
+        wait_for("the hook's hangup to end the hold", || !l.m.escalations.has_pending_for_tab(&l.worker));
+        assert_eq!(l.m.decide_permission(&l.captain, &id, "allow", None, None), Ok(format!("escalation {id}: decidido na tela do usuário. This decision was not applied.")), "no dialog pinned can see is open, so nothing is typed");
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_remote_captain_decides_what_the_global_orchestrator_on_its_machine_was_asked_about_too() {
+        use crate::escalation::{Decider, Decision, RelayEscalation};
+        let l = ladder("remote-captain", true);
+        let relayed = Arc::new(Mutex::new(vec![]));
+        let seen = relayed.clone();
+        l.m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::EscalationDecision { id, tier, decision, .. }, .. } => {
+                let mut seen = seen.lock().unwrap();
+                seen.push((id, tier, decision));
+                // An origin before this change answers "recorded"; one after, what became of it.
+                Ok(if seen.len() == 1 { json!("recorded") } else { json!("escalation esc-r1 was already decided: Approved by Captain. This decision was dropped.") })
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let esc = |tier, tab: &str| RelayEscalation {
+            id: "esc-r1".into(),
+            origin_machine: "m-worker".into(),
+            origin_machine_name: "Laptop".into(),
+            origin_tab: "w9".into(),
+            project: "/w/app".into(),
+            requester_title: "Worker".into(),
+            requester_is_captain: false,
+            target_tier: tier,
+            target_machine: None,
+            target_tab: Some(tab.into()),
+            subject: bash("cargo test"),
+            captain_note: None,
+        };
+        assert_eq!(l.m.receive_escalation(esc(Decider::Captain, &l.captain)), Ok("delivered".into()));
+        assert_eq!(l.m.receive_escalation(esc(Decider::Orchestrator, &l.global)), Ok("delivered".into()));
+        assert_eq!(l.m.decide_permission(&l.captain, "esc-r1", "allow", None, None), Ok("Approved by Captain.".into()));
+        assert_eq!(l.m.decide_permission(&l.global, "esc-r1", "deny", Some("no".into()), None), Ok("escalation esc-r1 was already decided: Approved by Captain. This decision was dropped.".into()), "the origin's answer");
+        assert_eq!(
+            *relayed.lock().unwrap(),
+            vec![("esc-r1".to_owned(), Decider::Captain, Decision::Allow { note: None }), ("esc-r1".to_owned(), Decider::Orchestrator, Decision::Deny { reason: "no".into() })]
+        );
+        l.m.quit();
+        let _ = std::fs::remove_dir_all(&l.dir);
     }
 
     #[test]
