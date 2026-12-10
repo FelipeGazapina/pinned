@@ -271,6 +271,42 @@ fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
     assert!(old.calls("orchestrator_wake") >= 6, "each pass offered it");
 }
 
+#[test]
+fn an_older_host_app_gets_a_captain_report_as_orchestrator_report() {
+    let hub = TestHub::start("orch_wake_report_old");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "old", "linux").unwrap();
+    let reports = Arc::new(Mutex::new(vec![]));
+    let heard = reports.clone();
+    let old = RawMachine::start(&hub.url, &machine_token, move |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        "orchestrator_report" => {
+            heard.lock().unwrap().push(call.clone());
+            RawReply::Ok(json!({ "outcome": "entregue", "tab": "orch-tab" }))
+        }
+        cmd => RawReply::Err(format!("this machine runs pinned 0.18.0, which can't answer that: unknown variant `{cmd}`")),
+    });
+    client.wait_machines(&[("old", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+    let body = serde_json::to_value(WakeEvent::Report { report }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &body)).unwrap());
+    let id = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
+
+    hub.runtime.block_on(deliver(hub.hub().clone(), account));
+
+    assert_eq!(old.calls("orchestrator_wake"), 1, "the wake is offered first");
+    let sent = reports.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "the old app gets the report once, as orchestrator_report");
+    assert_eq!(sent[0]["request_id"], format!("ev:{id}:1"));
+    assert_eq!(sent[0]["report"]["text"], "Done: PR #12 is open.");
+    let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:1")).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.tab.as_deref(), row.tries), ("done", Some("orch-tab"), 1));
+}
+
 /// The report a Captain on the node `machine` at `path` sends up from `tab`. The hub fills in the
 /// machine's id and name, so a node named `mac` reads as `mac` here.
 fn captain_report(machine: &str, path: &str, tab: &str) -> CaptainReport {

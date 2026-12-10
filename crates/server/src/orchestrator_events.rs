@@ -9,6 +9,7 @@ use pinned_core::link::is_unknown_command;
 use pinned_core::wire::{Call, MachineId, TabView};
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// How long a claim holds before another pass may claim the event again.
 const LEASE_SECS: i64 = 120;
@@ -71,8 +72,9 @@ pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
 }
 
 /// Claims each event of the account a pass may claim for the host and hands it over with
-/// `Call::OrchestratorWake`. An app too old to know the call, or a host gone offline, puts the event
-/// back to waiting with its try given back.
+/// `Call::OrchestratorWake`. An app too old to know the call takes a Captain report as
+/// `Call::OrchestratorReport`; any other refusal, or a host gone offline, puts the event back to
+/// waiting with its try given back.
 pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
     let events = match hub.db.claimable_orchestrator_events(account.id, REDELIVER_SECS, BATCH).await {
         Ok(events) if !events.is_empty() => events,
@@ -96,7 +98,8 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
                 continue;
             }
         };
-        let call = Call::OrchestratorWake { request_id: format!("ev:{}:{}", claimed.id, claimed.tries), key: claimed.key.clone(), event: wake };
+        let request_id = format!("ev:{}:{}", claimed.id, claimed.tries);
+        let call = Call::OrchestratorWake { request_id: request_id.clone(), key: claimed.key.clone(), event: wake.clone() };
         match hub.call_machine(&account, &machine, call, WAIT).await {
             Ok(answer) => {
                 let Some(tab) = answer["tab"].as_str() else { continue };
@@ -110,8 +113,11 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
                 }
             }
             Err(Unanswered::Refused(e)) if is_unknown_command(&e) || !account.is_online(&machine) => {
-                if let Err(e) = hub.db.release_orchestrator_event(account.id, claimed.id).await {
-                    eprintln!("pinned-server: could not put wake event {} of account {} back to waiting: {e}", claimed.id, account.id);
+                let handed = is_unknown_command(&e) && report_to_older_app(&hub, &account, &machine, claimed.id, &request_id, &wake).await;
+                if !handed {
+                    if let Err(e) = hub.db.release_orchestrator_event(account.id, claimed.id).await {
+                        eprintln!("pinned-server: could not put wake event {} of account {} back to waiting: {e}", claimed.id, account.id);
+                    }
                 }
             }
             // Its lease runs out and a later pass tries again, counting this try.
@@ -127,6 +133,27 @@ pub async fn tabs_changed(hub: Arc<Hub>, account: Arc<Account>, machine: Machine
     if settle(&hub, &account, &machine, &tabs).await {
         deliver(hub, account).await;
     }
+}
+
+/// Hands a Captain report to an app too old for `Call::OrchestratorWake`, as `Call::OrchestratorReport`,
+/// the call every app knows. Such an app never shows its turn as `woken`, so an answer that names a
+/// tab marks the event delivered and done at once. Returns whether the app took the report: a `false`
+/// leaves the caller to release the claim.
+async fn report_to_older_app(hub: &Hub, account: &Account, machine: &str, id: Uuid, request_id: &str, wake: &WakeEvent) -> bool {
+    let WakeEvent::Report { report } = wake;
+    let call = Call::OrchestratorReport { request_id: request_id.to_owned(), report: report.clone() };
+    let Ok(answer) = hub.call_machine(account, machine, call, WAIT).await else { return false };
+    let Some(tab) = answer["tab"].as_str().filter(|tab| !tab.is_empty()) else { return false };
+    match hub.db.delivered_orchestrator_event(account.id, id, tab, machine).await {
+        Ok(true) => {
+            if let Err(e) = hub.db.done_orchestrator_event(account.id, id).await {
+                eprintln!("pinned-server: could not mark wake event {id} of account {} done: {e}", account.id);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("pinned-server: could not mark wake event {id} of account {} delivered: {e}", account.id),
+    }
+    true
 }
 
 /// Marks done each event delivered to `machine` whose tab in `tabs` no longer names it: whether any was.
