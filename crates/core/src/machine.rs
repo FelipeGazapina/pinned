@@ -892,14 +892,13 @@ struct Dropped {
 }
 
 /// What a closed tab leaves to end once its session is gone: the delegates running under it, its
-/// thread's task, the task and worktree the tab had, and the worktrees the tabs still open own, which stay.
+/// thread's task, and the task and worktree the tab had.
 struct Closed {
     tab: TabId,
     delegates: Vec<String>,
     thread: Option<String>,
     task: Option<String>,
     made: Option<PathBuf>,
-    owned: Vec<PathBuf>,
 }
 
 struct Tab {
@@ -4090,13 +4089,12 @@ impl Machine {
         self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
         let delegates = self.delegates.running_under(tab);
         let thread = self.thread_task(tab, false);
-        let (closed, owned, last, gone) = {
+        let (closed, last, gone) = {
             let mut tabs = self.tabs.lock().unwrap();
             let closed = tabs.remove(tab);
-            let owned: Vec<PathBuf> = tabs.values().filter_map(|t| t.made.clone()).collect();
             // A session no other tab holds is gone, and its plans with it.
             let gone = closed.as_ref().and_then(|t| t.claude_session.clone().or(t.ended_session.clone()).or(t.left_session.clone())).filter(|s| !tabs.values().any(|t| t.holds(s)));
-            (closed, owned, tabs.is_empty(), gone)
+            (closed, tabs.is_empty(), gone)
         };
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
@@ -4106,11 +4104,12 @@ impl Machine {
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
-        (last, Closed { tab: tab.to_owned(), delegates, thread, task, made, owned })
+        (last, Closed { tab: tab.to_owned(), delegates, thread, task, made })
     }
 
-    /// Stops what the closed tab held and removes the worktrees no open tab owns.
-    fn end_closed(&self, Closed { tab, delegates, thread, task, made, owned }: Closed) {
+    /// Stops what the closed tab held and removes the worktrees no open tab made or works in. The
+    /// tabs are read as each goes, not at the close: a thread reopened in one since works there.
+    fn end_closed(&self, Closed { tab, delegates, thread, task, made }: Closed) {
         let path = self.launch.path_env.clone();
         for id in delegates {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -4119,8 +4118,9 @@ impl Machine {
             let _ = self.delegates.cancel_tree(&task, "its thread was closed", path.as_deref());
         }
         self.room_tab_closed(&tab, task.as_deref());
-        self.delegates.drop_kept_worktrees(&tab, &owned, path.as_deref());
-        if let Some(made) = made.filter(|made| !owned.contains(made)) {
+        let in_use = || -> Vec<PathBuf> { self.tabs.lock().unwrap().values().flat_map(|t| [t.made.clone(), Some(t.cwd.clone())]).flatten().collect() };
+        self.delegates.drop_kept_worktrees(&tab, &in_use(), path.as_deref());
+        if let Some(made) = made.filter(|made| !in_use().contains(made)) {
             branches::drop_worktree(&made, path.as_deref());
         }
     }
@@ -13096,6 +13096,43 @@ pub(crate) mod tests {
         wait_for("the closed tab's session to end", || !alive(pid));
         assert!(kept.is_dir(), "the session ran on until its delegate's worktree was gone");
         wait_for("the delegate's worktree to go", || !kept.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_thread_reopened_in_its_worktree_while_the_close_ends_its_delegates_keeps_the_worktree() {
+        let dir = temp("reopen-while-closing");
+        let (m, repo) = slow_git_repo(&dir, 60);
+        let account = Account::builtin(Provider::Claude);
+        let made = branches::new_worktree(&repo, None).unwrap();
+        let tab = m.add_tab(made.clone(), account.clone(), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
+        let delegated = branches::new_worktree(&repo, None).unwrap();
+        m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(tab.clone()),
+            tool: None,
+            title: "Delegated".into(),
+            account: account.id.clone(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: delegated.clone(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: true,
+            caller_key: format!("tab:{tab}"),
+            client_request_id: None,
+            role: None,
+        });
+
+        assert_eq!(m.call(Call::CloseTab { tab: tab.clone() }), Ok(Value::Null));
+        assert_eq!(m.join_closing(Duration::ZERO), vec![tab], "git let the close end before the thread reopened");
+        // ⌘⇧T runs the conversation again in its folder while git still removes the delegate's worktree.
+        let reopened = m.add_tab(made.clone(), account, vec![], vec![], false, None);
+        std::fs::write(dir.join("release"), "").unwrap();
+        assert_eq!(m.join_closing(Duration::from_secs(60)), Vec::<TabId>::new(), "the close never ended");
+        assert!(!delegated.exists(), "the close left its delegate's worktree");
+        assert!(made.is_dir(), "the close removed the worktree the reopened thread {reopened} works in");
         let _ = std::fs::remove_dir_all(dir);
     }
 
