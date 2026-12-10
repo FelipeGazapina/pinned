@@ -5099,7 +5099,8 @@ impl Machine {
 
     /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line` under
     /// `global::wake_prompt`, as `deliver_report` does, and shows `key` as the tab's `woken` until the
-    /// turn it starts ends.
+    /// turn it starts ends. An event this machine already took, under any request id, answers its
+    /// first outcome without typing.
     pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
         let handoff = self.deliver_global(request_id, &format!("{}\n\n{}", global::wake_prompt(), event.line()), "hub", Some(key.to_owned()))?;
         self.emit_tabs();
@@ -5118,6 +5119,9 @@ impl Machine {
         let mut sent = self.sent.lock().unwrap();
         if let Some(earlier) = sent.find(request_id) {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
+        }
+        if let Some(earlier) = woken.as_deref().and_then(|key| sent.find_wake(key)) {
+            return Ok(earlier.handoff.clone());
         }
         let tab = self.open_global_orchestrator()?;
         let handoff = self.hand_to(&tab, line, request_id, BusyPolicy::Queue, &sent)?;
@@ -20168,6 +20172,33 @@ while True:
         assert_eq!(woken(), Some("report:1".into()));
         m.record_event(hook(&global, AgentStatus::Done));
         assert_eq!(woken(), None, "the turn the wake started ended");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The hub hands an event again under a new request id when it heard no answer, or when the turn
+    /// it started runs past its wait. The machine answers what the first delivery answered and types
+    /// nothing, so the hub marks it delivered and counts no failure.
+    #[test]
+    #[cfg(unix)]
+    fn a_redelivered_wake_answers_its_first_outcome_and_types_nothing_new() {
+        let dir = temp("global-wake-again");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let wake = |request_id: &str, key: &str, text: &str| {
+            let event = WakeEvent::Reminder { task: "t1".into(), title: "Check".into(), text: text.into(), due_at: 1_794_560_400 };
+            m.call(Call::OrchestratorWake { request_id: request_id.into(), key: key.into(), event })
+        };
+        let first = wake("ev:1:1", "reminder:1", "Look at PR #12.").unwrap();
+        let global = first["tab"].as_str().unwrap().to_owned();
+        let _ = started(&claude, &global);
+        let queued = wake("ev:2:1", "reminder:2", "Look at PR #13.").unwrap();
+        assert_eq!(queued, json!({ "outcome": "na_fila", "tab": global, "position": 1 }));
+
+        assert_eq!(wake("ev:2:2", "reminder:2", "Look at PR #13."), Ok(queued), "a redelivery of the wake still queued");
+        assert_eq!(m.view(&global).unwrap().queued, 1, "queues nothing new");
+        assert_eq!(wake("ev:1:2", "reminder:1", "Look at PR #12."), Ok(first), "a redelivery of the wake whose turn runs");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and starts nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
 

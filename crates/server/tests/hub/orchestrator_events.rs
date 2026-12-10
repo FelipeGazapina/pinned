@@ -266,6 +266,49 @@ fn an_event_waits_for_the_host_and_is_typed_once_when_it_connects() {
     wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
 }
 
+/// Moves the delivery of `id` back `secs`, as if the turn it started had run that long.
+fn delivered_ago(runtime: &tokio::runtime::Runtime, url: &str, id: Uuid, secs: i64) {
+    runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.execute("update orchestrator_events set delivered_at = now() - make_interval(secs => $2::bigint) where id = $1", &[&id, &secs]).await.unwrap();
+    });
+}
+
+#[test]
+fn an_event_whose_turn_runs_long_is_delivered_again_typed_once_and_ends_done_not_failed() {
+    let hub = TestHub::start("orch_wake_long");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+    let body = serde_json::to_value(WakeEvent::Report { report: report.clone() }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &body)).unwrap());
+    let id = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
+    let url = format!("{}/{}", postgres(), hub.database);
+
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the event delivered", || stored(&hub.runtime, &url, id) == Some(("delivered".to_owned(), 1)));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == report.line()).count();
+    wait_for("the Orchestrator to start on the report", || typed() == 1);
+
+    // More redeliveries than the tries an event gets, each after the turn ran past the wait.
+    for round in 1..=6 {
+        delivered_ago(&hub.runtime, &url, id, 1000);
+        hub.runtime.block_on(deliver(hub.hub().clone(), account.clone()));
+        assert_eq!(stored(&hub.runtime, &url, id), Some(("delivered".to_owned(), 1)), "redelivery {round} gives its try back");
+    }
+    assert_eq!(typed(), 1, "a redelivered event is not typed again");
+    assert_eq!(node.machine.tabs().into_iter().find(|t| t.id == global.id).unwrap().queued, 0, "nor queued");
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
+}
+
 #[test]
 fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
     let hub = TestHub::start("orch_wake_old");
