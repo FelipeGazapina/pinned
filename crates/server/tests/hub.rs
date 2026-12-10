@@ -15433,6 +15433,7 @@ mod reports_poller;
 mod plans;
 #[path = "hub/telemetry.rs"]
 mod telemetry;
+#[path = "hub/orchestrator_events.rs"] mod orchestrator_events;
 
 #[test]
 fn an_account_over_the_sync_limit_takes_a_push_that_does_not_grow_it_and_refuses_one_that_does() {

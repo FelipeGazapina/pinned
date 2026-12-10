@@ -136,6 +136,12 @@ create table if not exists task_runs (task uuid not null references tasks on del
   account uuid not null references accounts on delete cascade, due_at bigint not null, state text not null,
   run jsonb not null, unique (task, due_at));
 create index if not exists task_runs_account on task_runs (account, task, due_at desc);
+-- The events that wake the global Orchestrator, one per `key`: a hub claims one at a time, and it is `done` once its turn ends.
+create table if not exists orchestrator_events (id uuid primary key, account uuid not null references accounts on delete cascade,
+  key text not null, kind text not null, body jsonb not null, state text not null default 'waiting',
+  machine text, tab text, tries integer not null default 0, lease_until timestamptz,
+  created_at timestamptz not null default now(), delivered_at timestamptz, done_at timestamptz, unique (account, key));
+create index if not exists orchestrator_events_open on orchestrator_events (account, created_at) where state in ('waiting', 'claimed', 'delivered');
 -- Whether tag and main protection exist for the account's repos: set only by the user's app, off until then.
 alter table accounts add column if not exists release_protection boolean not null default false;
 -- Whether the account's apps tell whoever runs the hub how pinned is used and where it breaks.
@@ -323,6 +329,23 @@ pub struct OpenedBox {
     pub role: Option<String>,
     pub machine: Option<String>,
 }
+
+/// One event that wakes the global Orchestrator, as `orchestrator_events` keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrchestratorEvent {
+    pub id: Uuid,
+    pub key: String,
+    pub kind: String,
+    pub body: Value,
+    pub state: String,
+    pub machine: Option<String>,
+    pub tab: Option<String>,
+    pub tries: i32,
+}
+
+/// The `orchestrator_events` columns an `OrchestratorEvent` is read from, in its field order.
+const ORCHESTRATOR_EVENT_COLUMNS: &str = "id, key, kind, body, state, machine, tab, tries";
+
 /// The account `$1`'s boxes its agents have open: its rows not ending that a workflow, a worker or a
 /// Captain holds, and the session boxes (connector `$2`) an agent opened, kept in `agent_boxes`. A
 /// session box the user opened is none, and neither is a workflow's Run now, the user's own act.
@@ -1009,6 +1032,11 @@ fn run_row(run: &TaskRun) -> Result<(Uuid, String, Value), String> {
     let task = Uuid::parse_str(&run.task).map_err(|_| format!("{} is not a task id", run.task))?;
     let value = serde_json::to_value(run).map_err(|e| e.to_string())?;
     Ok((task, value["state"].as_str().unwrap_or_default().to_owned(), value))
+}
+
+/// The `ORCHESTRATOR_EVENT_COLUMNS` row of an event.
+fn orchestrator_event(r: &tokio_postgres::Row) -> OrchestratorEvent {
+    OrchestratorEvent { id: r.get(0), key: r.get(1), kind: r.get(2), body: r.get(3), state: r.get(4), machine: r.get(5), tab: r.get(6), tries: r.get(7) }
 }
 
 fn stored_marks(account: Uuid, value: Value) -> Result<SessionMarks, String> {
@@ -2486,6 +2514,106 @@ impl Db {
             .await
             .map_err(err)
             .map(drop)
+    }
+
+    /// Stores an event once per (account, key): true when this call inserted it, false when that key was there already.
+    pub async fn put_orchestrator_event(&self, account: Uuid, key: &str, kind: &str, body: &Value) -> Result<bool, String> {
+        let stored = self
+            .client()
+            .await?
+            .execute(
+                "insert into orchestrator_events (id, account, key, kind, body) values ($1, $2, $3, $4, $5) on conflict (account, key) do nothing",
+                &[&Uuid::new_v4(), &account, &key, &kind, body],
+            )
+            .await
+            .map_err(err)?;
+        Ok(stored == 1)
+    }
+
+    /// The account's events a pass may claim, oldest first: waiting ones, claimed ones whose lease ran out,
+    /// and delivered ones whose turn did not end within `redeliver_secs`.
+    pub async fn claimable_orchestrator_events(&self, account: Uuid, redeliver_secs: i64, limit: i64) -> Result<Vec<OrchestratorEvent>, String> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                &format!(
+                    "select {ORCHESTRATOR_EVENT_COLUMNS} from orchestrator_events where account = $1 and (state = 'waiting' or (state = 'claimed' and lease_until < now())
+                     or (state = 'delivered' and delivered_at < now() - make_interval(secs => $2::bigint))) order by created_at limit $3"
+                ),
+                &[&account, &redeliver_secs, &limit],
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(orchestrator_event).collect())
+    }
+
+    /// Claims one event for `machine` for `lease_secs`, compare-and-set: Some for the one caller that won, None for every other.
+    /// An event already tried `max_tries` times is marked failed instead, and None comes back.
+    pub async fn claim_orchestrator_event(&self, account: Uuid, id: Uuid, machine: &str, lease_secs: i64, redeliver_secs: i64, max_tries: i32) -> Result<Option<OrchestratorEvent>, String> {
+        let client = self.client().await?;
+        let failed = client
+            .execute(
+                "update orchestrator_events set state = 'failed', done_at = now() where account = $1 and id = $2 and tries >= $3
+                 and state <> 'done' and state <> 'failed'",
+                &[&account, &id, &max_tries],
+            )
+            .await
+            .map_err(err)?;
+        if failed == 1 {
+            return Ok(None);
+        }
+        let row = client
+            .query_opt(
+                &format!(
+                    "update orchestrator_events set state = 'claimed', machine = $3, tries = tries + 1, lease_until = now() + make_interval(secs => $4::bigint)
+                     where account = $1 and id = $2 and (state = 'waiting' or (state = 'claimed' and lease_until < now())
+                     or (state = 'delivered' and delivered_at < now() - make_interval(secs => $5::bigint))) returning {ORCHESTRATOR_EVENT_COLUMNS}"
+                ),
+                &[&account, &id, &machine, &lease_secs, &redeliver_secs],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.as_ref().map(orchestrator_event))
+    }
+
+    /// Marks a claimed event delivered to `tab`.
+    pub async fn delivered_orchestrator_event(&self, account: Uuid, id: Uuid, tab: &str) -> Result<(), String> {
+        self.client()
+            .await?
+            .execute("update orchestrator_events set state = 'delivered', tab = $3, delivered_at = now() where account = $1 and id = $2", &[&account, &id, &tab])
+            .await
+            .map_err(err)
+            .map(drop)
+    }
+
+    /// Marks an event done.
+    pub async fn done_orchestrator_event(&self, account: Uuid, id: Uuid) -> Result<(), String> {
+        self.client()
+            .await?
+            .execute("update orchestrator_events set state = 'done', done_at = now() where account = $1 and id = $2", &[&account, &id])
+            .await
+            .map_err(err)
+            .map(drop)
+    }
+
+    /// Puts a claimed event back to waiting, as when its machine turned out to be offline.
+    pub async fn release_orchestrator_event(&self, account: Uuid, id: Uuid) -> Result<(), String> {
+        self.client()
+            .await?
+            .execute("update orchestrator_events set state = 'waiting', lease_until = null where account = $1 and id = $2 and state = 'claimed'", &[&account, &id])
+            .await
+            .map_err(err)
+            .map(drop)
+    }
+
+    /// Deletes done and failed events older than `days`, and returns how many.
+    pub async fn prune_orchestrator_events(&self, days: i64) -> Result<u64, String> {
+        self.client()
+            .await?
+            .execute("delete from orchestrator_events where state in ('done', 'failed') and done_at < now() - $1::bigint * interval '1 day'", &[&days])
+            .await
+            .map_err(err)
     }
 
     pub async fn shares_telemetry(&self, account: Uuid) -> Result<bool, String> {
