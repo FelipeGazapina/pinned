@@ -575,7 +575,7 @@ fn a_pull_requests_failed_checks_are_stored_once_wait_for_an_offline_host_and_re
     let vps = machine_with_a_worker(&hub, &mut client, &token);
     let ann = Uuid::parse_str(&view.id).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
     let failed = || pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
 
     assert_eq!(vps.ask(failed()), Ok(json!({ "key": key, "stored": true })));
@@ -614,8 +614,8 @@ fn a_rerun_that_fails_again_wakes_the_orchestrator_again() {
     let ann = Uuid::parse_str(&view.id).unwrap();
     let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let first = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/1";
-    let again = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/2";
+    let first = "ci:https://github.com/o/r/pull/41:abc1234def5678:2b398b0499d64bb9";
+    let again = "ci:https://github.com/o/r/pull/41:abc1234def5678:a7833c40d689ff1b";
     let failed = |run: &str| pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"], "runs": [run] }));
 
     assert_eq!(vps.ask(failed("https://ci/run/1")), Ok(json!({ "key": first, "stored": true })));
@@ -718,7 +718,7 @@ fn an_older_host_leaves_a_pull_requests_news_waiting() {
     client.wait_machines(&[("old", true)]);
     let ann = Uuid::parse_str(&view.id).unwrap();
     let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
-    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
     let body = json!({ "kind": "pull_request", "news": { "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] } } });
     assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, key, "pull_request", &body)).unwrap());
 

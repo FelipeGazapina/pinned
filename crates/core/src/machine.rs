@@ -25577,7 +25577,8 @@ Review each worker's diff before you accept its work.";
 
         read("COMPLETED", "FAILURE", json!([]), json!([]));
         m.read_watches();
-        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+        // Ends in the first 16 hex of the sha256 of "lint".
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
         assert_eq!(sorted(sent()), sorted(vec![(captain.clone(), failed.to_owned()), (worker.clone(), failed.to_owned())]), "the Capitão and the worker each send it once, and the plain session does not");
 
         m.read_watches();
@@ -25601,7 +25602,8 @@ Review each worker's diff before you accept its work.";
             "statusCheckRollup": [{ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/run/2" }], "comments": comment, "reviews": review });
         std::fs::write(&pr, again.to_string()).unwrap();
         m.read_watches();
-        let rerun = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/2";
+        // "lint@https://ci/run/2"
+        let rerun = "ci:https://github.com/o/r/pull/41:abc1234def5678:a7833c40d689ff1b";
         assert_eq!(sorted(sent()[4..].to_vec()), sorted(vec![(captain.clone(), rerun.to_owned()), (worker.clone(), rerun.to_owned())]), "a re-run that fails again on the same commit is sent again, once each");
         m.read_watches();
         assert_eq!(sent().len(), 6, "the same failure read again sends nothing");

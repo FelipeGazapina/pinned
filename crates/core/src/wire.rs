@@ -2469,11 +2469,11 @@ mod tests {
         let sent = json!({ "url": url, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def", "checks": ["lint"] } });
         round_trip(
             Call::OrchestratorWake { request_id: "ev:3:1".into(), key: news.key(), event: WakeEvent::PullRequest { news: news.clone() } },
-            json!({ "cmd": "orchestrator_wake", "request_id": "ev:3:1", "key": "ci:https://github.com/o/r/pull/41:abc1234def:lint", "event": { "kind": "pull_request", "news": sent } }),
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:3:1", "key": "ci:https://github.com/o/r/pull/41:abc1234def:da966368ea663ea5", "event": { "kind": "pull_request", "news": sent } }),
         );
         round_trip(
             MachineFrame::Call { id: 13, call: HubCall::Relay { request_id: news.key(), to: RelayTo::PullRequest { tab: "tab-1a-3".into(), news } } },
-            json!({ "type": "call", "id": 13, "call": { "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234def:lint", "to": { "kind": "pull_request", "tab": "tab-1a-3", "news": sent } } }),
+            json!({ "type": "call", "id": 13, "call": { "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234def:da966368ea663ea5", "to": { "kind": "pull_request", "tab": "tab-1a-3", "news": sent } } }),
         );
         let reviewed = global::PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: "CHANGES_REQUESTED".into(), body: "Rename it.".into() };
         round_trip(reviewed, json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:00:00Z", "state": "CHANGES_REQUESTED", "body": "Rename it." }));
