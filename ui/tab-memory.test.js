@@ -174,6 +174,62 @@ test("the three terminals shown last keep their history, and one shown before th
   assert.deepEqual(shown.map((t) => t.term.options.scrollback), [1000, 0, 1000, 1000]);
 });
 
+/** Two tabs whose terminals fit `screen`, and a way to put one of them on screen. */
+async function twoTabsOn(screen) {
+  const made = terminals({ gui: false });
+  const [a, b] = ["a", "b"].map(made.tab);
+  for (const t of [a, b]) t.fit = { proposeDimensions: () => ({ ...screen }), fit: () => t.term.resize(screen.cols, screen.rows) };
+  const show = async (t) => {
+    for (const other of [a, b]) other.el.hidden = other !== t;
+    made.state.active = t;
+    made.sandbox.refit(t);
+    await t.attached;
+  };
+  await show(a);
+  await show(b);
+  return { ...made, a, b, show, resizes: () => made.calls.filter((call) => call.startsWith("resize_pty")) };
+}
+
+test("a tab shown again at the size its session already has sends its machine no resize", async () => {
+  const { a, b, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  await show(a);
+  await show(b);
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a tab shown again at another size sends its machine the new size", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { a, b, show, resizes } = await twoTabsOn(screen);
+  await show(a);
+  Object.assign(screen, { cols: 140, rows: 45 });
+  await show(b);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 140x45"]);
+});
+
+test("a tab whose session wrote since its last resize, as one another device resized redraws, gets this screen's size again", async () => {
+  const { a, b, show, resizes, transport } = await twoTabsOn({ cols: 100, rows: 30 });
+  transport.sinks.get("a").write(Uint8Array.of(27, 91, 72));
+  transport.sinks.get("b").reset();
+  await show(a);
+  await show(b);
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a resize its machine did not take is sent again the next time the tab is shown", async () => {
+  const { sandbox, calls, transport, a, b, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  const answered = sandbox.callOn;
+  sandbox.callOn = (machine, call) => (calls.push(`${call.cmd} ${call.cols}x${call.rows}`), Promise.reject("the hub is down"));
+  transport.sinks.get("a").write(Uint8Array.of(27, 91, 72));
+  await show(a);
+  await new Promise((done) => setImmediate(done));
+  sandbox.callOn = answered;
+  await show(b);
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
 test("a paste into a terminal without elements is sent as xterm sends it", () => {
   const { sandbox, typed } = terminals();
   const plain = { term: fakeTerm() };

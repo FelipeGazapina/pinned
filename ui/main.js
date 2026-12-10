@@ -665,7 +665,7 @@ function addTab(machine, view) {
   button.innerHTML = `<span class="dot"></span><span class="badge" hidden></span><span class="badge account" hidden></span><span class="name"></span><button class="close" title="Close tab (⌘W)">✕</button><span class="resize" title="Drag to resize the tabs"></span>`;
   tabList.append(button);
 
-  const tab = { key: keyOf(machine, view.id), machine, view, term, fit, el, button, sink: null, attached: Promise.resolve() };
+  const tab = { key: keyOf(machine, view.id), machine, view, term, fit, el, button, sink: null, fitted: null, attached: Promise.resolve() };
   attachTerm(tab);
   tabs.push(tab);
   term.onData((data) => typeInto(tab, data));
@@ -704,12 +704,16 @@ function attachTerm(tab) {
   const sink = {
     write(bytes) {
       if (tab.sink !== sink) return;
+      tab.fitted = null;
       feed(tab.term, bytes);
       // The terminal started over, so the line that says how to restart goes back under the replay.
       if (!replayed && before && tab.exitNote) tab.term.write(tab.exitNote);
       replayed = true;
     },
-    reset: () => tab.term.reset(),
+    reset() {
+      tab.fitted = null;
+      tab.term.reset();
+    },
   };
   tab.sink = sink;
   tab.attached = tab.attached
@@ -937,7 +941,11 @@ function withHistory(term, resize) {
   if (none) term.options.scrollback = 0;
 }
 
-// A hidden terminal can't measure itself, so each tab fits when it is shown.
+// A hidden terminal can't measure itself, so each tab fits when it is shown. Its session is told
+// the size only when that changed: `fitted` is the size this device gave the pty, kept until
+// anything comes out of it. Every device on the tab shares the pty, and claude and codex redraw
+// when another resizes it, as a session that starts over or a replay writes, so a size someone
+// else may have changed is never taken as still in place.
 function refit(tab) {
   if (!tab || tab.el.hidden || document.body.dataset.view !== "expanded") return;
   // The app view lays the terminal out under its closed drawer, where nobody can see or scroll it.
@@ -948,7 +956,12 @@ function refit(tab) {
   const dims = tab.term.element ? tab.fit.proposeDimensions() : measured(tab);
   if (!dims || dims.cols < MIN_TERM_COLS || dims.rows < MIN_TERM_ROWS) return;
   withHistory(tab.term, () => (tab.term.element ? tab.fit.fit() : tab.term.resize(dims.cols, dims.rows)));
-  if (tab.view.running) callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {});
+  const size = `${tab.term.cols}x${tab.term.rows}`;
+  if (!tab.view.running || tab.fitted === size) return;
+  tab.fitted = size;
+  callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {
+    if (tab.fitted === size) tab.fitted = null;
+  });
 }
 
 function render() {
