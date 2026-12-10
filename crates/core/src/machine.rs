@@ -4050,7 +4050,12 @@ impl Machine {
         }
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
+        // `exited` finds the tab gone, so the sign-in it ends is told here.
+        let signing_in = closed.as_ref().filter(|t| t.program == Program::SignIn).map(|t| t.account.id.clone());
         drop(closed);
+        if let Some(account) = signing_in {
+            self.sign_in_changed(&account);
+        }
         self.room_tab_closed(tab, task.as_deref());
         self.delegates.drop_kept_worktrees(tab, &owned, path.as_deref());
         if let Some(made) = made {
@@ -27050,6 +27055,12 @@ Review each worker's diff before you accept its work.";
         claude
     }
 
+    /// Whether `Call::ListAccounts` shows account `id` signed in.
+    #[cfg(unix)]
+    fn listed_signed_in(m: &Machine, id: &str) -> Value {
+        m.call(Call::ListAccounts).unwrap().as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["signed_in"].clone()
+    }
+
     #[cfg(unix)]
     fn status_runs(claude: &Path) -> usize {
         std::fs::read_to_string(format!("{}.runs", claude.display())).map_or(0, |text| text.lines().count())
@@ -27146,16 +27157,30 @@ Review each worker's diff before you accept its work.";
         let dir = temp("list-cached");
         let claude = counting_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
-        let signed_in = |listed: Value| listed.as_array().unwrap().iter().find(|a| a["id"] == "claude").unwrap()["signed_in"].clone();
-        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(false));
-        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(false));
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(status_runs(&claude), 1, "two lists asked the CLI once");
 
         std::fs::write(format!("{}.in", claude.display()), "").unwrap();
         m.sign_in_changed("claude");
-        assert_eq!(signed_in(m.call(Call::ListAccounts).unwrap()), json!(true), "the list right after a sign-in shows it");
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the list right after a sign-in shows it");
         assert!(status_runs(&claude) > 1, "the sign-in asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_a_sign_in_tab_shows_the_login_it_finished_on_the_next_list() {
+        let dir = temp("list-sign-in-closed");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        assert_eq!(listed_signed_in(&m, "work"), json!(false));
+        let tab = m.sign_in("work").unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.close_tab(&tab);
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list after the sign-in tab closed shows its login");
         let _ = std::fs::remove_dir_all(dir);
     }
 
