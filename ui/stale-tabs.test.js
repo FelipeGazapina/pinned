@@ -33,8 +33,8 @@ function showMachinesContext() {
   context.machines = new Map([
     ["box", { view: { id: "box", name: "railway", online: true }, tabs: [{ id: "tab-old" }] }],
   ]);
-  context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
-  context.showPushedTabs = context.setTabs;
+  context.applyTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+  context.applyPushedTabs = context.applyTabs;
   context.refreshTabs = (machine) => {
     refreshed.push(machine);
     return Promise.resolve();

@@ -113,6 +113,13 @@ function placeTabs() {
 const closing = new Set();
 
 function setTabs(machine, views, { forget = true } = {}) {
+  applyTabs(machine, views, { forget });
+  render();
+}
+
+/** Takes the machine's tab list into the tabs and their rows, without drawing: a frame that brings
+ * several machines' lists draws once, after the last. */
+function applyTabs(machine, views, { forget = true } = {}) {
   const m = machines.get(machine);
   if (!m) return;
   views = views.filter((v) => !closing.has(keyOf(machine, v.id)));
@@ -140,7 +147,6 @@ function setTabs(machine, views, { forget = true } = {}) {
     m.tabPaths = paths;
     refreshProjects(machine);
   }
-  render();
   noteTabs(machine);
 }
 
@@ -161,6 +167,10 @@ const refreshTabs = async (machine) => {
   setTabs(machine, views);
 };
 // A list the machine or the hub pushes is newer than every reply asked before it.
+const applyPushedTabs = (machine, views) => {
+  tabsShown.set(machine, ++tabsAsked);
+  applyTabs(machine, views);
+};
 const showPushedTabs = (machine, views) => {
   tabsShown.set(machine, ++tabsAsked);
   setTabs(machine, views);
@@ -1740,8 +1750,8 @@ function showMachines(list, tabsByMachine) {
     const wasOnline = known?.view.online;
     if (known) known.view = view;
     else machines.set(view.id, { view, tabs: [], transport: hub.transport(view.id), usage: {} });
-    if (!view.online) setTabs(view.id, [], { forget: false });
-    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) showPushedTabs(view.id, tabsByMachine[view.id]);
+    if (!view.online) applyTabs(view.id, [], { forget: false });
+    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) applyPushedTabs(view.id, tabsByMachine[view.id]);
     else if (!wasOnline) refreshTabs(view.id).catch(console.warn);
     if (view.online && !wasOnline) retryUploadImages();
     if (view.online && !wasOnline) refreshSyncStopped(view.id);
@@ -1750,7 +1760,7 @@ function showMachines(list, tabsByMachine) {
   }
   for (const id of [...machines.keys()]) {
     if (id === LOCAL || list.some((v) => v.id === id)) continue;
-    setTabs(id, [], { forget: false });
+    applyTabs(id, [], { forget: false });
     machines.delete(id);
   }
   for (const listen of [...viewListeners]) listen();
