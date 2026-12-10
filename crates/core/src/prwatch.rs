@@ -488,6 +488,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_review_from_a_human_does_not_wake_the_orchestrator() {
+        let watches = watched();
+        let mut draft = view(json!([]), json!([]), "MERGEABLE");
+        draft["reviews"] = json!([{ "author": { "login": "monalisa" }, "body": "WIP notes.", "state": "PENDING", "submittedAt": null }]);
+        let now = snapshot(&draft);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        assert_eq!(orchestrator_news(&now, &fresh), [], "a PENDING review never wakes the Orchestrator");
+
+        let mut commented = view(json!([]), json!([]), "MERGEABLE");
+        commented["reviews"] = json!([
+            { "author": { "login": "monalisa" }, "body": "WIP notes.", "state": "PENDING", "submittedAt": null },
+            { "author": { "login": "monalisa" }, "body": "Looks good overall.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:05:00Z" }
+        ]);
+        let now = snapshot(&commented);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        let reviewed = PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-01-01T11:05:00Z".into(), state: "COMMENTED".into(), body: "Looks good overall.".into() };
+        assert_eq!(orchestrator_news(&now, &fresh), [PullRequestNews { url: URL.into(), number: 41, happened: reviewed }], "a human COMMENTED review still wakes the Orchestrator");
+    }
+
+    #[test]
+    fn a_bot_review_wakes_the_orchestrator_only_on_changes_requested() {
+        let watches = watched();
+        let mut quiet = view(json!([]), json!([]), "MERGEABLE");
+        let quiet_reviews = json!([
+            { "author": { "login": "coderabbitai" }, "body": "Walkthrough.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:00:00Z" },
+            { "author": { "login": "copilot-pull-request-reviewer" }, "body": "Suggestion.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:01:00Z" },
+            { "author": { "login": "github-actions" }, "body": "Report.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:02:00Z" },
+            { "author": { "login": "some-app[bot]" }, "body": "LGTM.", "state": "APPROVED", "submittedAt": "2026-01-01T11:03:00Z" },
+            { "author": { "login": "coderabbitai" }, "body": "Approved.", "state": "APPROVED", "submittedAt": "2026-01-01T11:04:00Z" },
+            { "author": { "login": "app/custom-ci" }, "body": "Note.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:05:00Z" },
+            { "author": { "login": "typed-bot", "__typename": "Bot" }, "body": "Note.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:06:00Z" },
+            { "author": { "login": "flagged-bot", "is_bot": true }, "body": "Approved.", "state": "APPROVED", "submittedAt": "2026-01-01T11:07:00Z" }
+        ]);
+        quiet["reviews"] = quiet_reviews.clone();
+        let now = snapshot(&quiet);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        assert_eq!(orchestrator_news(&now, &fresh), [], "bot COMMENTED and APPROVED reviews wake nothing");
+
+        let mut blocking = view(json!([]), json!([]), "MERGEABLE");
+        let mut all = quiet_reviews.as_array().unwrap().clone();
+        all.push(json!({ "author": { "login": "coderabbitai" }, "body": "Fix the race.", "state": "CHANGES_REQUESTED", "submittedAt": "2026-01-01T11:10:00Z" }));
+        blocking["reviews"] = Value::Array(all);
+        let now = snapshot(&blocking);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        let reviewed = PullRequestHappened::Reviewed { author: "coderabbitai".into(), submitted_at: "2026-01-01T11:10:00Z".into(), state: "CHANGES_REQUESTED".into(), body: "Fix the race.".into() };
+        assert_eq!(orchestrator_news(&now, &fresh), [PullRequestNews { url: URL.into(), number: 41, happened: reviewed }], "a bot CHANGES_REQUESTED review wakes it once");
+    }
+
+    #[test]
     fn a_wake_put_back_keeps_its_comments_and_adds_the_newer_ones_once_each() {
         let watches = watched();
         watches.update("tab-1", URL, snapshot(&view(json!([]), said(1), "MERGEABLE")));
