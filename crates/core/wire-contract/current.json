@@ -361,6 +361,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -16872,6 +16876,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -97003,6 +97011,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -103179,6 +103191,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
