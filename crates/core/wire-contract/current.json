@@ -33074,6 +33074,19 @@
                 ]
               },
               {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
                 "description": "The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`\nand passes it to no client.",
                 "type": "object",
                 "properties": {
@@ -46285,6 +46298,19 @@
                   "kind": {
                     "type": "string",
                     "const": "tastes-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
                   }
                 },
                 "required": [
@@ -86020,6 +86046,19 @@
                 ]
               },
               {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
                 "description": "The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`\nand passes it to no client.",
                 "type": "object",
                 "properties": {
@@ -91949,6 +91988,19 @@
                   "kind": {
                     "type": "string",
                     "const": "tastes-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
                   }
                 },
                 "required": [

@@ -1289,6 +1289,9 @@ pub enum MachineEvent {
     SkillsChanged { scopes: Vec<crate::skills::Scope> },
     /// A taste chat's session changed the account's tastes. An open Way of working page reads them again.
     TastesChanged,
+    /// An account's CLI answered who is signed in otherwise than the list last showed. An open
+    /// Accounts page lists again.
+    AccountsChanged,
     /// The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`
     /// and passes it to no client.
     State { state: crate::load::MachineState },

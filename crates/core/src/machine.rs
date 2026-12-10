@@ -2790,11 +2790,12 @@ impl Machine {
         })
     }
 
-    /// The account with its kept status, which a change of sign-in forgets. A status five minutes
-    /// old is shown while its CLI is asked again off this call.
+    /// The account with its kept status, which a change of sign-in forgets. A status ten seconds
+    /// old is shown while its CLI is asked again off this call, and a different answer is sent as
+    /// `AccountsChanged`.
     fn view_account(&self, account: Account) -> accounts::View {
         let status = self.reported_status(&account).unwrap_or_else(|| self.status(&account));
-        self.refresh_status(account.clone(), accounts::STATUS_FRESH);
+        self.refresh_status(account.clone(), accounts::LIST_FRESH);
         let mut view = accounts::View::new(account, status);
         view.models = match view.account.provider {
             Provider::Claude if view.account.auth == Auth::OpenCodeGo => self.go_models(),
@@ -2928,7 +2929,9 @@ impl Machine {
 
     fn ask_status(&self, account: &Account, ticket: u64) {
         let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
-        self.statuses.finish(&account.id, ticket, status);
+        if self.statuses.finish(&account.id, ticket, status) {
+            self.emit(Event::AccountsChanged);
+        }
     }
 
     /// An account's sign-in changed or the account is gone: what was kept is wrong, so the next
@@ -27185,6 +27188,25 @@ Review each worker's diff before you accept its work.";
         std::fs::write(format!("{}.in", claude.display()), "").unwrap();
         m.close_tab(&tab);
         assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list after the sign-in tab closed shows its login");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sign_in_made_outside_pinned_reaches_the_accounts_page_soon_after_it_lists() {
+        let dir = temp("list-outside");
+        let claude = counting_claude(&dir);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = events.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, move |event| {
+            heard.lock().unwrap().push(serde_json::to_string(&event).unwrap());
+        });
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", Duration::from_secs(30));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the list answers at once with what it kept");
+        wait_until("the accounts-changed event", || events.lock().unwrap().iter().any(|event| event == r#"{"kind":"accounts-changed"}"#));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list the event asks for shows the sign-in");
         let _ = std::fs::remove_dir_all(dir);
     }
 
