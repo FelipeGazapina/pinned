@@ -13285,7 +13285,9 @@ pub(crate) mod tests {
 
         let (m, dir, pinned) = antigravity_machine("ended-provider");
         let (tab, _) = ended_on_work(&m, &dir);
-        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false).unwrap();
+        assert!(m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false).is_err(), "not without the user's consent");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.ended_session.clone())).unwrap(), ("work".into(), Some("s1".into())));
+        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), true).unwrap();
         assert!(!resumes(&started(&pinned, &tab)));
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("google".into(), None));
         let _ = std::fs::remove_dir_all(dir);
