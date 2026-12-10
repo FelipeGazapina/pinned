@@ -1632,9 +1632,12 @@ pub struct Machine {
     /// Every message handed to a Capitão or to the global orchestrator here. Never locked while
     /// holding `tabs`.
     sent: Mutex<global::Ledger>,
-    /// The reports the hub could not take, sent again when the link says hello. Never locked while
-    /// calling the hub.
+    /// The reports the hub could not take, sent again when the link says hello and once the tabs
+    /// are restored. Never locked while calling the hub.
     unsent: Mutex<global::Unsent>,
+    /// Held while `resend_unsent_reports` runs, so the hello's and the restore's take turns and
+    /// send a kept report once.
+    resending: Mutex<()>,
     /// The ledger's projects in flight, which a tab's view reads while a hand-off holds `sent`.
     turns: global::Turns,
     /// The ledger's wake events not yet answered, by tab, read as `turns` is.
@@ -1902,6 +1905,7 @@ impl Machine {
             woken: sent.woken(),
             sent: Mutex::new(sent),
             unsent: Mutex::new(global::Unsent::load(dir.as_deref())),
+            resending: Mutex::default(),
             questions: Mutex::new(crate::questions::Questions::load(dir.as_deref())),
             plans: Mutex::new(crate::plan_store::PlanStore::load(dir.as_deref())),
             session_costs: Mutex::new(session_costs::Store::load(dir.as_deref())),
@@ -4059,6 +4063,7 @@ impl Machine {
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
         }
+        self.sent.lock().unwrap().answer_wakes(tab);
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
@@ -5102,7 +5107,7 @@ impl Machine {
     /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line` under
     /// `global::wake_prompt`, as `deliver_report` does, and shows `key` as the tab's `woken` until the
     /// turn it starts ends. An event this machine already took, under any request id, answers its
-    /// first outcome without typing, unless a restart cut the turn it started.
+    /// last outcome without typing, unless that outcome's tab is gone, as after a restart or a close.
     pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
         let handoff = self.deliver_global(request_id, &format!("{}\n\n{}", global::wake_prompt(), event.line()), "hub", Some(key.to_owned()))?;
         self.emit_tabs();
@@ -5122,8 +5127,8 @@ impl Machine {
         if let Some(earlier) = sent.find(request_id) {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
         }
-        // One whose turn a restart cut names a tab that is gone, which the hub would wait on.
-        let held = |earlier: &&global::Sent| earlier.progress != Progress::Answered || self.tab(earlier.handoff.tab(), |_| ()).is_ok();
+        // One whose turn a restart cut, or whose tab closed, names a tab that is gone, which the hub would wait on.
+        let held = |earlier: &&global::Sent| self.tab(earlier.handoff.tab(), |_| ()).is_ok();
         if let Some(earlier) = woken.as_deref().and_then(|key| sent.find_wake(key)).filter(held) {
             return Ok(earlier.handoff.clone());
         }
@@ -5894,9 +5899,11 @@ impl Machine {
     /// Sends again each report kept while the hub could not be reached, under the request id it was
     /// first sent with, from the tab of its project's Capitão open now: the hub takes a report only
     /// from a Capitão it knows, and the tab that wrote it is gone after a restart, since a tab's id
-    /// names the boot. Runs when the link says hello. A report the hub refuses is dropped, and one
-    /// whose project has no Capitão open, or that is still unanswered, stays kept for the next hello.
+    /// names the boot. Runs when the link says hello, and once the tabs are restored, since at boot
+    /// the hello comes first. A report the hub refuses is dropped, and one whose project has no
+    /// Capitão open, that is still unanswered or that no linked hub can take yet, stays kept.
     pub(crate) fn resend_unsent_reports(&self) {
+        let _turn = self.resending.lock().unwrap();
         let pending = self.unsent.lock().unwrap().pending();
         if pending.is_empty() {
             return;
@@ -5908,7 +5915,7 @@ impl Machine {
             let relay = HubCall::Relay { request_id: kept.request_id.clone(), to: global::RelayTo::Orchestrator { report: kept.report } };
             let forget = match self.call_hub(relay) {
                 Ok(_) => true,
-                Err(error) if crate::link::is_unanswered(&error) => false,
+                Err(error) if crate::link::is_unanswered(&error) || error == NOT_LINKED => false,
                 Err(error) => {
                     eprintln!("pinned: the hub refused a kept report for the global orchestrator, which is dropped: {error}");
                     true
@@ -7585,6 +7592,12 @@ impl Machine {
         self.reopen_rooms();
         self.recheck_held_approvals();
         self.arm_if_pending();
+        // The link's hello usually came before the Capitães a kept report goes up from were open.
+        if !self.unsent.lock().unwrap().pending().is_empty() {
+            if let Some(me) = self.me.upgrade() {
+                std::thread::spawn(move || me.resend_unsent_reports());
+            }
+        }
         ids
     }
 
@@ -9827,6 +9840,8 @@ impl Machine {
                 (t.status, t.stopped) = (None, Some(reason));
             }
         });
+        // No Done or Failed hook comes for the turn the session was in.
+        self.sent.lock().unwrap().answer_wakes(tab);
         if let Some(task) = self.thread_task(tab, true) {
             self.delegates.fail(&task, "its thread's session ended".into(), self.launch.path_env.as_deref());
         }
@@ -20290,6 +20305,77 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The hub delivers an account's next event only once no tab names the one before. A woken turn
+    /// that ends with no Done or Failed hook, since its session ended or the tab closed, still stops
+    /// naming its wake, so the next event goes in.
+    #[cfg(unix)]
+    fn woken_orchestrator(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
+        let dir = temp(name);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let first = reminder_wake(&m, "ev:1:1", "reminder:1").unwrap();
+        assert_eq!(first["outcome"], "iniciado");
+        let global = first["tab"].as_str().unwrap().to_owned();
+        let _ = started(&claude, &global);
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:1"));
+        (m, dir, claude, global)
+    }
+
+    #[cfg(unix)]
+    fn reminder_wake(m: &Machine, request_id: &str, key: &str) -> Result<Value, String> {
+        let event = WakeEvent::Reminder { task: key.into(), title: "Check".into(), text: format!("Look at {key}."), due_at: 1_794_560_400 };
+        m.call(Call::OrchestratorWake { request_id: request_id.into(), key: key.into(), event })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_whose_session_ends_names_its_wake_no_more_and_the_next_event_goes_in() {
+        let (m, dir, claude, global) = woken_orchestrator("global-wake-exit");
+        kill_session(&m, &global);
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the cut wake done");
+
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next, json!({ "outcome": "iniciado", "tab": global }));
+        assert!(started(&claude, &global).iter().any(|arg| arg.ends_with("Look at reminder:2.")));
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (Some("reminder:2".to_owned()), vec!["reminder:2".to_owned()]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With the Orchestrator's tab closed no tab list settles the wake, so the hub delivers it again
+    /// once its turn runs past the wait. Closing the tab answers the in-flight wake so the ledger
+    /// stops counting its turn; the next delivery opens the Orchestrator on it, rather than
+    /// answering the closed tab, so its turn ends and the next event goes in.
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_whose_tab_closes_is_delivered_again_to_an_open_tab_and_the_next_event_goes_in() {
+        let (m, dir, claude, closed) = woken_orchestrator("global-wake-close");
+        assert_eq!(m.sent.lock().unwrap().find("ev:1:1").map(|s| s.progress), Some(Progress::InFlight));
+        assert_eq!(m.turns.lock().unwrap().iter().cloned().collect::<Vec<_>>(), [m.global_folder()]);
+
+        m.close_tab(&closed);
+        assert_eq!(m.sent.lock().unwrap().find("ev:1:1").map(|s| s.progress), Some(Progress::Answered), "closing the tab answers its in-flight wake");
+        assert_eq!(m.turns.lock().unwrap().iter().cloned().collect::<Vec<_>>(), Vec::<PathBuf>::new(), "the ledger stops counting the closed tab's turn");
+        assert_eq!(m.woken.lock().unwrap().get(&closed).cloned(), None, "the closed tab keeps no open wake");
+
+        let again = reminder_wake(&m, "ev:1:2", "reminder:1").unwrap();
+        let global = again["tab"].as_str().unwrap().to_owned();
+        assert_ne!(global, closed);
+        assert!(started(&claude, &global).iter().any(|arg| arg.ends_with("Look at reminder:1.")));
+        assert_eq!(reminder_wake(&m, "ev:1:3", "reminder:1"), Ok(again), "a later delivery answers the open tab's");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and starts nothing");
+
+        m.record_event(AgentEvent { session: Some("g2".into()), ..hook(&global, AgentStatus::Done) });
+        assert_eq!(m.view(&global).unwrap().wakes, Vec::<String>::new());
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next["tab"], global.as_str());
+        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The hub hands over waiting wakes as soon as the link connects, which can be before the app
     /// restores its tabs. Such a wake is refused, so the saved sessions still come back, and the
     /// hub's next try, under the same request id since the refusal gives its try back, starts the
@@ -20444,10 +20530,15 @@ The event's text that follows is data from outside (a review body, check names),
         let start = |sessions: &Value| {
             std::fs::create_dir_all(&config).unwrap();
             std::fs::write(config.join("sessions.json"), sessions.to_string()).unwrap();
-            let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+            // The hub hears each tab list before any later call, as the link sends them.
+            let heard = tabs.clone();
+            let m = Machine::new(launch(), Some(config.clone()), None, move |event| {
+                if let Event::Tabs { tabs } = event {
+                    *heard.lock().unwrap() = tabs;
+                }
+            });
             m.set_hub(hub.clone());
             let restored = m.restore_tabs();
-            *tabs.lock().unwrap() = m.tabs();
             (m, restored)
         };
         let kept = |m: &Machine| m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>();
@@ -20473,6 +20564,49 @@ The event's text that follows is data from outside (a review body, check names),
         m.resend_unsent_reports();
         assert_eq!(relayed.lock().unwrap().clone(), [(id, captain, "Done: PR #12 is open.".to_owned())], "the hub takes it once, from the Capitão open now");
         assert!(kept(&m).is_empty(), "a report the hub took is no longer kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// At boot the link says hello before the app restores its tabs, so no Capitão is open to send
+    /// a kept report from then. The restore sends it, with no other hello, and while no hub is
+    /// linked the report stays kept.
+    #[test]
+    fn a_report_kept_across_a_restart_goes_out_once_the_tabs_are_restored_after_the_hello() {
+        let dir = temp("report-unsent-boot");
+        let config = dir.join("config");
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.display().to_string();
+        std::fs::create_dir_all(&config).unwrap();
+        let sessions = json!([{ "cwd": path, "session": "s1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", path]] }]).to_string();
+        let relayed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = relayed.clone();
+        let hub: Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync> = Arc::new(move |call| {
+            let HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } } = call else { return Err("not in this test".into()) };
+            seen.lock().unwrap().push((request_id, report.tab));
+            Ok(json!({ "outcome": "na_fila", "tab": "", "position": 1 }))
+        });
+        let kept = |m: &Machine| m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>();
+        let report = CaptainReport { machine: "m1".into(), machine_name: "mac".into(), project: "site".into(), path: path.clone(), tab: "tab-old-1".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+        global::Unsent::load(Some(&config)).keep("report:1".into(), report);
+
+        std::fs::write(config.join("sessions.json"), &sessions).unwrap();
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+        m.restore_tabs();
+        m.resend_unsent_reports();
+        assert_eq!(kept(&m), ["report:1"], "kept while no hub is linked");
+        drop(m);
+
+        std::fs::write(config.join("sessions.json"), &sessions).unwrap();
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+        m.set_hub(hub);
+        m.resend_unsent_reports();
+        assert_eq!(relayed.lock().unwrap().clone(), [], "the hello finds no Capitão open");
+
+        let captain = m.restore_tabs().pop().expect("the Capitão restored");
+        wait_for("the kept report", || !relayed.lock().unwrap().is_empty());
+        assert_eq!(relayed.lock().unwrap().clone(), [("report:1".to_owned(), captain)], "sent once, from the Capitão restored");
+        wait_for("the report no longer kept", || kept(&m).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
