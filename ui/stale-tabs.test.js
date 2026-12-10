@@ -34,6 +34,7 @@ function showMachinesContext() {
     ["box", { view: { id: "box", name: "railway", online: true }, tabs: [{ id: "tab-old" }] }],
   ]);
   context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+  context.showPushedTabs = context.setTabs;
   context.refreshTabs = (machine) => {
     refreshed.push(machine);
     return Promise.resolve();
@@ -373,4 +374,117 @@ test("a thread closed elsewhere does not come back when a later restart lists it
   list("box", [], { forget: false });
   list("box", restarted);
   assert.equal(context.active.key, "mini:tab-m-1");
+});
+
+test("a tab list that comes back after a later one does not replace it", async () => {
+  const context = runSlice("let tabsAsked", "const tabListed");
+  const replies = [];
+  const applied = [];
+  context.callOn = (machine, call) => new Promise((resolve) => replies.push({ machine, cmd: call.cmd, resolve }));
+  context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+  const refresh = vm.runInContext("refreshTabs", context);
+
+  const older = refresh("box");
+  const newer = refresh("box");
+  const other = refresh("mini");
+  assert.deepEqual(replies.map((reply) => `${reply.machine}:${reply.cmd}`), ["box:tabs", "box:tabs", "mini:tabs"]);
+  replies[1].resolve([{ id: "tab-1" }]);
+  await newer;
+  replies[0].resolve([{ id: "tab-1" }, { id: "tab-closed" }]);
+  await older;
+  replies[2].resolve([{ id: "tab-m" }]);
+  await other;
+
+  assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }, { machine: "mini", ids: ["tab-m"] }]);
+});
+
+test("a tab list asked before a pushed one does not bring back a tab the push closed", async () => {
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return src.slice(start, src.indexOf(endAt, start));
+  };
+  const context = { console, LOCAL: "local", machines: new Map([["box", {}]]) };
+  vm.createContext(context);
+  vm.runInContext(`${take("let tabsAsked", "const tabListed")}\n${take("function onMachineEvent", "// A page a session here asks")}`, context);
+  const replies = [];
+  const applied = [];
+  context.callOn = (machine, call) => new Promise((resolve) => replies.push({ machine, cmd: call.cmd, resolve }));
+  context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+
+  const older = vm.runInContext("refreshTabs", context)("box");
+  vm.runInContext("onMachineEvent", context)("box", { kind: "tabs", tabs: [{ id: "tab-1" }] });
+  replies[0].resolve([{ id: "tab-1" }, { id: "tab-closed" }]);
+  await older;
+
+  assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }]);
+});
+
+test("a thread closed while it starts shows no error, as its machine never restarted", async () => {
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return src.slice(start, src.indexOf(endAt, start));
+  };
+  const context = { console, LOCAL: "local", closing: new Set(), notes: [], asked: [] };
+  vm.createContext(context);
+  vm.runInContext(`${take("const starting", "async function setBypass")}\n${take("function closeTab", "function removeTab")}`, context);
+  let refuse;
+  context.callOn = (machine, call) => {
+    context.asked.push(`${machine}:${call.cmd}`);
+    if (call.cmd === "start_claude") return new Promise((_, reject) => (refuse = reject));
+    return Promise.resolve(null);
+  };
+  context.guiOn = () => true;
+  context.refit = () => {};
+  context.render = () => {};
+  context.rememberClosed = () => {};
+  context.removeTab = (tab) => context.tabs.splice(context.tabs.indexOf(tab), 1);
+  context.showComposerNote = (text, error) => context.notes.push({ text, error });
+  context.agentOf = () => "Claude";
+  const tab = { key: "box:tab-1", machine: "box", view: { id: "tab-1", session: null, running: false }, attached: Promise.resolve(), term: { cols: 80, rows: 24, write() {} } };
+  context.tabs = [tab];
+
+  const started = context.startTab(tab);
+  while (!refuse) await new Promise((resolve) => setTimeout(resolve, 1));
+  context.closeTab(tab);
+  refuse("no tab tab-1");
+  await started;
+
+  assert.deepEqual(context.asked, ["box:start_claude", "box:close_tab"]);
+  assert.deepEqual(snapshot(context.notes), []);
+});
+
+test("a thread closed on another device while it starts shows no error, and one its machine took away does", async () => {
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return src.slice(start, src.indexOf(endAt, start));
+  };
+  const started = async (removal) => {
+    const context = { console, LOCAL: "local", notes: [], active: null, lost: null };
+    vm.createContext(context);
+    vm.runInContext(`${take("const closing", "/** The thread on screen when")}\n${take("const starting", "async function setBypass")}`, context);
+    let refuse;
+    context.callOn = (_machine, call) => (call.cmd === "start_claude" ? new Promise((_, reject) => (refuse = reject)) : Promise.resolve(null));
+    context.machines = new Map([["box", { tabs: [] }]]);
+    context.keyOf = (machine, id) => `${machine}:${id}`;
+    context.tabByKey = (key) => context.tabs.find((tab) => tab.key === key) ?? null;
+    context.removeTab = (tab) => context.tabs.splice(context.tabs.indexOf(tab), 1);
+    for (const name of ["updateView", "addTab", "placeTabs", "refreshProjects", "noteTabs", "render", "refit"]) context[name] = () => {};
+    context.guiOn = () => true;
+    context.showComposerNote = (text, error) => context.notes.push({ text, error });
+    context.agentOf = () => "Claude";
+    const tab = { key: "box:tab-1", machine: "box", view: { id: "tab-1", session: null, running: false }, attached: Promise.resolve(), term: { cols: 80, rows: 24, write() {} } };
+    context.tabs = [tab];
+
+    const starting = context.startTab(tab);
+    while (!refuse) await new Promise((resolve) => setTimeout(resolve, 1));
+    removal(context);
+    refuse("no tab tab-1");
+    await starting;
+    return snapshot(context.notes);
+  };
+
+  assert.deepEqual(await started((context) => context.setTabs("box", [])), []);
+  assert.deepEqual(await started((context) => context.setTabs("box", [], { forget: false })), [
+    { text: "That session ended when the machine restarted. Open it again to continue.", error: true },
+  ]);
 });

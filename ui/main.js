@@ -120,7 +120,11 @@ function setTabs(machine, views, { forget = true } = {}) {
   const keep = new Set(views.map((v) => keyOf(machine, v.id)));
   const shown = active;
   if (shown?.machine === machine && !keep.has(shown.key)) lost = { machine, key: shown.key, session: shown.view.session ?? null };
-  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) removeTab(tab, forget);
+  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) {
+    // A list from the machine without the tab: it was closed, here or on another device.
+    if (forget) tab.closed = true;
+    removeTab(tab, forget);
+  }
   for (const view of views) {
     const tab = tabByKey(keyOf(machine, view.id));
     if (tab) updateView(tab, view);
@@ -147,7 +151,22 @@ function setTabs(machine, views, { forget = true } = {}) {
  * comes back on screen, unless another thread was picked meanwhile. */
 let lost = null;
 
-const refreshTabs = async (machine) => setTabs(machine, await callOn(machine, { cmd: "tabs" }));
+// `tabs` calls run at once, so their replies can come back out of order: one asked before the
+// list on screen is older than it, and would bring back a tab closed since.
+let tabsAsked = 0;
+const tabsShown = new Map();
+const refreshTabs = async (machine) => {
+  const asked = ++tabsAsked;
+  const views = await callOn(machine, { cmd: "tabs" });
+  if (asked < (tabsShown.get(machine) ?? 0)) return;
+  tabsShown.set(machine, asked);
+  setTabs(machine, views);
+};
+// A list the machine or the hub pushes is newer than every reply asked before it.
+const showPushedTabs = (machine, views) => {
+  tabsShown.set(machine, ++tabsAsked);
+  setTabs(machine, views);
+};
 
 const tabListed = [];
 const TAB_LIST_WAIT_MS = 2000;
@@ -787,6 +806,8 @@ async function startClaude(tab) {
       activate(restored);
       return;
     }
+    // Closed while it started, here or on another device: the start found no tab, and nothing went wrong.
+    if (tab.closed) return;
     const text = kept ? `could not start ${agentOf(tab)}: ${e}` : "That session ended when the machine restarted. Open it again to continue.";
     if (guiOn()) showComposerNote(text, true);
     if (kept) tab.term.write(`\r\n\x1b[31m[${text}]\x1b[0m\r\n`);
@@ -835,6 +856,7 @@ async function switchAccount(tab, account) {
 }
 
 function closeTab(tab) {
+  tab.closed = true;
   rememberClosed(tab);
   removeTab(tab, true);
   render();
@@ -1351,7 +1373,7 @@ document.addEventListener("paste", (e) => {
 
 function onMachineEvent(machine, event) {
   if (!machines.has(machine)) return;
-  if (event.kind === "tabs") return setTabs(machine, event.tabs);
+  if (event.kind === "tabs") return showPushedTabs(machine, event.tabs);
   if (event.kind === "thread") return onThreadEvent(machine, event);
   if (event.kind === "skills-changed") return skillsChanged(machine);
   if (event.kind === "tastes-changed") return tastesChanged();
@@ -1714,7 +1736,7 @@ function showMachines(list, tabsByMachine) {
     if (known) known.view = view;
     else machines.set(view.id, { view, tabs: [], transport: hub.transport(view.id), usage: {} });
     if (!view.online) setTabs(view.id, [], { forget: false });
-    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) setTabs(view.id, tabsByMachine[view.id]);
+    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) showPushedTabs(view.id, tabsByMachine[view.id]);
     else if (!wasOnline) refreshTabs(view.id).catch(console.warn);
     if (view.online && !wasOnline) retryUploadImages();
     if (view.online && !wasOnline) refreshSyncStopped(view.id);
