@@ -1558,8 +1558,8 @@ pub struct Machine {
     device_agents: Option<PathBuf>,
     pr_watches: crate::prwatch::Watches,
     clones: PathBuf,
-    /// Held while a clone looks at its folder and fills it, so two clones asked at once never fill one folder.
-    cloning: Mutex<()>,
+    /// The folders clones are looking at and filling now, so two clones asked at once never fill one folder.
+    cloning: Cloning,
     /// The folders pinned cloned or made, which its sessions may trust without asking.
     made_folders: crate::first_run::Made,
     /// The config file of the built-in Claude account, where its onboarding and folder trust live.
@@ -1864,7 +1864,7 @@ impl Machine {
             device_agents: dir.as_ref().map(|d| d.join("device-agents")),
             pr_watches: Default::default(),
             clones: home.join("pinned"),
-            cloning: Mutex::new(()),
+            cloning: Cloning::default(),
             made_folders: crate::first_run::Made::load(dir.as_ref().map(|d| d.join("made-folders.json"))),
             builtin_claude_config,
             quitting: AtomicBool::new(false),
@@ -4122,7 +4122,7 @@ impl Machine {
         }
         self.room_tab_closed(&tab, task.as_deref());
         let in_use = || -> Vec<PathBuf> { self.tabs.lock().unwrap().values().flat_map(|t| [t.made.clone(), Some(t.cwd.clone())]).flatten().collect() };
-        self.delegates.drop_kept_worktrees(&tab, &in_use(), path.as_deref());
+        self.delegates.drop_kept_worktrees(&tab, &in_use, path.as_deref());
         if let Some(made) = made.filter(|made| !in_use().contains(made)) {
             branches::drop_worktree(&made, path.as_deref());
         }
@@ -7758,7 +7758,7 @@ impl Machine {
         };
         for tab in &tabs {
             self.escalations.cancel_for_tab(tab);
-            self.delegates.drop_kept_worktrees(tab, &owned, path.as_deref());
+            self.delegates.drop_kept_worktrees(tab, &|| owned.clone(), path.as_deref());
         }
         // The hub socket is still up. Clients drop these ids before a call can land on a cleared map.
         self.emit(Event::Tabs { tabs: vec![] });
@@ -10170,7 +10170,7 @@ impl Machine {
     /// Clones `repo` into `dest`, as T3 Code's Add project clones to the folder picked, and opens it as a project.
     fn clone_into(&self, repo: &str, dest: &str, token: Option<&str>) -> Result<PathBuf, String> {
         let target = projects::expand(dest, &home());
-        let _cloning = self.cloning.lock().unwrap();
+        let _cloning = self.cloning.hold(&target);
         if std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some()) {
             return Err(format!("{} already holds files", target.display()));
         }
@@ -10212,7 +10212,7 @@ impl Machine {
         }
         let name = repo_name(repo).ok_or_else(|| format!("{repo} names no repository to clone"))?;
         let target = self.clones.join(name);
-        let _cloning = self.cloning.lock().unwrap();
+        let _cloning = self.cloning.hold(&target);
         if !target.exists() {
             clone(repo, &target, token)?;
             self.made_folders.add(&target);
@@ -10220,6 +10220,41 @@ impl Machine {
             return Err(format!("{} exists and is not a clone of {repo}", target.display()));
         }
         Ok(self.open_project(target))
+    }
+}
+
+/// The folders clones are filling now: a clone waits only for another clone into its own folder.
+#[derive(Default)]
+struct Cloning {
+    folders: Mutex<HashSet<PathBuf>>,
+    done: std::sync::Condvar,
+}
+
+impl Cloning {
+    /// Holds `folder` until the hold drops, once a clone into it that came first lets it go.
+    fn hold(&self, folder: &Path) -> CloneHold<'_> {
+        let folder = match (folder.parent().and_then(|p| dunce::canonicalize(p).ok()), folder.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => folder.to_path_buf(),
+        };
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        while folders.contains(&folder) {
+            folders = self.done.wait(folders).unwrap_or_else(|e| e.into_inner());
+        }
+        folders.insert(folder.clone());
+        CloneHold { cloning: self, folder }
+    }
+}
+
+struct CloneHold<'a> {
+    cloning: &'a Cloning,
+    folder: PathBuf,
+}
+
+impl Drop for CloneHold<'_> {
+    fn drop(&mut self) {
+        self.cloning.folders.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.folder);
+        self.cloning.done.notify_all();
     }
 }
 
@@ -13047,8 +13082,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A repository with one commit, and a machine whose git waits `secs` seconds before each run, or
-    /// stops waiting once `dir/release` exists.
+    /// A repository with one commit, and a machine whose git writes the folder it runs in to
+    /// `dir/git-runs`, then waits `secs` seconds, or stops waiting once `dir/release` exists.
     #[cfg(unix)]
     fn slow_git_repo(dir: &Path, secs: u64) -> (Arc<Machine>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -13063,7 +13098,7 @@ pub(crate) mod tests {
         let tenths = secs * 10;
         std::fs::write(
             bin.join("git"),
-            format!("#!/bin/sh\nn={tenths}\nwhile [ $n -gt 0 ] && [ ! -e '{}' ]; do sleep 0.1; n=$((n-1)); done\nPATH='{real_path}' exec git \"$@\"\n", release.display()),
+            format!("#!/bin/sh\npwd -P >> '{}'\nn={tenths}\nwhile [ $n -gt 0 ] && [ ! -e '{}' ]; do sleep 0.1; n=$((n-1)); done\nPATH='{real_path}' exec git \"$@\"\n", dir.join("git-runs").display(), release.display()),
         )
         .unwrap();
         std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -13138,6 +13173,49 @@ pub(crate) mod tests {
         assert_eq!(m.join_closing(Duration::from_secs(60)), Vec::<TabId>::new(), "the close never ended");
         assert!(!delegated.exists(), "the close left its delegate's worktree");
         assert!(made.is_dir(), "the close removed the worktree the reopened thread {reopened} works in");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_thread_reopened_in_one_kept_worktree_while_git_removes_another_keeps_it() {
+        let dir = temp("reopen-kept-while-closing");
+        let (m, repo) = slow_git_repo(&dir, 60);
+        let account = Account::builtin(Provider::Claude);
+        let tab = m.add_tab(std::fs::canonicalize(&repo).unwrap(), account.clone(), vec![], vec![], false, None);
+        let kept = |title: &str| {
+            let cwd = branches::new_worktree(&repo, None).unwrap();
+            let task = m.delegates.begin(crate::delegate::NewTask {
+                parent: crate::delegate::Parent::Tab(tab.clone()),
+                tool: None,
+                title: title.into(),
+                account: account.id.clone(),
+                provider: Provider::Claude,
+                model: None,
+                cwd: cwd.clone(),
+                mode: crate::delegate::Mode::Async,
+                access: crate::delegate::Access::Auto,
+                isolated: true,
+                caller_key: format!("tab:{tab}"),
+                client_request_id: None,
+                role: None,
+            });
+            m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"system","subtype":"init","session_id":title}).to_string()), None);
+            m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"result","result":"DONE"}).to_string()), None);
+            cwd
+        };
+        let kept = [kept("first"), kept("second")];
+
+        assert_eq!(m.call(Call::CloseTab { tab: tab.clone() }), Ok(Value::Null));
+        let in_git = |cwd: &PathBuf| std::fs::read_to_string(dir.join("git-runs")).is_ok_and(|runs| runs.lines().any(|run| Path::new(run).file_name() == cwd.file_name()));
+        wait_for("git to remove a kept worktree", || kept.iter().any(in_git));
+        let [removed, reopened] = if in_git(&kept[0]) { [&kept[0], &kept[1]] } else { [&kept[1], &kept[0]] };
+        // ⌘⇧T runs a delegate's conversation again in its worktree while git still removes the other one.
+        let thread = m.add_tab(reopened.clone(), account, vec![], vec![], false, None);
+        std::fs::write(dir.join("release"), "").unwrap();
+        assert_eq!(m.join_closing(Duration::from_secs(60)), Vec::<TabId>::new(), "the close never ended");
+        assert!(!removed.exists(), "the close left a kept worktree no tab works in");
+        assert!(reopened.is_dir(), "the close removed the worktree the reopened thread {thread} works in");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -15609,6 +15687,37 @@ pub(crate) mod tests {
 
         let opened = Ok(json!(dunce::canonicalize(&target).unwrap().display().to_string()));
         assert_eq!(answers, vec![opened.clone(), opened]);
+        let _ = std::fs::remove_dir_all(target);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clone_of_one_repository_never_waits_for_a_clone_of_another() {
+        let dir = temp("clone-beside-another");
+        let repo = dir.join(format!("clone-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "first"]);
+        let m = Machine::new(launch(), None, None, |_| {});
+        let target = m.clones.join(repo.file_name().unwrap());
+        let _ = std::fs::remove_dir_all(&target);
+
+        let another = m.cloning.hold(&m.clones.join("another-repository"));
+        let (sent, answers) = std::sync::mpsc::channel();
+        let answered: Vec<_> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2 {
+                    sent.send(m.call(Call::Clone { repo: repo.display().to_string(), token: None, dest: None })).unwrap();
+                }
+            });
+            let answered = (0..2).map(|_| answers.recv_timeout(Duration::from_secs(30)).ok()).collect();
+            drop(another);
+            answered
+        });
+
+        let opened = Some(Ok(json!(dunce::canonicalize(&target).unwrap().display().to_string())));
+        assert_eq!(answered, vec![opened.clone(), opened], "the clone and the open of the existing clone answer while another clone runs");
         let _ = std::fs::remove_dir_all(target);
         let _ = std::fs::remove_dir_all(dir);
     }
