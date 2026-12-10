@@ -172,6 +172,7 @@ pub const ACTIONS: &[Action] = &[
     n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
     n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
+    n("orchestrator_wake", Excluded, "the hub delivers a stored event that wakes the global orchestrator"),
     n("open_global_orchestrator", Write, "Opens this machine's global orchestrator tab, not started, and answers its id. Only the global orchestrator's own session may call it.").wired(),
     n("open_taste_chat", Write, "Opens a thread that adjusts a scope's way of working by talking, not started, and answers its id."),
     n("global_orchestrator_settings", Read, "The machine's global orchestrator settings: its name, whether this machine hosts it, its busy and report policies, whether auto-merge is on, the approval notes added to the Approver's prompt, and the approval threshold, the Approver's score a merge needs.").wired(),
