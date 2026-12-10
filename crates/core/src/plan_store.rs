@@ -3,6 +3,7 @@
 use crate::plan::CaptainPlans;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const FILE: &str = "plans.json";
 
@@ -11,6 +12,61 @@ pub struct PlanStore {
     by_session: HashMap<String, CaptainPlans>,
     /// None keeps the plans in memory only.
     file: Option<PathBuf>,
+    /// The plans as the last change left them, not yet on disk.
+    unsaved: Option<Save>,
+    /// How many changes were saved, and the number of the one on disk.
+    changes: u64,
+    on_disk: Arc<Mutex<u64>>,
+}
+
+/// The plans as one change left them, written once the store's lock is let go: the write flushes
+/// to disk, which on macOS takes up to hundreds of milliseconds, and every tab list and `plan`
+/// read takes that lock.
+pub struct Save {
+    file: PathBuf,
+    change: u64,
+    bytes: Vec<u8>,
+    on_disk: Arc<Mutex<u64>>,
+}
+
+impl Save {
+    /// Writes the plans unless a later change is on disk already. Writes run one at a time.
+    pub fn write(self) {
+        let mut on_disk = self.on_disk.lock().unwrap();
+        if *on_disk >= self.change {
+            return;
+        }
+        match write_flushed(&self.file, &self.bytes) {
+            Ok(()) => *on_disk = self.change,
+            Err(e) => eprintln!("pinned: plans did not save: {e}"),
+        }
+    }
+}
+
+/// Writes a sibling file only this user may read, flushes it to disk, and renames it over the
+/// last save, so a failed or cut write keeps that one.
+fn write_flushed(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let written = crate::private::file().create_new(true).open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, file)?;
+    // The rename itself lasts once the folder is flushed too.
+    #[cfg(unix)]
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl PlanStore {
@@ -39,7 +95,12 @@ impl PlanStore {
                 }
             }
         }
-        PlanStore { by_session, file }
+        PlanStore { by_session, file, ..PlanStore::default() }
+    }
+
+    /// The write the last changes left, for the caller to run once it lets go of the store.
+    pub fn take_save(&mut self) -> Option<Save> {
+        self.unsaved.take()
     }
 
     pub fn get(&self, session: &str) -> Option<&CaptainPlans> {
@@ -105,36 +166,18 @@ impl PlanStore {
         }
     }
 
-    /// Writes a sibling file only this user may read, flushes it to disk, and renames it over the
-    /// last save, so a failed or cut write keeps that one.
-    fn save(&self) {
+    /// Keeps the plans as they are now for `take_save`, in place of any older change not written yet.
+    fn save(&mut self) {
         let Some(file) = &self.file else { return };
-        let saved = (|| {
-            use std::io::Write;
-            if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = file.with_extension("json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            let written = crate::private::file().create_new(true).open(&tmp).and_then(|mut f| {
-                f.write_all(&serde_json::to_vec(&self.by_session).expect("plans serialize"))?;
-                f.sync_all()
-            });
-            if let Err(e) = written {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-            std::fs::rename(&tmp, file)?;
-            // The rename itself lasts once the folder is flushed too.
-            #[cfg(unix)]
-            if let Some(dir) = file.parent() {
-                std::fs::File::open(dir)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = saved {
-            eprintln!("pinned: plans did not save: {e}");
-        }
+        self.changes += 1;
+        let bytes = serde_json::to_vec(&self.by_session).expect("plans serialize");
+        self.unsaved = Some(Save { file: file.clone(), change: self.changes, bytes, on_disk: self.on_disk.clone() });
+    }
+
+    /// The lock a write of the plans holds, which a test holds to stand for a slow disk.
+    #[cfg(test)]
+    pub(crate) fn writing(&self) -> Arc<Mutex<u64>> {
+        self.on_disk.clone()
     }
 }
 
@@ -154,13 +197,19 @@ mod tests {
         crate::plan::set(plans, call, 1, &[], 1)
     }
 
+    /// `PlanStore::write`, with its save written as the machine writes it.
+    fn write_saved(store: &mut PlanStore, session: &str) {
+        store.write(session, ship).unwrap();
+        store.take_save().unwrap().write();
+    }
+
     #[test]
     #[cfg(unix)]
     fn plans_are_saved_for_the_user_only() {
         let dir = temp("mode");
         let mut store = PlanStore::load(Some(&dir));
-        store.write("cap-1", ship).unwrap();
-        store.write("cap-2", ship).unwrap();
+        write_saved(&mut store, "cap-1");
+        write_saved(&mut store, "cap-2");
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(FILE)).unwrap().permissions()) & 0o777, 0o600);
         assert!(PlanStore::load(Some(&dir)).get("cap-2").is_some());
         std::fs::remove_dir_all(dir).unwrap();
@@ -176,9 +225,28 @@ mod tests {
         assert!(store.get("cap-1").is_none());
         assert_eq!(std::fs::read(dir.join(format!("{FILE}.bad"))).unwrap(), corrupt, "the file is kept aside as it was");
         assert!(!dir.join(FILE).exists());
-        store.write("cap-2", ship).unwrap();
+        write_saved(&mut store, "cap-2");
         assert!(PlanStore::load(Some(&dir)).get("cap-2").is_some());
         assert_eq!(std::fs::read(dir.join(format!("{FILE}.bad"))).unwrap(), corrupt, "the write left it alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_waits_on_disk_for_its_save_and_an_older_save_written_late_keeps_the_newer_plans() {
+        let dir = temp("order");
+        let mut store = PlanStore::load(Some(&dir));
+        store.write("cap-1", ship).unwrap();
+        assert!(!dir.join(FILE).exists(), "the change reached the disk under the store's lock");
+        let older = store.take_save().unwrap();
+        store.write("cap-2", ship).unwrap();
+        let newer = store.take_save().unwrap();
+        assert!(store.take_save().is_none());
+
+        newer.write();
+        older.write();
+
+        let read = PlanStore::load(Some(&dir));
+        assert!(read.get("cap-1").is_some() && read.get("cap-2").is_some(), "the older save wrote over the newer one");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -4099,7 +4099,7 @@ impl Machine {
             (closed, owned, tabs.is_empty(), gone)
         };
         if let Some(session) = gone {
-            self.plans.lock().unwrap().drop_session(&session);
+            self.change_plans(|plans| plans.drop_session(&session));
         }
         self.save_sessions();
         self.emit_tabs();
@@ -5960,7 +5960,7 @@ impl Machine {
     fn carry_plans(&self, tab: &str, old: Option<String>, new: &str) {
         let Some(old) = old.filter(|old| old != new) else { return };
         let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.holds(&old));
-        if self.plans.lock().unwrap().carry(&old, new, still_held) {
+        if self.change_plans(|plans| plans.carry(&old, new, still_held)) {
             self.emit_tabs();
         }
     }
@@ -5976,9 +5976,23 @@ impl Machine {
     /// a finish time is set or cleared. The tabs show the change when a plan changed.
     fn settle_plans(&self) {
         let facts = self.plan_facts();
-        if self.plans.lock().unwrap().settle_all(&facts, unix_millis()) {
+        if self.change_plans(|plans| plans.settle_all(&facts, unix_millis())) {
             self.emit_tabs();
         }
+    }
+
+    /// Runs `change` on the plans, and writes what it saved once their lock is let go, so a tab list
+    /// or a `plan` read never waits on the disk.
+    fn change_plans<T>(&self, change: impl FnOnce(&mut crate::plan_store::PlanStore) -> T) -> T {
+        let (answer, save) = {
+            let mut plans = self.plans.lock().unwrap();
+            let answer = change(&mut plans);
+            (answer, plans.take_save())
+        };
+        if let Some(save) = save {
+            save.write();
+        }
+        answer
     }
 
     /// Refuses a plan write while another open tab holds `session`: both would write the same
@@ -6079,12 +6093,14 @@ impl Machine {
                 self.sole_holder(&session)?;
                 let now = unix_millis();
                 let facts = self.plan_facts();
-                let written = self.plans.lock().unwrap().write(&session, |plans| match tool {
-                    ProjectTool::PlanSet(call) => crate::plan::set(plans, call, now, &facts, now),
-                    ProjectTool::PlanStep(call) => crate::plan::step(plans, call, &facts, now),
-                    ProjectTool::PlanFix(call) => crate::plan::fix(plans, call, &facts, now),
-                    ProjectTool::PlanClose(call) => crate::plan::close(plans, call, &facts, now),
-                    _ => unreachable!("only plan tools reach here"),
+                let written = self.change_plans(|store| {
+                    store.write(&session, |plans| match tool {
+                        ProjectTool::PlanSet(call) => crate::plan::set(plans, call, now, &facts, now),
+                        ProjectTool::PlanStep(call) => crate::plan::step(plans, call, &facts, now),
+                        ProjectTool::PlanFix(call) => crate::plan::fix(plans, call, &facts, now),
+                        ProjectTool::PlanClose(call) => crate::plan::close(plans, call, &facts, now),
+                        _ => unreachable!("only plan tools reach here"),
+                    })
                 });
                 // The Captain's glance rides on its tab, so the account's clients read it in the next tabs.
                 let (answer, changed) = written?;
@@ -7490,7 +7506,7 @@ impl Machine {
             .filter_map(|id| self.tab(id, |t| t.claude_session.clone()).ok().flatten().map(|session| (session, id.clone())))
             .collect();
         // Plans of a session no restored tab holds have nothing left to show on.
-        self.plans.lock().unwrap().keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect());
+        self.change_plans(|plans| plans.keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect()));
         self.delegates.rebind(&sessions);
         self.resume_workers(&sessions);
         self.tabs_restored.store(true, Ordering::Relaxed);
@@ -27802,10 +27818,10 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         // The facts are read before the write takes the plans lock, as the machine reads them.
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let strips = || m.view(&captain).unwrap().plans[0].strips.clone();
         assert_eq!(strips(), vec!["r".to_string()]);
 
@@ -27834,9 +27850,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let step = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0].clone();
         assert_eq!(step()["state"], "running");
 
@@ -27881,9 +27897,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let cost = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0]["cost"].clone();
         let usage = |usd: f64| TaskUsage { tokens_in: 1, tokens_out: 1, cost_usd: Some(usd), wall_ms: 1, box_usd: None, box_ms: None };
 
@@ -27906,9 +27922,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let step = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0].clone();
         m.delegates.meter(&[(task.clone(), TaskUsage { tokens_in: 1, tokens_out: 1, cost_usd: Some(0.25), wall_ms: 1, box_usd: None, box_ms: None })], &[], None);
         let worker = unmetered_worker(&m, &dir, &captain, &task);
@@ -27978,7 +27994,7 @@ Review each worker's diff before you accept its work.";
 
         // A session that no tab holds after the restart is gone, and so are its plans.
         let orphan = crate::plan::SetCall { title: Some("Old".into()), lists: vec![crate::plan::ListInput { id: None, name: "Old".into(), steps: vec![crate::plan::StepInput { id: None, name: "Gone".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("gone-1", |plans| crate::plan::set(plans, orphan, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("gone-1", |plans| crate::plan::set(plans, orphan, 1, &[], 1))).unwrap();
         let saved = || std::fs::read_to_string(dir.join("config/plans.json")).unwrap();
         assert!(saved().contains("gone-1"), "{}", saved());
         m.quit();
@@ -27995,6 +28011,47 @@ Review each worker's diff before you accept its work.";
         assert!(again.plans.lock().unwrap().get("cap-1").is_none(), "the Captain's session went with its tab");
         assert!(!saved().contains("cap-1"), "{}", saved());
         again.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_read_and_the_tab_list_answer_while_a_plan_save_waits_on_the_disk() {
+        let dir = temp("plans-slow-disk");
+        let (m, sock, _project, captain, _thread) = captain_and_thread(&dir);
+        let step = |state: &str| json!({ "kind": "project", "tab": captain, "tool": { "name": "plan_step", "step": "s1", "state": state } }).to_string();
+        let ship = json!({ "kind": "project", "tab": captain, "tool": { "name": "plan_set", "title": "Ship the form", "lists": [{ "name": "Build", "steps": [{ "name": "Write" }] }] } });
+        ask(&sock, &ship.to_string()).unwrap();
+        // Held, the lock a plans write takes stands for a disk that flushes for seconds.
+        let writing = m.plans.lock().unwrap().writing();
+        let disk = writing.lock().unwrap();
+        let (stepped, step_answer) = std::sync::mpsc::channel();
+        let (asking, done) = (sock.clone(), step("done"));
+        std::thread::spawn(move || stepped.send(ask(&asking, &done)));
+        // Each read runs on a thread of its own, so one that waits on the save fails the test, not hangs it.
+        let within_a_second = |read: Box<dyn FnOnce() -> Value + Send>, what: &str| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || answer.send(read()));
+            answered.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| panic!("{what} waited on the plans save"))
+        };
+        let state = || {
+            let m = m.clone();
+            let tab = captain.clone();
+            within_a_second(Box::new(move || m.call(Call::Plan { tab, plan: None }).unwrap()[0]["lists"][0]["steps"][0]["state"].clone()), "the plan read")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state() != json!("done") {
+            assert!(Instant::now() < deadline, "the step never reached the plans");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(step_answer.try_recv().is_err(), "the step answered before its save reached the disk");
+        let listed = m.clone();
+        within_a_second(Box::new(move || json!(listed.tabs().len())), "the tab list");
+
+        drop(disk);
+        assert_eq!(step_answer.recv_timeout(Duration::from_secs(10)).unwrap(), Ok("p1 rev 2: Ship the form\nl1 Build: s1 done".into()));
+        assert!(std::fs::read_to_string(dir.join("config/plans.json")).unwrap().contains("\"done\""), "the step's save never reached the disk");
+        m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
 
