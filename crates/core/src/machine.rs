@@ -20290,6 +20290,84 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The hub delivers an account's next event only once no tab names the one before. A woken turn
+    /// that ends with no Done or Failed hook, since its session ended, the user pressed Esc or the
+    /// tab closed, still stops naming its wake, so the next event goes in.
+    #[cfg(unix)]
+    fn woken_orchestrator(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
+        let dir = temp(name);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let first = reminder_wake(&m, "ev:1:1", "reminder:1").unwrap();
+        assert_eq!(first["outcome"], "iniciado");
+        let global = first["tab"].as_str().unwrap().to_owned();
+        let _ = started(&claude, &global);
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:1"));
+        (m, dir, claude, global)
+    }
+
+    #[cfg(unix)]
+    fn reminder_wake(m: &Machine, request_id: &str, key: &str) -> Result<Value, String> {
+        let event = WakeEvent::Reminder { task: key.into(), title: "Check".into(), text: format!("Look at {key}."), due_at: 1_794_560_400 };
+        m.call(Call::OrchestratorWake { request_id: request_id.into(), key: key.into(), event })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_whose_session_ends_names_its_wake_no_more_and_the_next_event_goes_in() {
+        let (m, dir, claude, global) = woken_orchestrator("global-wake-exit");
+        kill_session(&m, &global);
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the cut wake done");
+
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next, json!({ "outcome": "iniciado", "tab": global }));
+        assert!(started(&claude, &global).iter().any(|arg| arg.ends_with("Look at reminder:2.")));
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (Some("reminder:2".to_owned()), vec!["reminder:2".to_owned()]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Claude Code runs no Stop hook on a user interrupt, so the Esc that ends a woken turn ends its wake.
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_the_user_stops_with_esc_names_its_wake_no_more_and_the_next_event_goes_in() {
+        let (m, dir, _claude, global) = woken_orchestrator("global-wake-esc");
+        m.write_input(&global, b"\x1b").unwrap();
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the stopped wake done");
+
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next["tab"], global.as_str());
+        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With the Orchestrator's tab closed no tab list settles the wake, so the hub delivers it again
+    /// once its turn runs past the wait. That delivery opens the Orchestrator on it, rather than
+    /// answering the closed tab, so its turn ends and the next event goes in.
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_whose_tab_closes_is_delivered_again_to_an_open_tab_and_the_next_event_goes_in() {
+        let (m, dir, claude, closed) = woken_orchestrator("global-wake-close");
+        m.close_tab(&closed);
+
+        let again = reminder_wake(&m, "ev:1:2", "reminder:1").unwrap();
+        let global = again["tab"].as_str().unwrap().to_owned();
+        assert_ne!(global, closed);
+        assert!(started(&claude, &global).iter().any(|arg| arg.ends_with("Look at reminder:1.")));
+        assert_eq!(reminder_wake(&m, "ev:1:3", "reminder:1"), Ok(again), "a later delivery answers the open tab's");
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and starts nothing");
+
+        m.record_event(AgentEvent { session: Some("g2".into()), ..hook(&global, AgentStatus::Done) });
+        assert_eq!(m.view(&global).unwrap().wakes, Vec::<String>::new());
+        reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The hub hands over waiting wakes as soon as the link connects, which can be before the app
     /// restores its tabs. Such a wake is refused, so the saved sessions still come back, and the
     /// hub's next try, under the same request id since the refusal gives its try back, starts the
