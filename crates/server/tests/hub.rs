@@ -14383,15 +14383,19 @@ fn the_scheduler_skips_a_task_that_says_skip_once_past_its_grace() {
 }
 
 #[test]
-fn the_scheduler_leaves_paused_tasks_alone() {
+fn the_scheduler_leaves_paused_and_captain_prompt_tasks_alone() {
     let mut s = Schedules::start("sched_untouched");
     let workflow = scheduled_workflow(&mut s.ana, "Nightly");
     let mut paused = workflow_task("Paused", &workflow);
     paused["enabled"] = json!(false);
     let (paused, paused_due) = saved_due(&s._hub, &mut s.ana, paused, 60);
+    // A prompt to the Orchestrator is a reminder the scheduler fires; a prompt to a captain is not.
+    let mut captain_prompt = task_body("Prompt");
+    captain_prompt["target"] = json!({ "kind": "captain", "project": "site", "machine": "" });
+    let (prompt, prompt_due) = saved_due(&s._hub, &mut s.ana, captain_prompt, 60);
     scheduler_pass(&s._hub);
-    assert_eq!(run_rows(&s._hub, &paused), 0);
-    assert_eq!(s.task(&paused)["next_at"], json!(paused_due), "next_at is left as it was");
+    assert_eq!((run_rows(&s._hub, &paused), run_rows(&s._hub, &prompt)), (0, 0));
+    assert_eq!((&s.task(&paused)["next_at"], &s.task(&prompt)["next_at"]), (&json!(paused_due), &json!(prompt_due)), "next_at is left as it was");
     assert_eq!(s.raw.calls("run_now"), 0);
 }
 

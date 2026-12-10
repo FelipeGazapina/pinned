@@ -3,9 +3,10 @@
 //! `Db`s on that database are two hubs.
 use super::*;
 use pinned_core::global_orchestrator::WakeEvent;
-use pinned_core::schedule::{Action, Actor, Fallback, OnMissed, Schedule, Target, Task};
+use pinned_core::schedule::{self, RunState, Task};
 use pinned_server::db::{Db, Sealer};
 use pinned_server::orchestrator_events::{deliver, pass};
+use pinned_server::scheduler;
 use uuid::Uuid;
 
 /// The URL of a database of the test's own, created empty. Postgres cuts names at 63 bytes, so `name` stays short.
@@ -389,90 +390,102 @@ fn a_captain_report_with_the_host_online_answers_entregue() {
     assert_eq!(launches(&dir, &global.id).lines().filter(|l| *l == captain_report(&mac, &path, &captain).line()).count(), 1, "typed once into the host's Orchestrator");
 }
 
-/// 2026-11-13 09:00 UTC.
-const NINE: i64 = 1_794_560_400;
-
-/// A one-time prompt task for `target` on the account `ann`, due at `NINE` as a hub that was down
-/// since would find it. Returns its id.
-fn due_prompt(hub: &TestHub, ann: Uuid, target: Target, text: &str) -> String {
+/// A prompt task of the account `ann` saved as the hub keeps it, with `next_at` set to `next_at`: a
+/// one-time task dated in the past, so it is due. Returns its id.
+fn prompt_task(hub: &TestHub, ann: Uuid, target: Value, next_at: i64) -> String {
     let id = Uuid::new_v4().to_string();
-    let task = Task {
-        id: id.clone(),
-        title: text.into(),
-        schedule: Schedule::Once { at: "2026-11-13T09:00".into() },
-        tz: "UTC".into(),
-        target,
-        action: Action::Prompt { text: text.into() },
-        enabled: true,
-        grace_mins: None,
-        on_missed: Some(OnMissed::RunLate),
-        pickup_mins: None,
-        approvals: vec![],
-        fallback: Fallback::Wait,
-        idea: None,
-        created_by: Actor::User,
-        created_at: 0,
-        updated_at: 0,
-        next_at: Some(NINE),
-        last_run: None,
-        fyi: None,
-    };
-    assert!(hub.runtime.block_on(hub.hub().db.save_task(ann, &task)).unwrap());
+    let task: Task = serde_json::from_value(json!({
+        "id": id, "title": "Check PR", "schedule": { "kind": "once", "at": "2026-12-09T09:00" }, "tz": "UTC",
+        "target": target, "action": { "kind": "prompt", "text": "Check PR #12" }, "enabled": true,
+        "created_by": { "kind": "user" }, "created_at": 0, "updated_at": 0
+    }))
+    .unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.save_task(ann, &Task { next_at: Some(next_at), ..task })).unwrap());
     id
 }
 
-/// One pass of the hub's scheduler, as its loop runs one.
-fn schedule_pass(hub: &TestHub) {
-    hub.runtime.block_on(pinned_server::scheduler::pass(hub.hub())).unwrap();
-}
-
-/// Task `id`'s `task_runs` rows as (due_at, state).
-fn runs_of(hub: &TestHub, id: &str) -> Vec<(i64, String)> {
-    hub.runtime.block_on(async {
-        let (client, connection) = tokio_postgres::connect(&format!("{}/{}", postgres(), hub.database), tokio_postgres::NoTls).await.unwrap();
-        tokio::spawn(connection);
-        let rows = client.query("select due_at, state from task_runs where task = $1::text::uuid order by due_at", &[&id]).await.unwrap();
-        rows.iter().map(|r| (r.get(0), r.get(1))).collect()
-    })
+/// The line the Orchestrator is typed for the reminder `id` due at `due`, titled "Check PR", with the prompt "Check PR #12".
+fn reminder_line(id: &str, due: i64) -> String {
+    WakeEvent::Reminder { task: id.into(), title: "Check PR".into(), text: "Check PR #12".into(), due_at: due }.line()
 }
 
 #[test]
-fn a_reminder_for_the_orchestrator_waits_for_its_host_and_is_typed_once() {
+fn a_reminder_the_orchestrator_set_wakes_it_once_on_time() {
     let hub = TestHub::start("orch_reminder");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let due = schedule::now() - 60;
+    let id = prompt_task(&hub, ann, json!({ "kind": "orchestrator" }), due);
+    let task_id = Uuid::parse_str(&id).unwrap();
+    let key = format!("reminder:{id}:{due}");
+    let line = reminder_line(&id, due);
+
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the reminder delivered", || !delivered().is_empty());
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == line).count();
+    wait_for("the Orchestrator started on the reminder", || typed() == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(typed(), 1, "the second pass stored and typed nothing more");
+
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 1, "one event for the occurrence");
+    let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap();
+    assert_eq!((row.kind.as_str(), row.tries), ("reminder", 1));
+    assert_eq!(row.body, json!({ "kind": "reminder", "task": id, "title": "Check PR", "text": "Check PR #12", "due_at": due }));
+    let runs = hub.runtime.block_on(hub.hub().db.task_runs(ann, task_id, 5)).unwrap();
+    assert_eq!(runs.iter().map(|r| (r.state, r.due_at)).collect::<Vec<_>>(), [(RunState::Done, due)]);
+    assert_eq!(hub.runtime.block_on(hub.hub().db.task(ann, task_id)).unwrap().unwrap().next_at, None, "a one-time task has no next run");
+}
+
+/// 2026-11-13 09:00 UTC.
+const NINE: i64 = 1_794_560_400;
+
+#[test]
+fn a_reminder_for_the_orchestrator_waits_for_its_host_and_is_typed_once() {
+    let hub = TestHub::start("orch_reminder_wait");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
     let mut client = Client::connect(&hub.url, &token);
     client.wait("hello", |f| f["type"] == "hello");
     let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
     let ann = Uuid::parse_str(&view.id).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let task = due_prompt(&hub, ann, Target::Orchestrator, "Check the deploy");
-    let key = format!("reminder:{task}:{NINE}");
+    // Due weeks ago, as a hub that was down since finds it.
+    let id = prompt_task(&hub, ann, json!({ "kind": "orchestrator" }), NINE);
+    let task_id = Uuid::parse_str(&id).unwrap();
+    let key = format!("reminder:{id}:{NINE}");
     let event = || hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().map(|e| (e.kind, e.state, e.tries));
+    let runs = || hub.runtime.block_on(hub.hub().db.task_runs(ann, task_id, 5)).unwrap().iter().map(|r| (r.state, r.due_at)).collect::<Vec<_>>();
 
-    schedule_pass(&hub);
-    assert_eq!(runs_of(&hub, &task), [(NINE, "done".to_owned())]);
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    assert_eq!(runs(), [(RunState::Done, NINE)]);
     assert_eq!(event(), Some(("reminder".to_owned(), "waiting".to_owned(), 0)), "with its host offline the reminder waits");
-    let body = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap().body;
-    assert_eq!(body, json!({ "kind": "reminder", "task": task, "title": "Check the deploy", "text": "Check the deploy", "due_at": NINE }));
-    assert_eq!(hub.runtime.block_on(hub.hub().db.task(ann, Uuid::parse_str(&task).unwrap())).unwrap().unwrap().next_at, None, "a one-time task has no next run");
-
-    schedule_pass(&hub);
-    assert_eq!(runs_of(&hub, &task), [(NINE, "done".to_owned())], "a second pass adds no run");
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    assert_eq!(runs(), [(RunState::Done, NINE)], "a second pass adds no run");
     assert_eq!(events_kept(&hub.runtime, &url, ann), 1, "and no event");
 
     let node = recording_node(&dir, creds.clone());
     let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
     wait_for("the reminder delivered", || !delivered().is_empty());
     let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
-    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == "[pinned] Reminder for 09:00 on 2026-11-13 UTC: Check the deploy").count();
-    wait_for("the Orchestrator to start on the reminder", || typed() == 1);
+    assert_eq!(delivered().iter().map(|e| (e.tries, e.tab.clone())).collect::<Vec<_>>(), [(1, Some(global.id.clone()))]);
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == "[pinned] Reminder for 09:00 on 2026-11-13 UTC: Check PR #12").count();
+    wait_for("the Orchestrator started on the reminder", || typed() == 1);
 
-    schedule_pass(&hub);
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
     hub.runtime.block_on(pass(hub.hub())).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(typed(), 1, "a delivered reminder is not typed again");
     assert_eq!(event(), Some(("reminder".to_owned(), "delivered".to_owned(), 1)));
-    assert_eq!(runs_of(&hub, &task), [(NINE, "done".to_owned())]);
 }
 
 #[test]
@@ -481,10 +494,39 @@ fn a_prompt_task_for_a_captain_is_still_not_fired() {
     let (_, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
     let ann = Uuid::parse_str(&view.id).unwrap();
     let url = format!("{}/{}", postgres(), hub.database);
-    let task = due_prompt(&hub, ann, Target::Captain { project: "github.com/acme/site".into(), machine: String::new() }, "Ship it");
+    let due = schedule::now() - 60;
+    let id = prompt_task(&hub, ann, json!({ "kind": "captain", "project": "site", "machine": "" }), due);
+    let task_id = Uuid::parse_str(&id).unwrap();
 
-    schedule_pass(&hub);
-    assert_eq!(runs_of(&hub, &task), []);
-    assert_eq!(events_kept(&hub.runtime, &url, ann), 0);
-    assert_eq!(hub.runtime.block_on(hub.hub().db.task(ann, Uuid::parse_str(&task).unwrap())).unwrap().unwrap().next_at, Some(NINE), "next_at is left as it was");
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 0, "no event for a captain's prompt");
+    assert_eq!(hub.runtime.block_on(hub.hub().db.task_runs(ann, task_id, 5)).unwrap(), vec![], "and no run");
+    assert_eq!(hub.runtime.block_on(hub.hub().db.task(ann, task_id)).unwrap().unwrap().next_at, Some(due), "its next run is not moved");
+}
+
+#[test]
+fn an_older_host_leaves_a_reminder_waiting() {
+    let hub = TestHub::start("orch_reminder_old");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "old", "linux").unwrap();
+    let old = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        cmd => RawReply::Err(format!("this machine runs pinned 0.18.0, which can't answer that: unknown variant `{cmd}`")),
+    });
+    client.wait_machines(&[("old", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let due = schedule::now() - 60;
+    let id = prompt_task(&hub, ann, json!({ "kind": "orchestrator" }), due);
+    let key = format!("reminder:{id}:{due}");
+
+    hub.runtime.block_on(scheduler::pass(hub.hub())).unwrap();
+    // The hub offers the wake, the old app refuses it, and the claim is given back: waiting, no try spent.
+    wait_for("the old app offered the reminder and it went back to waiting", || {
+        let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, &key)).unwrap().unwrap();
+        old.calls("orchestrator_wake") >= 1 && (row.state.as_str(), row.tries) == ("waiting", 0)
+    });
+    assert_eq!(old.calls("orchestrator_report"), 0, "a reminder is never sent as a report");
 }
