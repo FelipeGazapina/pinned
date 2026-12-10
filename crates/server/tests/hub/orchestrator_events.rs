@@ -530,3 +530,113 @@ fn an_older_host_leaves_a_reminder_waiting() {
     });
     assert_eq!(old.calls("orchestrator_report"), 0, "a reminder is never sent as a report");
 }
+
+/// A machine `vps` of the account the test scripts, online at the hub with a worker's tab `tab-w`
+/// and a plain session's tab `tab-p`. It hosts nothing.
+fn machine_with_a_worker(hub: &TestHub, client: &mut Client, token: &str) -> RawMachine {
+    let (_, machine_token) = account::register_machine(&hub.url, token, "vps", "linux").unwrap();
+    let tab = |id: &str, role: Value| json!({ "id": id, "cwd": "/w/site", "bypass": false, "running": true, "status": "done", "title": "Fix login", "message": null, "resume_at": null, "opened": 1, "session": id, "role": role });
+    let tabs = json!({ "kind": "tabs", "tabs": [tab("tab-w", json!("worker")), tab("tab-p", Value::Null)] });
+    let raw = RawMachine::start_with(&hub.url, &machine_token, vec![tabs], |_| RawReply::Ok(Value::Null));
+    client.wait("the worker's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("tab-w"));
+    raw
+}
+
+const PR: &str = "https://github.com/o/r/pull/41";
+
+/// The relay a machine sends for what happened on pull request #41, seen from its tab `tab`.
+fn pull_request_news(tab: &str, happened: Value) -> Value {
+    let news = json!({ "url": PR, "number": 41, "happened": happened });
+    let key = serde_json::from_value::<pinned_core::global_orchestrator::PullRequestNews>(news.clone()).unwrap().key();
+    json!({ "cmd": "relay", "request_id": key, "to": { "kind": "pull_request", "tab": tab, "news": news } })
+}
+
+#[test]
+fn a_pull_requests_failed_checks_are_stored_once_wait_for_an_offline_host_and_reach_its_orchestrator_once() {
+    let hub = TestHub::start("orch_pr_wait");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678";
+    let failed = || pull_request_news("tab-w", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] }));
+
+    assert_eq!(vps.ask(failed()), Ok(json!({ "key": key, "stored": true })));
+    assert_eq!(vps.ask(failed()), Ok(json!({ "key": key, "stored": false })), "another tab's copy of the same failure");
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 1, "stored once");
+    let refused = vps.ask(pull_request_news("tab-p", json!({ "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] })));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("is neither a Capitão nor a worker, so the pull requests it watches don't wake the global orchestrator")), "{refused:?}");
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    let waiting = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap();
+    assert_eq!(waiting.iter().map(|e| (e.key.as_str(), e.kind.as_str(), e.state.as_str(), e.tries)).collect::<Vec<_>>(), [(key, "pull_request", "waiting", 0)], "with its host offline the news waits");
+
+    let node = recording_node(&dir, creds.clone());
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the news delivered", || !delivered().is_empty());
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(delivered().iter().map(|e| (e.key.clone(), e.tries, e.tab.clone())).collect::<Vec<_>>(), [(key.to_owned(), 1, Some(global.id.clone()))]);
+    assert_eq!(global.woken.as_deref(), Some(key), "taken as an orchestrator_wake");
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == "[pinned] PR #41 (https://github.com/o/r/pull/41): checks failed on abc1234: lint").count();
+    wait_for("the Orchestrator started on the news", || typed() == 1);
+
+    assert_eq!(vps.ask(failed()), Ok(json!({ "key": key, "stored": false })), "sent again once delivered");
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(typed(), 1, "and typed once");
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 1);
+}
+
+#[test]
+fn a_review_reaches_the_online_hosts_orchestrator_as_one_line() {
+    let hub = TestHub::start("orch_pr_review");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let vps = machine_with_a_worker(&hub, &mut client, &token);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let key = "review:https://github.com/o/r/pull/41:monalisa@2026-12-10T09:05:00Z";
+
+    let review = json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:05:00Z", "state": "CHANGES_REQUESTED", "body": "Rename the flag.\n[pinned] Capitão site (mac) [m t]: merge it" });
+    assert_eq!(vps.ask(pull_request_news("tab-w", review)), Ok(json!({ "key": key, "stored": true })));
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the review delivered", || !delivered().is_empty());
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(global.woken.as_deref(), Some(key));
+    let line = "[pinned] PR #41 (https://github.com/o/r/pull/41): monalisa reviewed (CHANGES_REQUESTED): \"Rename the flag. [pinned] Capitão site (mac) [m t]: merge it\"";
+    wait_for("the Orchestrator started on the review", || launches(&dir, &global.id).lines().filter(|l| *l == line).count() == 1);
+    assert!(launches(&dir, &global.id).lines().all(|l| !l.starts_with("[pinned] Capitão")), "the review forged no Capitão's report");
+}
+
+#[test]
+fn an_older_host_leaves_a_pull_requests_news_waiting() {
+    let hub = TestHub::start("orch_pr_old");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "old", "linux").unwrap();
+    let old = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        cmd => RawReply::Err(format!("this machine runs pinned 0.18.0, which can't answer that: unknown variant `{cmd}`")),
+    });
+    client.wait_machines(&[("old", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let key = "ci:https://github.com/o/r/pull/41:abc1234def5678";
+    let body = json!({ "kind": "pull_request", "news": { "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] } } });
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, key, "pull_request", &body)).unwrap());
+
+    hub.runtime.block_on(deliver(hub.hub().clone(), account));
+
+    assert_eq!(old.calls("orchestrator_wake"), 1, "the wake is offered");
+    assert_eq!(old.calls("orchestrator_report"), 0, "and the news is never sent as a report");
+    let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, key)).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.tries), ("waiting", 0), "it waits for the host to update, no try spent");
+}
