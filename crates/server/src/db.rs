@@ -1035,6 +1035,14 @@ fn run_row(run: &TaskRun) -> Result<(Uuid, String, Value), String> {
 }
 
 /// The `ORCHESTRATOR_EVENT_COLUMNS` row of an event.
+/// The condition an `orchestrator_events` row may be claimed under now: waiting, claimed with its lease
+/// run out, or delivered longer ago than the seconds in the parameter `redeliver_secs` names.
+fn orchestrator_event_claimable(redeliver_secs: &str) -> String {
+    format!(
+        "(state = 'waiting' or (state = 'claimed' and lease_until < now()) or (state = 'delivered' and delivered_at < now() - make_interval(secs => {redeliver_secs}::bigint)))"
+    )
+}
+
 fn orchestrator_event(r: &tokio_postgres::Row) -> OrchestratorEvent {
     OrchestratorEvent { id: r.get(0), key: r.get(1), kind: r.get(2), body: r.get(3), state: r.get(4), machine: r.get(5), tab: r.get(6), tries: r.get(7) }
 }
@@ -2538,8 +2546,8 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "select {ORCHESTRATOR_EVENT_COLUMNS} from orchestrator_events where account = $1 and (state = 'waiting' or (state = 'claimed' and lease_until < now())
-                     or (state = 'delivered' and delivered_at < now() - make_interval(secs => $2::bigint))) order by created_at limit $3"
+                    "select {ORCHESTRATOR_EVENT_COLUMNS} from orchestrator_events where account = $1 and {} order by created_at limit $3",
+                    orchestrator_event_claimable("$2")
                 ),
                 &[&account, &redeliver_secs, &limit],
             )
@@ -2554,9 +2562,11 @@ impl Db {
         let client = self.client().await?;
         let failed = client
             .execute(
-                "update orchestrator_events set state = 'failed', done_at = now() where account = $1 and id = $2 and tries >= $3
-                 and state <> 'done' and state <> 'failed'",
-                &[&account, &id, &max_tries],
+                &format!(
+                    "update orchestrator_events set state = 'failed', done_at = now() where account = $1 and id = $2 and tries >= $3 and {}",
+                    orchestrator_event_claimable("$4")
+                ),
+                &[&account, &id, &max_tries, &redeliver_secs],
             )
             .await
             .map_err(err)?;
@@ -2567,8 +2577,8 @@ impl Db {
             .query_opt(
                 &format!(
                     "update orchestrator_events set state = 'claimed', machine = $3, tries = tries + 1, lease_until = now() + make_interval(secs => $4::bigint)
-                     where account = $1 and id = $2 and (state = 'waiting' or (state = 'claimed' and lease_until < now())
-                     or (state = 'delivered' and delivered_at < now() - make_interval(secs => $5::bigint))) returning {ORCHESTRATOR_EVENT_COLUMNS}"
+                     where account = $1 and id = $2 and {} returning {ORCHESTRATOR_EVENT_COLUMNS}",
+                    orchestrator_event_claimable("$5")
                 ),
                 &[&account, &id, &machine, &lease_secs, &redeliver_secs],
             )
@@ -2577,31 +2587,35 @@ impl Db {
         Ok(row.as_ref().map(orchestrator_event))
     }
 
-    /// Marks a claimed event delivered to `tab`.
-    pub async fn delivered_orchestrator_event(&self, account: Uuid, id: Uuid, tab: &str) -> Result<(), String> {
-        self.client()
+    /// Marks an event `machine` holds the claim of delivered to `tab`: true when it did, false when the claim is not `machine`'s.
+    pub async fn delivered_orchestrator_event(&self, account: Uuid, id: Uuid, tab: &str, machine: &str) -> Result<bool, String> {
+        let updated = self
+            .client()
             .await?
-            .execute("update orchestrator_events set state = 'delivered', tab = $3, delivered_at = now() where account = $1 and id = $2", &[&account, &id, &tab])
+            .execute(
+                "update orchestrator_events set state = 'delivered', tab = $3, delivered_at = now() where account = $1 and id = $2 and state = 'claimed' and machine = $4",
+                &[&account, &id, &tab, &machine],
+            )
             .await
-            .map_err(err)
-            .map(drop)
+            .map_err(err)?;
+        Ok(updated == 1)
     }
 
-    /// Marks an event done.
+    /// Marks a claimed or delivered event done.
     pub async fn done_orchestrator_event(&self, account: Uuid, id: Uuid) -> Result<(), String> {
         self.client()
             .await?
-            .execute("update orchestrator_events set state = 'done', done_at = now() where account = $1 and id = $2", &[&account, &id])
+            .execute("update orchestrator_events set state = 'done', done_at = now() where account = $1 and id = $2 and state in ('claimed', 'delivered')", &[&account, &id])
             .await
             .map_err(err)
             .map(drop)
     }
 
-    /// Puts a claimed event back to waiting, as when its machine turned out to be offline.
+    /// Puts a claimed event back to waiting and gives its try back, as when its machine turned out to be offline.
     pub async fn release_orchestrator_event(&self, account: Uuid, id: Uuid) -> Result<(), String> {
         self.client()
             .await?
-            .execute("update orchestrator_events set state = 'waiting', lease_until = null where account = $1 and id = $2 and state = 'claimed'", &[&account, &id])
+            .execute("update orchestrator_events set state = 'waiting', lease_until = null, tries = greatest(tries - 1, 0) where account = $1 and id = $2 and state = 'claimed'", &[&account, &id])
             .await
             .map_err(err)
             .map(drop)

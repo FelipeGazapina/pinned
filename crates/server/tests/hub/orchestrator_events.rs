@@ -107,7 +107,7 @@ fn a_delivered_event_is_redelivered_after_the_wait_and_fails_after_max_tries() {
     let id = runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
 
     runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 3)).unwrap().unwrap();
-    runtime.block_on(db.delivered_orchestrator_event(ann, id, "t1")).unwrap();
+    assert!(runtime.block_on(db.delivered_orchestrator_event(ann, id, "t1", "mac")).unwrap());
     assert!(runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap().is_empty());
 
     std::thread::sleep(Duration::from_secs(1));
@@ -133,12 +133,47 @@ fn done_and_release() {
 
     runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 3)).unwrap().unwrap();
     runtime.block_on(db.release_orchestrator_event(ann, id)).unwrap();
-    assert_eq!(stored(&runtime, &url, id), Some(("waiting".to_owned(), 1)));
+    assert_eq!(stored(&runtime, &url, id), Some(("waiting".to_owned(), 0)));
 
+    // A waiting event is not done until a claim of it is.
+    runtime.block_on(db.done_orchestrator_event(ann, id)).unwrap();
+    assert_eq!(stored(&runtime, &url, id), Some(("waiting".to_owned(), 0)));
+    runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 3)).unwrap().unwrap();
     runtime.block_on(db.done_orchestrator_event(ann, id)).unwrap();
     assert!(runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap().is_empty());
     assert_eq!(stored(&runtime, &url, id), Some(("done".to_owned(), 1)));
 
     assert_eq!(runtime.block_on(db.prune_orchestrator_events(0)).unwrap(), 1);
     assert_eq!(stored(&runtime, &url, id), None);
+}
+
+#[test]
+fn a_live_claim_at_max_tries_is_not_failed_by_a_second_claim() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let url = fresh("live");
+    let db = open(&runtime, &url, "hub");
+    let ann = account(&runtime, &db);
+    runtime.block_on(db.put_orchestrator_event(ann, "reply:ISS-1", "reply", &json!({}))).unwrap();
+    let id = runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
+
+    let last = runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 1)).unwrap().unwrap();
+    assert_eq!(last.tries, 1);
+    assert!(runtime.block_on(db.claim_orchestrator_event(ann, id, "box", 60, 3600, 1)).unwrap().is_none());
+    assert_eq!(stored(&runtime, &url, id), Some(("claimed".to_owned(), 1)));
+}
+
+#[test]
+fn only_the_machine_holding_the_claim_marks_it_delivered() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let url = fresh("holder");
+    let db = open(&runtime, &url, "hub");
+    let ann = account(&runtime, &db);
+    runtime.block_on(db.put_orchestrator_event(ann, "reply:ISS-1", "reply", &json!({}))).unwrap();
+    let id = runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap()[0].id;
+    runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 3)).unwrap().unwrap();
+
+    assert!(!runtime.block_on(db.delivered_orchestrator_event(ann, id, "t1", "box")).unwrap());
+    assert_eq!(stored(&runtime, &url, id), Some(("claimed".to_owned(), 1)));
+    assert!(runtime.block_on(db.delivered_orchestrator_event(ann, id, "t1", "mac")).unwrap());
+    assert_eq!(stored(&runtime, &url, id), Some(("delivered".to_owned(), 1)));
 }
