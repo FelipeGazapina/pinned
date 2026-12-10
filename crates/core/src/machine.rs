@@ -3609,7 +3609,8 @@ impl Machine {
         }
         let first_prompt = match &told {
             Some(told) => {
-                let file = self.find_transcript(&from, told).ok_or_else(|| format!("could not find the transcript of {told} under account {}", from.id))?;
+                // A session id comes before the transcript that holds it, which the agent writes soon after.
+                let file = self.find_transcript(&from, told).ok_or("This conversation isn't saved yet. Try switching again in a few seconds.")?;
                 let said = crate::antigravity::carried_over(&file, from.provider.spec().name);
                 Some(said.ok_or_else(|| format!("nothing was said in {told} yet, so there is no conversation to carry to {}", to.id))?)
             }
@@ -16305,7 +16306,7 @@ pub(crate) mod tests {
         let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
         let held = || m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.left_session.clone(), t.launch.clone())).unwrap();
         m.record_session(&tab, "c1".into(), None);
-        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("could not find the transcript of c1 under account work".into()));
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("This conversation isn't saved yet. Try switching again in a few seconds.".into()));
         assert_eq!(held(), ("work".into(), Some("c1".into()), None, vec![]));
 
         let quiet = work.join("projects/app/c1.jsonl");
