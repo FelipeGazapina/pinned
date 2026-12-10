@@ -982,7 +982,7 @@ impl Call {
     /// clone a repository for minutes, gh waits on GitHub, and the others read files, run git or
     /// read what changes nothing, which need not wait behind a session starting. The app's
     /// `MAY_WAIT` in ui/transport.js lists the same calls, and runs all but `KEPT_WITH_KEYS` off
-    /// its main thread.
+    /// its main thread, with the starts in `STARTS`, which stay in order here.
     pub fn may_wait(&self) -> bool {
         if let Call::ActFor { call, .. } = self {
             return serde_json::from_value::<Call>(call.clone()).is_ok_and(|call| call.may_wait());
@@ -1082,6 +1082,7 @@ impl Call {
                 | Call::GitRemote { .. }
                 | Call::Browse { .. }
                 | Call::Clone { .. }
+                | Call::ProjectScripts { .. }
         )
     }
 }
@@ -3154,6 +3155,13 @@ mod tests {
         assert!(queued.is_empty(), "these still wait behind keystrokes: {queued:?}");
         let typed = Call::WriteInput { tab: "tab-1".into(), data: "x".into() };
         assert!(!typed.may_wait() && !Call::ResizePty { tab: "tab-1".into(), cols: 80, rows: 24 }.may_wait(), "keystrokes and a resize keep their order");
+    }
+
+    #[test]
+    fn a_project_s_scripts_are_read_off_the_sync_queue_and_a_start_keeps_its_place() {
+        assert!(Call::ProjectScripts { tab: "tab-1".into() }.may_wait());
+        let starts = [Call::StartClaude { tab: "tab-1".into(), cols: 80, rows: 24 }, Call::Wake { tab: "tab-1".into(), cols: 80, rows: 24 }];
+        assert!(starts.iter().all(|start| !start.may_wait()), "keys sent after a start reach the session it starts");
     }
 
     #[test]
