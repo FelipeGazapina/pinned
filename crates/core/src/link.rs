@@ -930,6 +930,10 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
         shared.connect_out(out.clone());
     });
     let calls = in_order(shared.clone(), machine.clone());
+    // The reports the hub could not take while the link was down go out now. This runs after
+    // `connect_out`, since a hub call fails at once until the socket has its outgoing channel.
+    let resending = machine.clone();
+    std::thread::spawn(move || resending.resend_unsent_reports());
     eprintln!("pinned: connected to {}", creds.hub);
     let (sharing, reporting) = (machine.clone(), shared.clone());
     std::thread::spawn(move || {

@@ -33,6 +33,8 @@ const LEDGER_FILE: &str = "captain-requests.json";
 /// The messages taken back by `unqueue`. They live apart from `LEDGER_FILE` because an app from
 /// before `unqueue` drops that whole file when one of its entries is `cancelado`.
 const CANCELLED_FILE: &str = "captain-requests-cancelled.json";
+/// The reports the hub could not take, kept until it takes them.
+const UNSENT_FILE: &str = "reports-unsent.json";
 /// Enough to answer any retry of a recent request; older ones fall off first.
 const LEDGER_KEEP: usize = 500;
 
@@ -556,6 +558,52 @@ impl WakeEvent {
     pub fn line(&self) -> String {
         match self {
             WakeEvent::Report { report } => report.line(),
+        }
+    }
+}
+
+/// A report the hub could not take, with the request id it was first sent under. The hub stores a
+/// report once per id, so resending it under the same id cannot reach the orchestrator twice.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct UnsentReport {
+    pub request_id: String,
+    pub report: CaptainReport,
+}
+
+/// The reports this machine keeps until the hub takes them, saved to `UNSENT_FILE` on each change.
+pub struct Unsent {
+    dir: Option<PathBuf>,
+    reports: Vec<UnsentReport>,
+}
+
+impl Unsent {
+    pub fn load(dir: Option<&Path>) -> Self {
+        let reports = dir.and_then(|d| std::fs::read(d.join(UNSENT_FILE)).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        Unsent { dir: dir.map(Path::to_path_buf), reports }
+    }
+
+    pub fn pending(&self) -> Vec<UnsentReport> {
+        self.reports.clone()
+    }
+
+    pub fn keep(&mut self, request_id: String, report: CaptainReport) {
+        self.reports.push(UnsentReport { request_id, report });
+        self.save();
+    }
+
+    pub fn forget(&mut self, request_id: &str) {
+        self.reports.retain(|kept| kept.request_id != request_id);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(dir) = &self.dir else { return };
+        let bytes = match serde_json::to_vec_pretty(&self.reports) {
+            Ok(bytes) => bytes,
+            Err(e) => return eprintln!("pinned: could not encode the reports the hub did not take: {e}"),
+        };
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(UNSENT_FILE), bytes)) {
+            eprintln!("pinned: could not save the reports the hub did not take: {e}");
         }
     }
 }

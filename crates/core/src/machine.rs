@@ -1628,6 +1628,9 @@ pub struct Machine {
     /// Every message handed to a Capitão or to the global orchestrator here. Never locked while
     /// holding `tabs`.
     sent: Mutex<global::Ledger>,
+    /// The reports the hub could not take, sent again when the link says hello. Never locked while
+    /// calling the hub.
+    unsent: Mutex<global::Unsent>,
     /// The ledger's projects in flight, which a tab's view reads while a hand-off holds `sent`.
     turns: global::Turns,
     /// The ledger's wake events not yet answered, by tab, read as `turns` is.
@@ -1894,6 +1897,7 @@ impl Machine {
             turns: sent.turns(),
             woken: sent.woken(),
             sent: Mutex::new(sent),
+            unsent: Mutex::new(global::Unsent::load(dir.as_deref())),
             questions: Mutex::new(crate::questions::Questions::load(dir.as_deref())),
             plans: Mutex::new(crate::plan_store::PlanStore::load(dir.as_deref())),
             session_costs: Mutex::new(session_costs::Store::load(dir.as_deref())),
@@ -5857,8 +5861,38 @@ impl Machine {
         if self.global_settings().host {
             return self.deliver_report(&request_id, &report);
         }
-        let handoff = self.call_hub(HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } })?;
-        serde_json::from_value(handoff).map_err(|e| format!("the hub's answer did not read: {e}"))
+        let relay = HubCall::Relay { request_id: request_id.clone(), to: global::RelayTo::Orchestrator { report: report.clone() } };
+        match self.call_hub(relay) {
+            Ok(handoff) => serde_json::from_value(handoff).map_err(|e| format!("the hub's answer did not read: {e}")),
+            // Kept under the same id, so the hub stores it once when the link returns.
+            Err(error) => {
+                if crate::link::is_unanswered(&error) {
+                    self.unsent.lock().unwrap().keep(request_id, report);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Sends again each report kept while the hub could not be reached, under the request id it was
+    /// first sent with. Runs when the link says hello. A report the hub refuses is dropped, and a
+    /// report that is still unanswered stays kept for the next hello.
+    pub(crate) fn resend_unsent_reports(&self) {
+        let pending = self.unsent.lock().unwrap().pending();
+        for kept in pending {
+            let relay = HubCall::Relay { request_id: kept.request_id.clone(), to: global::RelayTo::Orchestrator { report: kept.report } };
+            let forget = match self.call_hub(relay) {
+                Ok(_) => true,
+                Err(error) if crate::link::is_unanswered(&error) => false,
+                Err(error) => {
+                    eprintln!("pinned: the hub refused a kept report for the global orchestrator, which is dropped: {error}");
+                    true
+                }
+            };
+            if forget {
+                self.unsent.lock().unwrap().forget(&kept.request_id);
+            }
+        }
     }
 
     /// Runs when the turn of `project`'s Capitão `captain` ends, before the tab's queue drains.
@@ -19990,6 +20024,41 @@ while True:
         assert_eq!(woken(), Some("report:1".into()));
         m.record_event(hook(&global, AgentStatus::Done));
         assert_eq!(woken(), None, "the turn the wake started ended");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_report_the_hub_cannot_take_is_sent_again_with_its_id_when_the_link_returns() {
+        let dir = temp("report-unsent");
+        let config = dir.join("config");
+        let project = dir.join("site");
+        // The first call finds the link down. Every later call reaches the hub, which answers as it does for a host.
+        let relayed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = relayed.clone();
+        let hub: Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync> = Arc::new(move |call| {
+            let HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } } = call else { panic!("the machine made an unexpected hub call") };
+            let mut seen = seen.lock().unwrap();
+            seen.push((request_id, report.text));
+            if seen.len() == 1 {
+                return Err(crate::link::OFFLINE.into());
+            }
+            Ok(json!({ "outcome": "na_fila", "tab": "", "position": 1 }))
+        });
+
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+        m.set_hub(hub.clone());
+        assert_eq!(m.report_up("tab-1a-3", &project, "Done: PR #12 is open.".into(), vec![]), Err(crate::link::OFFLINE.to_owned()));
+        let (first_id, _) = relayed.lock().unwrap()[0].clone();
+        drop(m);
+
+        // The kept report is read back from the same folder by a machine started after the hub went down.
+        let m = Machine::new(launch(), Some(config), None, |_| {});
+        assert_eq!(m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>(), [first_id.as_str()]);
+        m.set_hub(hub);
+        m.resend_unsent_reports();
+        let sent = relayed.lock().unwrap().clone();
+        assert_eq!(sent, [(first_id.clone(), "Done: PR #12 is open.".to_owned()), (first_id, "Done: PR #12 is open.".to_owned())], "the resend carries the same request id and text");
+        assert!(m.unsent.lock().unwrap().pending().is_empty(), "a report the hub took is no longer kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 
