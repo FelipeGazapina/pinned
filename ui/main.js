@@ -303,7 +303,7 @@ function renderUnseen() {
 }
 
 // Android Chrome only shows a notification through the service worker, which also takes the click.
-async function notify(tab, text = STATUS_TEXT[statusOf(tab)]) {
+async function notify(tab, text) {
   if (window.Notification?.permission !== "granted") return;
   const registration = await navigator.serviceWorker?.getRegistration();
   registration?.showNotification(`${tabName(tab)} on ${machineName(tab.machine)}: ${text}`, {
