@@ -5094,10 +5094,11 @@ impl Machine {
         self.deliver_global(request_id, &report.line(), &report.project, None)
     }
 
-    /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line`, as
-    /// `deliver_report` does, and shows `key` as the tab's `woken` until the turn it starts ends.
+    /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line` under
+    /// `global::wake_prompt`, as `deliver_report` does, and shows `key` as the tab's `woken` until the
+    /// turn it starts ends.
     pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
-        let handoff = self.deliver_global(request_id, &event.line(), "hub", Some(key.to_owned()))?;
+        let handoff = self.deliver_global(request_id, &format!("{}\n\n{}", global::wake_prompt(), event.line()), "hub", Some(key.to_owned()))?;
         self.emit_tabs();
         Ok(handoff)
     }
@@ -20128,7 +20129,13 @@ while True:
         let first = call().unwrap();
         let global = first["tab"].as_str().unwrap().to_owned();
         assert_eq!(first, json!({ "outcome": "iniciado", "tab": global }));
-        assert_eq!(started(&claude, &global)[8], "[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.");
+        assert_eq!(started(&claude, &global)[8], "You were woken by the event below. No one asked you anything.
+- Act alone only when the next step is a Read or Write act, never one that waits for approval, and it can be undone. It must also be simple (a message to a Captain, re-running CI) or match an earlier decision of the user that memory_search finds; then name that memory's id in reason.
+- Pass reason on every Write act in this turn.
+- Otherwise don't act: ask the user one short question in this tab and end the turn.
+- With nothing to decide, end the turn quietly.
+
+[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.");
         assert_eq!(call(), Ok(first), "a repeated request_id answers the first outcome");
         assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "and types nothing");
         let woken = || m.view(&global).unwrap().woken;

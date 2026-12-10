@@ -641,6 +641,16 @@ impl WakeEvent {
     }
 }
 
+/// What `Machine::deliver_wake` types before the event's line: when the Orchestrator may act on a
+/// wake without the user.
+pub fn wake_prompt() -> &'static str {
+    "You were woken by the event below. No one asked you anything.
+- Act alone only when the next step is a Read or Write act, never one that waits for approval, and it can be undone. It must also be simple (a message to a Captain, re-running CI) or match an earlier decision of the user that memory_search finds; then name that memory's id in reason.
+- Pass reason on every Write act in this turn.
+- Otherwise don't act: ask the user one short question in this tab and end the turn.
+- With nothing to decide, end the turn quietly."
+}
+
 /// A report the hub could not take, with the request id it was first sent under. The hub stores a
 /// report once per id, so resending it under the same id cannot reach the orchestrator twice.
 #[derive(Serialize, Deserialize, Clone)]
