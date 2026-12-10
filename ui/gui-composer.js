@@ -190,16 +190,13 @@ function promptText(tab, t) {
   return "Ask anything, @ files, $ skills, / commands";
 }
 
-function renderComposer(tab) {
-  if (composer.dataset.tab !== (tab?.key ?? "")) switchDraft(tab);
-  if (tab && tab.mode === undefined) tab.mode = terminalMode(tab);
-  if (tab && tab.traits === undefined) tab.traits = traitsOn(screenLines(tab));
+/** Send's icon, title and whether it can send, which follow what is typed. */
+function renderSend(tab) {
   const t = tab && threadOf(tab);
   const working = !!tab && phaseOf(tab) === "working";
   const empty = !prompt.value.trim() && !t?.attachments?.length;
   composer.dataset.working = working;
   composer.dataset.empty = empty;
-  document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
   const send = document.getElementById("send");
   const blocked = tab && sendBlocked(tab);
   const spinning = composer.dataset.sending === "true" || blocked === "Connecting" || blocked === "Preparing worktree";
@@ -213,7 +210,15 @@ function renderComposer(tab) {
   send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
   prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
-  renderApproval(tab);
+}
+
+function renderComposer(tab) {
+  if (composer.dataset.tab !== (tab?.key ?? "")) switchDraft(tab);
+  if (tab && tab.mode === undefined) tab.mode = terminalMode(tab);
+  if (tab && tab.traits === undefined) tab.traits = traitsOn(screenLines(tab));
+  const t = tab && threadOf(tab);
+  renderSend(tab);
+  document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
   if (typeof renderWorkerBanner === "function") renderWorkerBanner();
   renderBanners(tab);
@@ -1123,14 +1128,15 @@ tasksTab.addEventListener("click", (e) => {
  * A phone keeps the full box, as Phone-Thread draws it. */
 let composerPressed = false;
 function rest() {
-  const away = threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
+  // Read only when it decides: reading the scroll lays the page out, and typing never rests.
+  const away = () => threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
   const t = active && threadOf(active);
   const typing = document.activeElement === prompt || prompt.value.includes("\n");
   const phone = narrow(768);
   // A lane narrowed by the side panel rests as one row with the model, the mic and Send. A press in
   // the composer, or a menu open from it, holds the row or the full box, so what it points at stays put.
   const slim = composerPressed || !composerMenu.hidden ? composer.dataset.slim === "true" : !phone && composer.dataset.compact === "true" && !!t && !typing && approval.hidden && !t.attachments?.length && document.getElementById("chat").dataset.hero !== "true";
-  const resting = !phone && !slim && !!t && away && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length;
+  const resting = !phone && !slim && !!t && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length && away();
   const changed = composer.dataset.slim !== String(slim) || composer.dataset.resting !== String(resting);
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;
@@ -1181,13 +1187,23 @@ function autosize() {
   fitPrompt();
   if (active) renderComposer(active);
 }
+/** The parts of the composer that follow what is typed. A keystroke draws only these. */
+function renderTyped(tab) {
+  fitPrompt();
+  if (!tab) return;
+  renderSend(tab);
+  renderPills(tab);
+  renderCompactPill(tab);
+  rest();
+  renderMirror();
+}
 prompt.addEventListener("input", () => {
   if (active) {
     saveDraft(active, prompt.value);
     const t = threadOf(active);
     if (t.recall !== null && prompt.value !== recallable(active)[t.recall]) t.recall = null;
   }
-  autosize();
+  renderTyped(active);
   clearQueuedNote();
   showTrigger();
   tagDismissed = false;

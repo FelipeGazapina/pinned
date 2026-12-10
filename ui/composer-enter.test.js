@@ -609,3 +609,75 @@ test("prompt HTML defaults enterkeyhint to enter and composer tool buttons preve
   tools.dispatchEvent(emptySpace);
   assert.equal(emptySpace.defaultPrevented, false, "non-button space in .tools is untouched");
 });
+
+/** The prompt's focus and input listeners as gui-composer.js adds them, with what they draw counted
+ * and every read of the thread's scroll, which lays the page out, counted too. */
+function typingContext() {
+  const src = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return start < 0 ? "" : src.slice(start, src.indexOf(endAt, start));
+  };
+  const listeners = {};
+  const element = () => ({ dataset: {}, style: {}, addEventListener() {}, setAttribute() {}, before() {}, prepend() {}, querySelector: () => element() });
+  const prompt = { ...element(), value: "", selectionStart: 0, addEventListener: (type, fn) => (listeners[type] ??= []).push(fn) };
+  const drawn = { composer: 0, layoutReads: 0 };
+  const threadView = { addEventListener() {} };
+  for (const name of ["scrollHeight", "scrollTop", "clientHeight"]) Object.defineProperty(threadView, name, { get: () => (drawn.layoutReads++, 0) });
+  const send = element();
+  const tab = { key: "box:t1", machine: "box", view: { running: true } };
+  const context = {
+    prompt,
+    threadView,
+    composer: { ...element(), dataset: { compact: "false", slim: "false", resting: "false" } },
+    composerMenu: { hidden: true },
+    approval: { hidden: true },
+    window: { addEventListener() {} },
+    document: { activeElement: prompt, getElementById: (id) => (id === "send" ? send : element()) },
+    active: tab,
+    threadOf: () => ({ recall: null, items: [], attachments: [] }),
+    phaseOf: () => "working",
+    narrow: () => false,
+    saveDraft() {},
+    recallable: () => [],
+    clearQueuedNote() {},
+    showTrigger() {},
+    showTagPopover() {},
+    fitPrompt() {},
+    renderPills() {},
+    renderCompactPill() {},
+    renderMirror() {},
+    renderComposer: () => drawn.composer++,
+    sendBlocked: () => null,
+    setHtml: (el, html) => (el.innerHTML = html),
+    icon: (name) => name,
+    touchComposer: () => false,
+    needsMod: () => false,
+    SEND_MOD: "⌘",
+    compactOffer: () => 0,
+    formatTokens: String,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.createContext(context);
+  vm.runInContext(`${take("/** Send's icon, title", "function renderComposer")}\n${take("let composerPressed = false;", 'prompt.addEventListener("keydown"')}`, context);
+  const fire = (type) => listeners[type].forEach((fn) => fn());
+  return { context, drawn, send, fire };
+}
+
+test("a keystroke in the prompt draws Send for the text, not the whole composer", () => {
+  const { context, drawn, send, fire } = typingContext();
+  context.prompt.value = "x";
+  fire("input");
+  assert.equal(drawn.composer, 0);
+  assert.equal(String(context.composer.dataset.empty), "false");
+  assert.equal(send.innerHTML, "list-plus", "a working thread queues what is typed");
+});
+
+test("clicking into the prompt or typing in it reads none of the thread's layout", () => {
+  const { context, drawn, fire } = typingContext();
+  fire("focus");
+  context.prompt.value = "x";
+  fire("input");
+  assert.equal(drawn.layoutReads, 0);
+});
