@@ -2448,6 +2448,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_reminder_round_trips_as_a_reminder_kind() {
+        let reminder = WakeEvent::Reminder { task: "t1".into(), title: "Nightly".into(), text: "Check PR #12".into() };
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:2:1".into(), key: "reminder:t1:1794560400".into(), event: reminder },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:2:1", "key": "reminder:t1:1794560400", "event": { "kind": "reminder", "task": "t1", "title": "Nightly", "text": "Check PR #12" } }),
+        );
+    }
+
+    #[test]
     fn global_orchestrator_calls_keep_their_wire_shape() {
         round_trip(
             Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse), bypass: true },

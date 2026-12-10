@@ -3905,6 +3905,31 @@
                   "kind",
                   "report"
                 ]
+              },
+              {
+                "description": "A scheduled prompt the user set for the Orchestrator, due now.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text"
+                ]
               }
             ]
           },
@@ -20434,6 +20459,31 @@
                 "required": [
                   "kind",
                   "report"
+                ]
+              },
+              {
+                "description": "A scheduled prompt the user set for the Orchestrator, due now.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text"
                 ]
               }
             ]
@@ -100681,6 +100731,31 @@
                   "kind",
                   "report"
                 ]
+              },
+              {
+                "description": "A scheduled prompt the user set for the Orchestrator, due now.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text"
+                ]
               }
             ]
           },
@@ -106875,6 +106950,31 @@
                 "required": [
                   "kind",
                   "report"
+                ]
+              },
+              {
+                "description": "A scheduled prompt the user set for the Orchestrator, due now.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text"
                 ]
               }
             ]

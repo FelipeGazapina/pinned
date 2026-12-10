@@ -2469,16 +2469,17 @@ impl Db {
             .collect())
     }
 
-    /// The enabled tasks of every account whose action is a workflow and whose `next_at` is at or
-    /// before `now`, soonest first, at most `limit`: each with its account and its stored `next_at`.
-    /// A task that does not read is skipped and logged by its ids. Prompt and paused tasks are never read.
-    pub async fn due_workflow_tasks(&self, now: i64, limit: i64) -> Result<Vec<(Uuid, Task, i64)>, String> {
+    /// The enabled tasks whose `next_at` is at or before `now` and whose action is a workflow, or a
+    /// prompt to the global Orchestrator, soonest first, at most `limit`: each with its account and its
+    /// stored `next_at`. A task that does not read is skipped and logged by its ids. Other prompts and paused tasks are never read.
+    pub async fn due_tasks(&self, now: i64, limit: i64) -> Result<Vec<(Uuid, Task, i64)>, String> {
         let rows = self
             .client()
             .await?
             .query(
                 "select id, account, task, next_at from tasks where enabled and next_at is not null and next_at <= $1
-                 and task->'action'->>'kind' = 'workflow' order by next_at limit $2",
+                 and (task->'action'->>'kind' = 'workflow' or (task->'action'->>'kind' = 'prompt' and task->'target'->>'kind' = 'orchestrator'))
+                 order by next_at limit $2",
                 &[&now, &limit],
             )
             .await
@@ -2487,11 +2488,12 @@ impl Db {
     }
 
     /// Claims the occurrence `run` (its task, at its `due_at`) for this hub, in one transaction: it
-    /// inserts the occurrence's row and moves the task's `next_at` from `due_at` to `next_at`. False
+    /// inserts the occurrence's row and moves the task's `next_at` from `due_at` to `next_at`, and,
+    /// when `event` is some, stores that orchestrator event (key, kind, body) once. False
     /// when the row was there already (another pass or another hub claimed it), or the task no longer
     /// waits on that `due_at` (edited or paused meanwhile); then nothing changed. A task deleted
     /// meanwhile fails the insert on its foreign key, and nothing changes either.
-    pub async fn claim_task_run(&self, account: Uuid, run: &TaskRun, next_at: Option<i64>) -> Result<bool, String> {
+    pub async fn claim_task_run(&self, account: Uuid, run: &TaskRun, next_at: Option<i64>, event: Option<(&str, &str, &Value)>) -> Result<bool, String> {
         let (task, state, value) = run_row(run)?;
         let mut held = self.transaction_client().await?;
         let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
@@ -2508,6 +2510,14 @@ impl Db {
             .map_err(err)?;
         if moved == 0 {
             return Ok(false);
+        }
+        if let Some((key, kind, body)) = event {
+            tx.execute(
+                "insert into orchestrator_events (id, account, key, kind, body) values ($1, $2, $3, $4, $5) on conflict (account, key) do nothing",
+                &[&Uuid::new_v4(), &account, &key, &kind, body],
+            )
+            .await
+            .map_err(err)?;
         }
         tx.commit().await.map_err(err)?;
         Ok(true)

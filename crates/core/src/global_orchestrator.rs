@@ -551,6 +551,8 @@ impl CaptainReport {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WakeEvent {
     Report { report: CaptainReport },
+    /// A scheduled prompt the user set for the Orchestrator, due now.
+    Reminder { task: String, title: String, text: String },
 }
 
 impl WakeEvent {
@@ -558,6 +560,7 @@ impl WakeEvent {
     pub fn line(&self) -> String {
         match self {
             WakeEvent::Report { report } => report.line(),
+            WakeEvent::Reminder { task, title, text } => format!("[pinned] Reminder \"{title}\" (task {task}): {text}"),
         }
     }
 }
@@ -1857,6 +1860,12 @@ mod tests {
         for empty in ["", "  ", "\n\r\t", "\u{7}"] {
             assert!(prompt(empty, "mini", 8).starts_with(&format!("Você é o {DEFAULT_NAME}, o orquestrador global")), "{empty:?}");
         }
+    }
+
+    #[test]
+    fn a_wake_reminder_is_one_line_named_by_its_task_and_title() {
+        let reminder = WakeEvent::Reminder { task: "t1".into(), title: "Nightly".into(), text: "Check PR #12".into() };
+        assert_eq!(reminder.line(), "[pinned] Reminder \"Nightly\" (task t1): Check PR #12");
     }
 
     #[test]
