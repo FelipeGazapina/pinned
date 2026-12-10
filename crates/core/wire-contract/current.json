@@ -11876,6 +11876,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -11944,6 +11951,13 @@
                   },
                   "path": {
                     "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
                     "type": [
                       "string",
                       "null"
@@ -28360,6 +28374,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -28427,6 +28448,13 @@
                   },
                   "path": {
                     "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
                     "type": [
                       "string",
                       "null"
@@ -40485,6 +40513,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -40553,6 +40588,13 @@
                   },
                   "path": {
                     "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
                     "type": [
                       "string",
                       "null"
@@ -53658,6 +53700,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -53725,6 +53774,13 @@
                   },
                   "path": {
                     "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
                     "type": [
                       "string",
                       "null"

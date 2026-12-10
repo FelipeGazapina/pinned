@@ -49,20 +49,37 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, cal
 
 async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request_id: String, to: RelayTo) -> Result<Value, String> {
     match to {
-        RelayTo::CaptainBox { repo, size, text, sender, busy, path } => {
+        RelayTo::CaptainBox { repo, size, text, sender, busy, path, reason } => {
             let bypass = path.is_none() && orchestrator_hands_on_full(account, &from);
-            if let Err(not_host) = only_host(hub, account, &from, "open a Capitão in a box").await {
-                // Another machine opens one only for the Capitão of its own project, which memory holds there.
-                let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
-                own_project(hub, account, machine, &path, &repo).await?;
+            let is_host = match only_host(hub, account, &from, "open a Capitão in a box").await {
+                Ok(()) => true,
+                Err(not_host) => {
+                    // Another machine opens one only for the Capitão of its own project, which memory holds there.
+                    let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
+                    own_project(hub, account, machine, &path, &repo).await?;
+                    false
+                }
+            };
+            let woken = match is_host {
+                true => woken_send(hub, account, &from, &request_id, json!({ "repo": repo, "size": size, "box": true }), reason.as_deref()).await?,
+                false => None,
+            };
+            let out = hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await;
+            if let Some(woken) = woken {
+                woken.finish(hub, account, &out).await;
             }
-            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await
+            out
         }
-        RelayTo::Captain { machine, path, text, sender, busy } => {
+        RelayTo::Captain { machine, path, text, sender, busy, reason } => {
             only_host(hub, account, &from, "send to a Capitão").await?;
+            let woken = woken_send(hub, account, &from, &request_id, json!({ "machine": machine, "path": path }), reason.as_deref()).await?;
             let bypass = orchestrator_hands_on_full(account, &from);
             let _held = hub.hold_captain(account, &machine, &path).await;
-            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await
+            let out = call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await;
+            if let Some(woken) = woken {
+                woken.finish(hub, account, &out).await;
+            }
+            out
         }
         RelayTo::CaptainQueue { machine, path } => {
             only_host(hub, account, &from, "read a Capitão's queue").await?;
@@ -482,6 +499,71 @@ fn orchestrator_hands_on_full(account: &Account, from: &Source<'_>) -> bool {
         Source::Client => true,
         Source::Machine(host) => account.tabs_of(host).is_some_and(|tabs| tabs.iter().any(|t| t.orchestrator_global && crate::surface::full_by_right(t))),
     }
+}
+
+/// Audit context for a woken global orchestrator's `send_to_captain` relay.
+struct WokenSend {
+    machine: uuid::Uuid,
+    tab: String,
+    args: String,
+    request_id: Option<String>,
+    alone: String,
+}
+
+impl WokenSend {
+    async fn finish(&self, hub: &Hub, account: &Account, outcome: &Result<Value, String>) {
+        let (status, detail) = match outcome {
+            Ok(_) => (AuditOutcome::Done, self.alone.clone()),
+            Err(e) => (AuditOutcome::Failed, act_surface::mask_secrets(e)),
+        };
+        let row = crate::db::Audit {
+            account: account.id,
+            machine: self.machine,
+            tab: &self.tab,
+            role: ActorRole::GlobalOrchestrator,
+            action: "send_to_captain",
+            args: &self.args,
+            outcome: status,
+            detail: &detail,
+            request_id: self.request_id.as_deref(),
+            task: None,
+        };
+        if let Err(e) = hub.db.audit(&row).await {
+            eprintln!("pinned-server: account {}'s send_to_captain audit row was not written: {e}", account.id);
+        }
+    }
+}
+
+/// Checks the woken-turn reason floor on `from`'s global orchestrator tab: when a wake event
+/// started its turn, refuses a missing or blank `reason` (recording a `Refused` row) and otherwise
+/// returns a `WokenSend` whose `finish` records `alone · <event key> · <reason>`.
+async fn woken_send(hub: &Hub, account: &Account, from: &Source<'_>, request_id: &str, args: Value, reason: Option<&str>) -> Result<Option<WokenSend>, String> {
+    let Source::Machine(from) = from else { return Ok(None) };
+    let Some((tab, key)) = account.tabs_of(from).and_then(|tabs| tabs.into_iter().find_map(|t| t.orchestrator_global.then(|| t.woken.map(|w| (t.id, w))).flatten())) else {
+        return Ok(None);
+    };
+    let machine = uuid::Uuid::parse_str(from).map_err(|_| format!("this account has no machine {from}"))?;
+    let args = act_surface::summary(&args);
+    let request_id = (!request_id.is_empty()).then(|| request_id.to_owned());
+    let Some(why) = act_surface::held_reason(reason) else {
+        let row = crate::db::Audit {
+            account: account.id,
+            machine,
+            tab: &tab,
+            role: ActorRole::GlobalOrchestrator,
+            action: "send_to_captain",
+            args: &args,
+            outcome: AuditOutcome::Refused,
+            detail: act_surface::WOKEN_WRITE_NEEDS_REASON,
+            request_id: request_id.as_deref(),
+            task: None,
+        };
+        if let Err(e) = hub.db.audit(&row).await {
+            eprintln!("pinned-server: account {}'s send_to_captain audit row was not written: {e}", account.id);
+        }
+        return Err(act_surface::WOKEN_WRITE_NEEDS_REASON.into());
+    };
+    Ok(Some(WokenSend { machine, tab, args, request_id, alone: format!("alone · {key} · {why}") }))
 }
 
 /// Refuses unless `repo` is one of the account's shared projects, as the hub already keeps them,

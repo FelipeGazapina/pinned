@@ -974,6 +974,20 @@ fn holds_text(value: &Value) -> bool {
 
 pub const SECRET_REFUSAL: &str = "an agent never sends a password, key or token";
 
+/// Why a Write act or `send_to_captain` of a turn a wake event started is refused without its `reason`.
+pub const WOKEN_WRITE_NEEDS_REASON: &str = "a wake event started this turn and no one asked you: pass reason, why you act alone, with every Write act";
+
+/// How many characters of a session's reason the owner reads, before the "…" `flat` adds.
+pub const REASON_CHARS: usize = 200;
+
+/// Why a session asks, as a held act or an alone audit row keeps it: on one line, without
+/// invisible characters, secrets masked, then cut at `REASON_CHARS`, so a cut never leaves part of
+/// a key unmasked. None when nothing is left.
+pub fn held_reason(reason: Option<&str>) -> Option<String> {
+    let masked = mask_secrets(&crate::pinned_lines::flat(reason?, usize::MAX));
+    Some(crate::pinned_lines::flat(&masked, REASON_CHARS)).filter(|reason| !reason.is_empty())
+}
+
 /// `value` with secrets out: the values of secret fields and of `hides`, and anything in a string
 /// shaped like a key or token, become `[hidden]`.
 pub fn redact(value: Value, hides: &[&str]) -> Value {

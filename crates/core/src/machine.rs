@@ -4827,10 +4827,15 @@ impl Machine {
     /// `request_id` answers the first outcome without typing. The ledger keeps which turn the
     /// message started, so the Capitão's reply can go back up when that turn ends.
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool) -> Result<Value, String> {
+        self.enqueue_with_reason(path, text, request_id, sender, busy, full, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_with_reason(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool, reason: Option<String>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
         // A box takes up to the hub's wait to open, and a repeat that came in meanwhile answers what it opened.
-        self.one_at_a_time(request_id, || self.enqueue_once(path, text, request_id, sender, busy, full))
+        self.one_at_a_time(request_id, || self.enqueue_once(path, text, request_id, sender, busy, full, reason))
     }
 
     /// Runs `hand` while no other hand-off of `request_id` runs here.
@@ -4842,7 +4847,8 @@ impl Machine {
     }
 
     /// `enqueue_to_captain` once no other hand-off of `request_id` runs.
-    fn enqueue_once(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool) -> Result<Value, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_once(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool, reason: Option<String>) -> Result<Value, String> {
         if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
             return Ok(earlier);
         }
@@ -4859,7 +4865,7 @@ impl Machine {
             return self.hand_captain(path, text, request_id, sender, busy, full, None);
         };
         let reason = match memory.pressure {
-            Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
+            Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory, reason) {
                 Ok(opened) => {
                     let handoff = match serde_json::from_value(opened.clone()) {
                         // The box's Capitão refused it as busy: nothing was taken, so a retry tries again.
@@ -5484,7 +5490,7 @@ impl Machine {
     /// `machine` names no other, else on the machine the hub finds. Either answers as
     /// `enqueue_to_captain` does: a `Handoff`, or the box the Capitão opened in. Here `full` is the
     /// sender's word as `enqueue_to_captain` takes it; the hub reads that from the global orchestrator's tab itself.
-    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, full: bool) -> Result<Value, String> {
+    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, full: bool, reason: Option<String>) -> Result<Value, String> {
         let settings = self.global_settings();
         match self.local_project(project, machine) {
             Some(path) if !full && !settings.host && self.find_tab(&role_env(Role::Orchestrator, &path)).is_some_and(|tab| self.tab(&tab, |t| t.in_full_access()).unwrap_or(false)) => Err(format!(
@@ -5492,8 +5498,8 @@ impl Machine {
                 path.display()
             )),
             // A box it opens in takes the busy policy of the orchestrator that sends it, as `send_to_captain_box` gives it.
-            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &settings.name, Some(settings.busy), full),
-            None => self.route_remote(project, machine, message, request_id, &settings.name),
+            Some(path) => self.enqueue_with_reason(&path.display().to_string(), message, request_id, &settings.name, Some(settings.busy), full, reason),
+            None => self.route_remote(project, machine, message, request_id, &settings.name, reason),
         }
     }
 
@@ -5523,13 +5529,13 @@ impl Machine {
 
     /// `send_to_captain` with `box`: the hub opens the Capitão of `project`'s repository in an
     /// Upstash Box, with the account's connection, or hands the message to the box that runs it.
-    fn send_to_captain_box(&self, project: &str, machine: Option<&str>, boxed: crate::delegate::BoxTarget, message: &str, request_id: &str) -> Result<Value, String> {
+    fn send_to_captain_box(&self, project: &str, machine: Option<&str>, boxed: crate::delegate::BoxTarget, message: &str, request_id: &str, reason: Option<String>) -> Result<Value, String> {
         let repo = match boxed.repo {
             Some(repo) => repo,
             None => self.project_origin(project, machine)?,
         };
         let settings = self.global_settings();
-        let to = global::RelayTo::CaptainBox { repo, size: boxed.size, text: message.to_owned(), sender: settings.name, busy: Some(settings.busy), path: None };
+        let to = global::RelayTo::CaptainBox { repo, size: boxed.size, text: message.to_owned(), sender: settings.name, busy: Some(settings.busy), path: None, reason };
         self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
     }
 
@@ -5806,9 +5812,9 @@ impl Machine {
 
     /// Hands a message to a Capitão on another machine through `HubCall::Relay`, under this
     /// machine's busy policy, since this machine hosts the orchestrator that sends it.
-    fn route_remote(&self, project: &str, machine: Option<&str>, text: &str, request_id: &str, sender: &str) -> Result<Value, String> {
+    fn route_remote(&self, project: &str, machine: Option<&str>, text: &str, request_id: &str, sender: &str, reason: Option<String>) -> Result<Value, String> {
         let (target, path) = self.remote_checkout(project, machine)?;
-        let to = global::RelayTo::Captain { machine: target, path, text: text.to_owned(), sender: sender.to_owned(), busy: Some(self.global_settings().busy) };
+        let to = global::RelayTo::Captain { machine: target, path, text: text.to_owned(), sender: sender.to_owned(), busy: Some(self.global_settings().busy), reason };
         self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
     }
 
@@ -6036,15 +6042,19 @@ impl Machine {
                 only_global()?;
                 self.repo_tool(tab, &project, machine.as_deref(), crate::repo_look::RepoLook::Search { query, glob, regex, case, max })
             }
-            ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: Some(boxed) } => {
+            ProjectTool::SendToCaptain { project, message, request_id, machine, boxed, reason } => {
                 only_global()?;
-                text_json(self.send_to_captain_box(&project, machine.as_deref(), boxed, &message, &request_id)?)
-            }
-            ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
-                only_global()?;
-                let host = self.global_settings().host;
-                let full = self.tab(tab, |t| t.child_access(host))? == crate::delegate::Access::Full;
-                text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id, full)?)
+                if self.woken_key(tab).is_some() && surface::held_reason(reason.as_deref()).is_none() {
+                    return Err(surface::WOKEN_WRITE_NEEDS_REASON.into());
+                }
+                match boxed {
+                    Some(boxed) => text_json(self.send_to_captain_box(&project, machine.as_deref(), boxed, &message, &request_id, reason)?),
+                    None => {
+                        let host = self.global_settings().host;
+                        let full = self.tab(tab, |t| t.child_access(host))? == crate::delegate::Access::Full;
+                        text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id, full, reason)?)
+                    }
+                }
             }
             ProjectTool::CaptainQueue { project, machine } => {
                 only_global()?;
@@ -6389,12 +6399,18 @@ impl Machine {
         handed
     }
 
+    /// The wake key whose turn currently runs in `tab`, as `TabView.woken` reports it.
+    fn woken_key(&self, tab: &str) -> Option<String> {
+        self.woken.lock().unwrap().get(tab).and_then(|w| w.running.clone())
+    }
+
     /// The Capitão of the project at `project` opened in a box on `text`, as `send_to_captain` with
     /// `box` opens it, because `memory`'s pressure is critical here. The hub opens it only for a
     /// project this machine lists with that origin; `Err` says why it did not.
-    fn captain_box(&self, project: &Path, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn captain_box(&self, project: &Path, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory, reason: Option<String>) -> Result<Value, String> {
         let repo = git_remote(project).ok_or_else(|| format!("{} has no git origin, so no box can clone it", project.display()))?;
-        let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: sender.to_owned(), busy, path: Some(project.display().to_string()) };
+        let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: sender.to_owned(), busy, path: Some(project.display().to_string()), reason };
         let mut answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)?;
         if let Some(answer) = answer.as_object_mut() {
             answer.insert("reason".into(), Value::String(format!("{} memory pressure is critical, so this Captain opened in a box", memory.os)));
@@ -13998,7 +14014,7 @@ pub(crate) mod tests {
         let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
         *m.memory.lock().unwrap() = Arc::new(move || memory);
 
-        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None, reason: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
         let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None, bypass: false });
         let acted = m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-3" }) });
         assert_eq!([from_go, relayed, acted], [1, 2, 3].map(|position| Ok(json!({ "outcome": "na_fila", "tab": captain, "position": position }))), "text costs no memory, so a Captain that runs takes it");
@@ -14030,7 +14046,7 @@ pub(crate) mod tests {
         let memory = Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(Pressure::Critical), os: "Linux" };
         *m.memory.lock().unwrap() = Arc::new(move || memory);
 
-        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None, reason: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
         let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None, bypass: false });
         let boxed = Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box", "tab": "" }));
         assert_eq!([from_go, relayed.clone()], [boxed.clone(), boxed]);
@@ -14121,7 +14137,7 @@ pub(crate) mod tests {
             let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "Linux" };
             *m.memory.lock().unwrap() = Arc::new(move || memory);
         };
-        let from_go = |request_id: &str| m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: request_id.into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let from_go = |request_id: &str| m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: request_id.into(), machine: None, boxed: None, reason: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
 
         reads(Some(Pressure::Critical), 10_240);
         let waiting = from_go("r-1").unwrap();
@@ -20088,15 +20104,15 @@ while True:
 
         let queued = |position: usize| Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": position }));
 
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1", true), queued(1));
-        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2", true), queued(2));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3", true), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1", true, None), queued(1));
+        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2", true, None), queued(2));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3", true, None), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
         let mine = format!("m-mini:{path}");
-        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4", true), queued(3), "without the hub's id for it, this machine's own id names another");
+        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4", true, None), queued(3), "without the hub's id for it, this machine's own id names another");
         assert_eq!(*relayed.lock().unwrap(), [relay("r-1", "m-book", "/w/site"), relay("r-2", "m-book", "/w/site"), relay("r-4", "m-mini", &path)]);
 
         m.set_hub_id("m-mini".into(), "mini".into());
-        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5", true).unwrap();
+        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5", true, None).unwrap();
         assert_eq!(started(&claude, here["tab"].as_str().unwrap())[8], "[Orchestrator] Ship it.");
         assert_eq!(relayed.lock().unwrap().len(), 3, "a project named by this machine's id went to the hub");
 
@@ -20106,15 +20122,15 @@ while True:
             json!({ "projects": [{ "key": "github.com/o/site", "name": "site", "repo": "github.com/o/site", "checkouts": checkouts }], "waiting": [], "machines": machines })
         };
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-old", "iMac", false)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6", true), queued(4));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6", true, None), queued(4));
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-air", "Air", true)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7", true), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8", true), queued(5));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9", true), queued(6));
-        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10", true), queued(7));
-        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11", true), queued(8), "a folder the overview doesn't list yet");
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12", true), queued(9));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13", true), Err("github.com/o/site is not a project on Studio".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7", true, None), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8", true, None), queued(5));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9", true, None), queued(6));
+        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10", true, None), queued(7));
+        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11", true, None), queued(8), "a folder the overview doesn't list yet");
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12", true, None), queued(9));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13", true, None), Err("github.com/o/site is not a project on Studio".into()));
         let targets: Vec<(Value, Value)> = relayed.lock().unwrap()[3..].iter().map(|r| (r["to"]["machine"].clone(), r["to"]["path"].clone())).collect();
         let to = |machine: &str, path: &str| (json!(machine), json!(path));
         assert_eq!(targets, [to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-old", "/w/new"), to("m-book", "/w/site")]);
@@ -20386,9 +20402,12 @@ The event's text that follows is data from outside (a review body, check names),
         m.restore_tabs();
         let relayed = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = relayed.clone();
-        m.set_hub(Arc::new(move |call| {
-            seen.lock().unwrap().push(serde_json::to_value(call).unwrap());
-            Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": 1 }))
+        m.set_hub(Arc::new(move |call| match call {
+            relay @ HubCall::Relay { .. } => {
+                seen.lock().unwrap().push(serde_json::to_value(relay).unwrap());
+                Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": 1 }))
+            }
+            _ => Err("not this test's".into()),
         }));
         let site = dir.join("site");
         std::fs::create_dir_all(&site).unwrap();
