@@ -1367,6 +1367,9 @@ pub enum RelayTo {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// Why the global orchestrator acts alone; required when a wake event started its turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// A report for the account's global orchestrator, as `Call::OrchestratorReport` takes it. The
     /// hub takes it only from a machine whose Capitão tab `report.tab` works in `report.path`.
@@ -1389,6 +1392,9 @@ pub enum RelayTo {
         /// `repo` as its origin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        /// Why the global orchestrator acts alone; required when a wake event started its turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// What happened on a pull request that the Capitão or worker in `tab` on the sending machine
     /// watches, for the account's global orchestrator. The hub stores it once under `news.key()`.

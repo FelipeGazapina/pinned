@@ -1055,3 +1055,96 @@ fn a_write_act_outside_a_woken_turn_runs_without_a_reason() {
     assert_eq!(ran["outcome"], "done", "{ran}");
     assert_eq!(s.activity(), [row("tab-agent", "save_schedule", "done", "")]);
 }
+
+/// An account whose host `ana-mac` runs `tab-go` (woken on `ci:pr-41` when `woken` is true) and
+/// whose second machine `ana-work` takes `Call::Enqueue` for its Capitão.
+struct WokenRelay {
+    _hub: TestHub,
+    ana: Client,
+    host: RawMachine,
+    target: RawMachine,
+    target_id: String,
+}
+
+impl WokenRelay {
+    fn start(name: &str, woken: bool) -> WokenRelay {
+        let hub = TestHub::start(name);
+        let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+        let mut go = json!({ "id": "tab-go", "cwd": "/a/orquestrador", "bypass": true, "running": true, "status": "working", "title": "tab-go", "message": null, "resume_at": null, "opened": 1, "session": "conv-go", "orchestrator_global": true });
+        if woken {
+            go["woken"] = json!("ci:pr-41");
+        }
+        let (target_view, target_token) = account::register_machine(&hub.url, &token, "ana-work", "linux").unwrap();
+        let target_id = target_view.id;
+        let target = RawMachine::start_with(&hub.url, &target_token, vec![], |call| match call["cmd"].as_str() {
+            Some("global_orchestrator_settings") => RawReply::Ok(json!({ "host": false })),
+            Some("enqueue") => RawReply::Ok(json!({ "outcome": "entregue", "tab": "tab-cap" })),
+            _ => RawReply::Ok(Value::Null),
+        });
+        ana.wait_machines(&[("ana-work", true)]);
+        let (_, host_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+        let host = RawMachine::start_with(&hub.url, &host_token, vec![json!({ "kind": "tabs", "tabs": [go] })], |call| match call["cmd"].as_str() {
+            Some("global_orchestrator_settings") => RawReply::Ok(json!({ "host": true })),
+            _ => RawReply::Ok(Value::Null),
+        });
+        ana.wait("ana-mac's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs");
+        WokenRelay { _hub: hub, ana, host, target, target_id }
+    }
+
+    fn send_captain(&self, request_id: &str, reason: Option<&str>) -> Result<Value, String> {
+        let mut to = json!({ "kind": "captain", "machine": self.target_id, "path": "/w/site", "text": "Fix CI.", "sender": "Orchestrator" });
+        if let Some(reason) = reason {
+            to["reason"] = json!(reason);
+        }
+        self.host.ask(json!({ "cmd": "relay", "request_id": request_id, "to": to }))
+    }
+
+    fn send_captain_box(&self, request_id: &str, reason: Option<&str>) -> Result<Value, String> {
+        let mut to = json!({ "kind": "captain_box", "repo": "github.com/acme/site", "text": "Fix CI.", "sender": "Orchestrator" });
+        if let Some(reason) = reason {
+            to["reason"] = json!(reason);
+        }
+        self.host.ask(json!({ "cmd": "relay", "request_id": request_id, "to": to }))
+    }
+
+    fn activity(&mut self) -> Vec<[String; 4]> {
+        let rows = self.ana.hub(json!({ "cmd": "agent_audit" })).unwrap();
+        let field = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        rows.as_array().unwrap().iter().rev().map(|r| [field(r, "tab"), field(r, "action"), field(r, "outcome"), field(r, "detail")]).collect()
+    }
+}
+
+#[test]
+fn a_woken_orchestrators_remote_send_to_captain_without_a_reason_is_refused() {
+    let mut s = WokenRelay::start("woken_relay_no_reason", true);
+    assert_eq!(s.send_captain("r-1", None), Err(ALONE_NEEDS_REASON.into()));
+    assert_eq!(s.send_captain("r-2", Some(" \n ")), Err(ALONE_NEEDS_REASON.into()), "a blank reason is none");
+    assert_eq!(s.send_captain_box("r-box", None), Err(ALONE_NEEDS_REASON.into()));
+    assert_eq!(s.target.calls("enqueue"), 0, "refused relays reach no Captain");
+    assert_eq!(
+        s.activity(),
+        [
+            row("tab-go", "send_to_captain", "refused", ALONE_NEEDS_REASON),
+            row("tab-go", "send_to_captain", "refused", ALONE_NEEDS_REASON),
+            row("tab-go", "send_to_captain", "refused", ALONE_NEEDS_REASON),
+        ]
+    );
+}
+
+#[test]
+fn a_woken_orchestrators_remote_send_to_captain_with_a_reason_runs_and_its_activity_says_alone() {
+    let mut s = WokenRelay::start("woken_relay_reason", true);
+    let sent = s.send_captain("r-1", Some("The user said to retry CI fixes (memory m-7)")).unwrap();
+    assert_eq!(sent, json!({ "outcome": "entregue", "tab": "tab-cap" }));
+    assert_eq!(s.target.calls("enqueue"), 1);
+    assert_eq!(s.activity(), [row("tab-go", "send_to_captain", "done", "alone · ci:pr-41 · The user said to retry CI fixes (memory m-7)")]);
+}
+
+#[test]
+fn a_remote_send_to_captain_outside_a_woken_turn_runs_without_a_reason() {
+    let mut s = WokenRelay::start("unwoken_relay", false);
+    let sent = s.send_captain("r-1", None).unwrap();
+    assert_eq!(sent, json!({ "outcome": "entregue", "tab": "tab-cap" }));
+    assert_eq!(s.target.calls("enqueue"), 1);
+    assert_eq!(s.activity(), Vec::<[String; 4]>::new());
+}

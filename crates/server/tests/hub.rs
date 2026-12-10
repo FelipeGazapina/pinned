@@ -5610,7 +5610,7 @@ fn origin(dir: &Path, remote: &str) {
 }
 
 fn captain(machine: &str, path: &str, text: &str) -> HubCall {
-    HubCall::Relay { request_id: "r-x".into(), to: RelayTo::Captain { machine: machine.into(), path: path.into(), text: text.into(), sender: "Orchestrator".into(), busy: None } }
+    HubCall::Relay { request_id: "r-x".into(), to: RelayTo::Captain { machine: machine.into(), path: path.into(), text: text.into(), sender: "Orchestrator".into(), busy: None, reason: None } }
 }
 
 fn report(tab: &str, path: &str, text: &str) -> HubCall {

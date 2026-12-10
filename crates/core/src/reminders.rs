@@ -637,7 +637,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "send_to_captain",
-            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado. Use it for every piece of project work: you do none yourself. Write message so it stands alone. To see the Capitão's answer, use read_captain. To take a queued message back, use unqueue.",
+            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado. Use it for every piece of project work: you do none yourself. Write message so it stands alone. When a wake event started this turn, pass reason: why you act alone. To see the Capitão's answer, use read_captain. To take a queued message back, use unqueue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -652,6 +652,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
                             { "type": "object", "properties": { "size": { "type": "string", "enum": ["small", "medium", "large"], "description": "Leave it out to use the default box size: the project's, else the account's in Settings › Way of working, else small." } } },
                         ],
                     },
+                    "reason": { "type": "string", "description": "Required when a wake event started this turn: one short sentence, up to 200 characters, on why you act alone. Shown in Agent activity." },
                 },
                 "required": ["project", "message", "request_id"],
             },
@@ -1842,6 +1843,10 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(
             ask("send_to_captain", serde_json::json!({ "project": "github.com/o/site", "message": "Ship the form.", "request_id": "r-1", "machine": "mini" })),
             Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"send_to_captain","project":"github.com/o/site","message":"Ship the form.","request_id":"r-1","machine":"mini"}}"#.into())
+        );
+        assert_eq!(
+            ask("send_to_captain", serde_json::json!({ "project": "github.com/o/site", "message": "Ship the form.", "request_id": "r-1", "reason": "The user asked to retry (memory m-7)" })),
+            Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"send_to_captain","project":"github.com/o/site","message":"Ship the form.","request_id":"r-1","reason":"The user asked to retry (memory m-7)"}}"#.into())
         );
         assert_eq!(ask("send_to_captain", serde_json::json!({ "project": "site", "message": "x" })), Err("send_to_captain: missing field `request_id`".into()));
         assert_eq!(ask("tell_orchestrator", serde_json::json!({ "text": "Halfway." })), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"tell_orchestrator","text":"Halfway."}}"#.into()));
