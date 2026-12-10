@@ -18,7 +18,7 @@ async function opened(link, { accounts = [CLAUDE, GOOGLE], account = "claude", s
   const context = {
     accountsOf: async () => (known = accounts),
     modelAccounts: () => known,
-    startsOver: (tab, a) => !!tab.view.session && a.provider !== accounts.find((x) => x.id === tab.view.account)?.provider,
+    startsOver: (tab, a) => !!(tab.view.session || tab.view.conversation) && a.provider !== accounts.find((x) => x.id === tab.view.account)?.provider,
     modelsForAccount: (account) => account.models,
     agentOf: () => "Claude",
     tabByKey: () => tab,

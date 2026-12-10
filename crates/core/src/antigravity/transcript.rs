@@ -306,26 +306,38 @@ fn said(file: &Path, max: usize) -> String {
     }
     let text = said.join("\n\n");
     match text.char_indices().rev().nth(max) {
-        Some((at, _)) => format!("…{}", &text[at..]),
+        Some((at, cut)) => format!("…{}", &text[at + cut.len_utf8()..]),
         None => text,
     }
 }
 
+const GOES_ON: &str = "This conversation goes on from one you do not have. This was said in it:\n\n";
+const MOVED_FROM: &str = "\n\nThe user moved this conversation here from ";
+const WAIT: &str = ". Say in one line that you have it, and wait for their next message.";
+
 /// How a session is told `said`, from a conversation it goes on from and does not have.
 pub fn goes_on(said: &str) -> String {
-    format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}")
+    format!("{GOES_ON}{said}")
 }
 
 /// The first prompt of a new session on another provider, which can't resume the conversation
 /// `file` keeps from `from`: what was said in it. None when nothing was.
 pub fn carried_over(file: &Path, from: &str) -> Option<String> {
     let said = said(file, CARRIED_CHARS);
-    (!said.is_empty()).then(|| format!("{}\n\nThe user moved this conversation here from {from}. Say in one line that you have it, and wait for their next message.", goes_on(&said)))
+    (!said.is_empty()).then(|| format!("{}{MOVED_FROM}{from}{WAIT}", goes_on(&said)))
+}
+
+/// What a first prompt `carried_over` wrote tells, so a conversation carried there and back is
+/// told once and not inside itself.
+fn carried(text: &str) -> Option<&str> {
+    let (said, from) = text.strip_prefix(GOES_ON)?.rsplit_once(MOVED_FROM)?;
+    from.ends_with(WAIT).then_some(said)
 }
 
 fn spoken(item: Item) -> Option<String> {
     Some(match item {
-        Item::User { text, .. } | Item::Steer { text, .. } => format!("User: {text}"),
+        Item::User { text, .. } => carried(&text).map_or_else(|| format!("User: {text}"), str::to_owned),
+        Item::Steer { text, .. } => format!("User: {text}"),
         Item::Text { text, .. } => format!("Assistant: {text}"),
         Item::Tool { name, summary, .. } => format!("Assistant used {name}: {summary}"),
         _ => return None,
@@ -388,6 +400,50 @@ mod tests {
         assert_eq!(copy.history(), "User: Name a color\n\nAssistant: Blue.");
         copy.set_agent_session("acp-2", "argon", None);
         assert_eq!(copy.agent_session().as_deref(), Some("acp-2"));
+    }
+
+    /// What `carried_over` tells of the conversation `file` keeps, without its frame.
+    fn told(file: &Path) -> String {
+        let told = carried_over(file, "Claude Code").unwrap();
+        let said = told.strip_prefix("This conversation goes on from one you do not have. This was said in it:\n\n").unwrap();
+        said.strip_suffix("\n\nThe user moved this conversation here from Claude Code. Say in one line that you have it, and wait for their next message.").unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_session_on_another_provider_is_told_the_last_30_000_chars_of_the_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let mut log = Transcript::open(home.path(), Path::new("/w"), "s-1");
+        log.user(&format!("{}{}", "x".repeat(10_000), "a".repeat(40_000)), &[]);
+        log.end("Done.", "m", Tokens::default(), 0);
+        let said = told(log.file());
+        assert_eq!(said.chars().count(), 1 + 30_000);
+        assert_eq!(said, format!("…{}\n\nAssistant: Done.", "a".repeat(30_000 - "\n\nAssistant: Done.".len())));
+    }
+
+    #[test]
+    fn a_huge_conversation_in_multibyte_chars_is_cut_on_a_char_and_fits_one_argument() {
+        let home = tempfile::tempdir().unwrap();
+        let mut log = Transcript::open(home.path(), Path::new("/w"), "s-1");
+        log.user(&"é🦀".repeat(150_000), &[]);
+        log.end("🦀", "m", Tokens::default(), 0);
+        let said = told(log.file());
+        assert_eq!(said.chars().count(), 1 + 30_000);
+        assert!(said.starts_with("…") && said.ends_with("é🦀\n\nAssistant: 🦀"));
+        assert!(carried_over(log.file(), "Claude Code").unwrap().len() < 128 * 1024, "Linux takes one argument of 128 KiB at most");
+    }
+
+    #[test]
+    fn a_conversation_carried_there_and_back_is_told_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mut there = Transcript::open(home.path(), Path::new("/w"), "s-1");
+        there.user("Name a color", &[]);
+        there.end("Blue.", "m", Tokens::default(), 0);
+        let mut back = Transcript::open(home.path(), Path::new("/w"), "s-2");
+        back.user(&carried_over(there.file(), "Antigravity").unwrap(), &[]);
+        back.end("I have it.", "m", Tokens::default(), 0);
+        back.user("And a fruit?", &[]);
+        back.end("A pear.", "m", Tokens::default(), 0);
+        assert_eq!(told(back.file()), "User: Name a color\n\nAssistant: Blue.\n\nAssistant: I have it.\n\nUser: And a fruit?\n\nAssistant: A pear.");
     }
 
     #[test]

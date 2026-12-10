@@ -62,8 +62,8 @@ function thread(view, items = [], { confirm = true, refuse = null } = {}) {
     },
   };
   vm.createContext(context);
-  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets", "async function switchAccount"];
-  const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const startsOver", "const providerLabel", "function renderModels", "async function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
+  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const holdsConversation", "const switchTargets", "async function switchAccount"];
+  const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const startsOver", "const companyOf", "const providerLabel", "function renderModels", "async function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
   vm.runInContext([...fromMain.map((d) => decl(main, d)), ...fromComposer.map((d) => decl(composer, d))].join("\n"), context);
   const run = (code) => vm.runInContext(code, Object.assign(context, { tab }));
   const settled = () => new Promise((r) => setImmediate(r));
@@ -84,7 +84,7 @@ test("a Captain's pick of Antigravity asks first, then starts a new session ther
   await settled();
   assert.deepEqual(asked, [{
     title: "Continue on Antigravity?",
-    about: "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.1 Pro, and its first prompt is this conversation as text.",
+    about: "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.1 Pro. Its first prompt is the last 30,000 characters of this conversation, sent from Anthropic to Google.",
     verb: "Continue there",
   }]);
   assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
@@ -95,7 +95,11 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
   const back = thread({ account: "antigravity", session: "s1" });
   back.run(`pickModel(tab, accountOf("mac", "claude").models[0], accountOf("mac", "claude"))`);
   await back.settled();
-  assert.equal(back.asked[0].title, "Continue on Claude Code?");
+  assert.deepEqual(back.asked[0], {
+    title: "Continue on Claude Code?",
+    about: "Claude Code can't resume a conversation of Antigravity. A new session starts there with Claude Opus 5.5. Its first prompt is the last 30,000 characters of this conversation, sent from Google to Anthropic.",
+    verb: "Continue there",
+  });
   assert.deepEqual(back.sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude", new_conversation: true }]);
 
   const declined = thread({ account: "claude", session: "s1" }, [], { confirm: false });
@@ -103,6 +107,19 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
   await declined.settled();
   assert.equal(declined.asked.length, 1);
   assert.deepEqual(declined.sent, []);
+});
+
+test("a conversation that ended asks first too, and Move to offers it no account of another provider", async () => {
+  const { run, sent, asked, settled } = thread({ account: "claude", running: false, conversation: "s1" });
+  assert.deepEqual(Array.from(run("switchTargets(tab).map((a) => a.id)")), []);
+  assert.deepEqual(Array.from(run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"]);
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await settled();
+  assert.equal(asked[0]?.title, "Continue on Antigravity?");
+  assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
+
+  const fresh = thread({ account: "claude", running: false, conversation: null });
+  assert.deepEqual(Array.from(fresh.run("switchTargets(tab).map((a) => a.id)")), ["antigravity"], "a thread that never held one starts on any provider");
 });
 
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {

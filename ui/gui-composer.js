@@ -1656,7 +1656,9 @@ function modelAccounts(tab) {
 }
 /** Whether a pick of `account` leaves the thread's conversation: another provider can't resume it, so
  * it starts a new session there that is told the conversation as text. */
-const startsOver = (tab, account) => !!tab.view.session && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
+const startsOver = (tab, account) => holdsConversation(tab) && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
+/** The company whose servers get what `account`'s sessions are told. */
+const companyOf = (account) => (account?.auth === "opencode-go" ? "OpenCode" : account?.provider === "antigravity" ? "Google" : "Anthropic");
 const providerLabel = (account) => {
   if (account.auth === "opencode-go") return "OpenCode Go";
   const provider = account.provider === "antigravity" ? "Antigravity" : "Claude";
@@ -1691,10 +1693,10 @@ async function pickModel(tab, model, account) {
       .then(() => done(true), (e) => showComposerNote(String(e), true));
   };
   if (startsOver(tab, account)) {
-    const from = accountOf(tab.machine, tab.view.account)?.provider_name ?? "Claude Code";
+    const from = accountOf(tab.machine, tab.view.account);
     const ok = await confirmAction(
       `Continue on ${esc(account.provider_name)}?`,
-      `${esc(account.provider_name)} can't resume a conversation of ${esc(from)}. A new session starts there with ${esc(model.name)}, and its first prompt is this conversation as text.`,
+      `${esc(account.provider_name)} can't resume a conversation of ${esc(from?.provider_name ?? "Claude Code")}. A new session starts there with ${esc(model.name)}. Its first prompt is the last 30,000 characters of this conversation, sent from ${companyOf(from)} to ${companyOf(account)}.`,
       "Continue there",
     );
     if (!ok) return focusInput();

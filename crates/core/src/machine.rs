@@ -3571,7 +3571,7 @@ impl Machine {
     /// absent, a model from another auth is dropped instead of carried into the new account.
     /// An account of another provider can't resume the conversation: the tab starts a new session
     /// there, whose first prompt tells it the conversation. `new_conversation` is the user's
-    /// consent to leave a session that runs for it.
+    /// consent to that, for the conversation that runs or the one that ended.
     fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, new_conversation: bool, cols: u16, rows: u16) -> Result<String, String> {
         let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
         let (from, program, held, ended, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), t.ended_session.clone(), works(t), global::is_global(&t.env)))?;
@@ -3581,8 +3581,12 @@ impl Machine {
         let kept = held.clone().or_else(|| ended.clone().filter(|ended| self.find_transcript(&from, ended).is_some()));
         let crosses = to.provider != from.provider;
         // The global orchestrator keeps to the provider it runs on.
-        if crosses && (global || !from.provider.spec().harness || !to.provider.spec().harness || (held.is_some() && !new_conversation)) {
+        if crosses && (global || !from.provider.spec().harness || !to.provider.spec().harness || (kept.is_some() && !new_conversation)) {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
+        }
+        // The task ends at the thread's next finished turn, which a new session spends saying it has the conversation.
+        if let Some(task) = self.thread_task(tab, false).filter(|_| crosses) {
+            return Err(format!("this thread works on task {task}. Change providers once the task ends."));
         }
         let (session, told) = if crosses { (None, kept) } else { (kept, None) };
         if to.id == from.id {
@@ -3603,7 +3607,14 @@ impl Machine {
             let into = self.accounts.home(&to).join("projects").join(project);
             std::fs::create_dir_all(&into).and_then(|_| copy_tree(file.parent().unwrap(), &into, session)).map_err(|e| format!("could not copy the conversation to {}: {e}", to.id))?;
         }
-        let first_prompt = told.as_ref().and_then(|told| self.find_transcript(&from, told)).and_then(|file| crate::antigravity::carried_over(&file, from.provider.spec().name));
+        let first_prompt = match &told {
+            Some(told) => {
+                let file = self.find_transcript(&from, told).ok_or_else(|| format!("could not find the transcript of {told} under account {}", from.id))?;
+                let said = crate::antigravity::carried_over(&file, from.provider.spec().name);
+                Some(said.ok_or_else(|| format!("nothing was said in {told} yet, so there is no conversation to carry to {}", to.id))?)
+            }
+            None => None,
+        };
         let dropped = self.tab(tab, |t| {
             // The sign-in check and the copy can take seconds, in which the session may go on.
             if t.account.id != from.id || t.claude_session != held || t.ended_session != ended || works(t) {
@@ -13230,7 +13241,7 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn an_ended_conversation_moves_to_another_account_of_its_provider_and_not_to_another_provider() {
+    fn an_ended_conversation_moves_to_another_account_of_its_provider_and_to_another_provider_only_with_consent() {
         let root = temp("ended-switch");
         let m = Machine::new(Launch { bins: fake_bins(&root.join("bin")), ..launch() }, Some(root.join("config")), None, |_| {});
         for name in ["Work", "Personal"] {
@@ -13258,9 +13269,16 @@ pub(crate) mod tests {
 
         let (m, dir, pinned) = antigravity_machine("ended-provider");
         let (tab, _) = ended_on_work(&m, &dir);
-        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false).unwrap();
-        assert!(!resumes(&started(&pinned, &tab)));
-        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("google".into(), None));
+        let refused = Err("account google runs Antigravity, which can't resume a conversation of Claude Code".to_owned());
+        assert_eq!(m.switch_account(&tab, "google", 80, 24), refused, "the account picker never asks the user");
+        assert_eq!(m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false), refused);
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.ended_session.clone(), t.launch.clone())).unwrap(), ("work".into(), Some("s1".into()), vec![]));
+        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), true).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(!resumes(&args));
+        let told = "This conversation goes on from one you do not have. This was said in it:\n\nUser: Fix the build\n\nThe user moved this conversation here from Claude Code. Say in one line that you have it, and wait for their next message.";
+        assert!(args.iter().any(|arg| arg == told), "its first prompt is the conversation that ended: {args:?}");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.ended_session.clone(), t.left_session.clone())).unwrap(), ("google".into(), None, None, Some("s1".into())));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16257,6 +16275,63 @@ pub(crate) mod tests {
         let act = m.call(Call::ActFor { caller: tab.clone(), call, full: true, global: false });
         assert_eq!(act, Err("set_model with new_conversation leaves the session's conversation for a new one, which is the user's choice to make in the app".into()));
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), Some("c1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agent_cannot_carry_an_ended_conversation_to_another_provider() {
+        let (m, dir, _) = antigravity_machine("switch-agent-ended");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        m.tab(&tab, |t| t.ended_session = t.claude_session.take()).unwrap();
+        let call = json!({ "cmd": "set_model", "tab": tab, "model": "gemini-3.1-pro", "cols": 80, "rows": 24, "account": "google", "new_conversation": false });
+        let act = m.call(Call::ActFor { caller: tab.clone(), call: call.clone(), full: true, global: false });
+        assert_eq!(act, Err(format!("set_model restarts a running session, and {tab} runs none: start_claude starts it as your worker")));
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.ended_session.clone(), t.launch.clone())).unwrap(), ("work".into(), Some("c1".into()), vec![]));
+        m.spawn(&tab, sh("exec sleep 30"), pty::size(80, 24)).unwrap();
+        m.tab(&tab, |t| t.ended_session = Some("c1".into())).unwrap();
+        let act = m.call(Call::ActFor { caller: tab.clone(), call, full: true, global: false });
+        assert_eq!(act, Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()), "past the gate, the move itself refuses it");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.ended_session.clone(), t.launch.clone())).unwrap(), ("work".into(), Some("c1".into()), vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_conversation_with_no_transcript_or_nothing_said_does_not_become_a_blank_session_on_another_provider() {
+        let (m, dir, _) = antigravity_machine("switch-no-transcript");
+        let work = dir.join("config/accounts/work");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        let held = || m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.left_session.clone(), t.launch.clone())).unwrap();
+        m.record_session(&tab, "c1".into(), None);
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("could not find the transcript of c1 under account work".into()));
+        assert_eq!(held(), ("work".into(), Some("c1".into()), None, vec![]));
+
+        let quiet = work.join("projects/app/c1.jsonl");
+        std::fs::create_dir_all(quiet.parent().unwrap()).unwrap();
+        std::fs::write(&quiet, json!({ "type": "custom-title", "customTitle": "Fix", "sessionId": "c1" }).to_string() + "\n").unwrap();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("nothing was said in c1 yet, so there is no conversation to carry to google".into()));
+        assert_eq!(held(), ("work".into(), Some("c1".into()), None, vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_thread_keeps_its_provider_while_its_task_works() {
+        let (m, dir, pinned) = antigravity_machine("switch-worker");
+        let (claude, app) = (dir.join("claude"), dir.join("app").display().to_string());
+        m.call(Call::SetProjectAccount { path: app.clone(), account: Some("work".into()) }).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
+        let reply = delegate_task(&m, &captain, json!({ "task": "Compare the screens with the boards.", "title": "Board check", "target": { "providerInstanceId": "work" } }));
+        let (task, worker) = (reply["taskId"].as_str().unwrap().to_owned(), reply["tabId"].as_str().unwrap().to_owned());
+        started(&claude, &worker);
+        hold_conversation(&m, &worker, &dir.join("config/accounts/work"), "w1", "Compare the screens with the boards.", "They match.");
+        let held = || m.tab(&worker, |t| (t.account.id.clone(), t.claude_session.clone(), t.launch.clone())).unwrap();
+        let before = held();
+        assert_eq!(switch_model(&m, &worker, "gemini-3.1-pro", "google", true), Err(format!("this thread works on task {task}. Change providers once the task ends.")));
+        assert_eq!(held(), before);
+        assert!(!PathBuf::from(format!("{}.{worker}", pinned.display())).exists(), "no session started on Antigravity");
         let _ = std::fs::remove_dir_all(dir);
     }
 
