@@ -335,10 +335,10 @@ impl Ledger {
         self.cancelled.iter().chain(&self.sent).find(|s| s.request_id == request_id)
     }
 
-    /// The newest line of the wake event `key`, found as `find` finds a request. The hub stores an
+    /// The newest sent line of the wake event `key`, else the newest taken back. The hub stores an
     /// event once per key and hands it again under a new request id when it heard no answer in time.
     pub fn find_wake(&self, key: &str) -> Option<&Sent> {
-        self.cancelled.iter().rev().chain(self.sent.iter().rev()).find(|s| s.woken.as_deref() == Some(key))
+        self.sent.iter().rev().chain(self.cancelled.iter().rev()).find(|s| s.woken.as_deref() == Some(key))
     }
 
     pub fn record(&mut self, sent: Sent) {
@@ -2104,6 +2104,17 @@ mod tests {
         assert_eq!(wakes(), TabWakes { running: Some("report:1".into()), open: vec!["report:1".into()] });
         ledger.answer_wakes("t");
         assert_eq!(wakes(), TabWakes::default());
+    }
+
+    #[test]
+    fn a_wake_delivered_again_after_its_queued_delivery_was_taken_back_is_found_as_the_sent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(Some(dir.path()));
+        let wake = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "hub".into(), project: "/g".into(), handoff, progress, at: 1, waiting_for_memory: None, boxed: None, woken: Some("report:1".into()) };
+        ledger.record(wake("ev:1:1", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
+        assert!(ledger.cancel("ev:1:1").is_some());
+        ledger.record(wake("ev:1:2", Handoff::Started { tab: "t".into() }, Progress::InFlight));
+        assert_eq!(ledger.find_wake("report:1").map(|s| s.request_id.as_str()), Some("ev:1:2"));
     }
 
     #[test]
