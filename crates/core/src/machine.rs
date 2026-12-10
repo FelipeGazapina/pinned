@@ -13257,7 +13257,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
 
         let (m, dir, pinned) = antigravity_machine("ended-provider");
-        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let (tab, _) = ended_on_work(&m, &dir);
         m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false).unwrap();
         assert!(!resumes(&started(&pinned, &tab)));
