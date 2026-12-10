@@ -3677,7 +3677,9 @@ function renderDrawer() {
     const size = `${s.term.cols}x${s.term.rows}`;
     if (!s.id || s.sent === size) continue;
     s.sent = size;
-    callOn(tab.machine, { cmd: "resize_pty", tab: s.id, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
+    callOn(tab.machine, { cmd: "resize_pty", tab: s.id, cols: s.term.cols, rows: s.term.rows }).catch(() => {
+      if (s.sent === size) s.sent = undefined;
+    });
   }
   setPressed(document.getElementById("toggle-terminal"), !!open);
   drawerTabs.hidden = !own.length && phone;

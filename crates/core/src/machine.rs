@@ -50,8 +50,9 @@ const HELD_SETTLE: Duration = Duration::from_millis(300);
 /// in the gap is not raced on a loaded machine.
 const CONTINUE_ENTER_GAP: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_millis(300) };
 /// The least time between two tab lists sent for resizes. Dragging a window resizes its terminal many
-/// times a second, and each list goes to every client.
-const RESIZED_TABS_GAP: Duration = Duration::from_millis(250);
+/// times a second, and each list goes to every client. Tests lengthen it so a loaded machine does not
+/// split the burst.
+const RESIZED_TABS_GAP: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_millis(250) };
 const UNWATCHED: (u16, u16) = (120, 32);
 
 /// One Approver session and the pull request it judges.
