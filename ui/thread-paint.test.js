@@ -792,15 +792,29 @@ test("a workspace read asked again goes out once while the same read waits, and 
   assert.deepEqual(asked.thread.workspace, { project: "/repo" });
 });
 
-test("the threads of a machine that goes offline are kept, and its return reads only those that changed meanwhile", () => {
+test("the threads of a machine that goes offline are kept until it lists its tabs again, and only those that changed meanwhile are read again", () => {
   const reads = [];
   const watched = [];
-  const box = { view: { online: true } };
+  const askedTabs = [];
   const noop = () => {};
   const context = {
     tabs: [],
     active: null,
-    machines: new Map([["box", box]]),
+    account: { machine_id: "me" },
+    LOCAL: "local",
+    TAURI: null,
+    viewListeners: [],
+    settingsOpen: () => false,
+    keyOf: (machine, id) => `${machine}:${id}`,
+    addTab: (machine, view) => context.tabs.push({ key: context.keyOf(machine, view.id), machine, view }),
+    removeTab: (tab) => context.tabs.splice(context.tabs.indexOf(tab), 1),
+    updateView: (tab, view) => (tab.view = view),
+    refreshTabs: (machine) => {
+      askedTabs.push(machine);
+      return new Promise(noop);
+    },
+    render: () => context.renderGui(),
+    machines: new Map([["box", { view: { id: "box", online: true }, tabs: [] }]]),
     statusBeforeRender: new Map(),
     rendered: new Map(),
     highlighted: new Map(),
@@ -816,26 +830,28 @@ test("the threads of a machine that goes offline are kept, and its return reads 
       reads.push(tab.view.id);
       Object.assign(context.threadOf(tab), { loaded: true, items: [{ kind: "user", text: tab.view.id }] });
     },
-    ...Object.fromEntries(["terminalMenu", "terminalDialog", "fetchWorkspace", "fetchHistory", "lightenThreads", "markThreadSeen", "noteVisit", "clearPendingGuiDraw", "renderSidebar", "renderThread", "renderPanel", "publishThreadWatch"].map((name) => [name, noop])),
+    ...Object.fromEntries(["terminalMenu", "terminalDialog", "fetchWorkspace", "fetchHistory", "lightenThreads", "markThreadSeen", "noteVisit", "clearPendingGuiDraw", "renderSidebar", "renderThread", "renderPanel", "publishThreadWatch", "placeTabs", "refreshProjects", "noteTabs", "retryUploadImages", "refreshSyncStopped"].map((name) => [name, noop])),
   };
   vm.createContext(context);
-  vm.runInContext(`${between(gui, "const threads = new Map();", "/** What the page saves")}\nglobalThis.threadOf = threadOf;\nlet lastShown = null;\nlet shownClock = 0;\n${between(gui, "function renderGui()", "const followed =")}`, context);
-  const tabOf = (id, session, last) => ({ key: `box:${id}`, machine: "box", view: { id, status: "idle", session, last_message_at: last } });
-  const show = (tabs) => {
-    context.tabs = tabs;
-    context.active = tabs[0] ?? null;
-    context.renderGui();
-  };
-  show([tabOf("tab-1", "s1", 100), tabOf("tab-2", "s2", 200), tabOf("tab-3", "s3", 300)]);
+  vm.runInContext(
+    `${between(gui, "const threads = new Map();", "/** What the page saves")}\nglobalThis.threadOf = threadOf;\nlet lastShown = null;\nlet shownClock = 0;\n${between(gui, "function renderGui()", "const followed =")}\n${between(main, "const closing = new Set();", "const refreshTabs")}\n${between(main, "function showMachines(", "function disconnectHub(")}`,
+    context,
+  );
+  const view = (id, session, last) => ({ id, status: "idle", session, last_message_at: last });
+  const kept = () => [...vm.runInContext("threads.keys()", context)].sort();
+  context.setTabs("box", [view("tab-1", "s1", 100), view("tab-2", "s2", 200), view("tab-3", "s3", 300)]);
   assert.deepEqual(reads.splice(0), ["tab-1", "tab-2", "tab-3"]);
-  box.view.online = false;
-  show([]);
-  box.view.online = true;
-  const back = [tabOf("tab-1", "s1", 100), tabOf("tab-2", "s2", 250), tabOf("tab-3", "s9", 300)];
-  show(back);
-  assert.deepEqual(reads, ["tab-2", "tab-3"], "the thread that went on and the tab on another conversation are read; the one that did not change is not");
-  assert.deepEqual(context.threadOf(back[0]).items, [{ kind: "user", text: "tab-1" }]);
-  assert.ok(watched.includes(back[0]), "the kept thread's new tab has its terminal watched");
+  context.showMachines([{ id: "box", online: false }]);
+  assert.deepEqual(context.tabs, []);
+  // The hub tells the machine is back before the machine's tabs come.
+  context.showMachines([{ id: "box", online: true }]);
+  assert.deepEqual({ askedTabs, tabs: context.tabs, kept: kept() }, { askedTabs: ["box"], tabs: [], kept: ["box:tab-1", "box:tab-2", "box:tab-3"] });
+  context.setTabs("box", [view("tab-1", "s1", 100), view("tab-2", "s2", 250), view("tab-4", "s4", 400)]);
+  assert.deepEqual(reads, ["tab-2", "tab-4"], "the thread that went on and a new tab are read; the one that did not change is not");
+  const [back] = context.tabs;
+  assert.deepEqual(context.threadOf(back).items, [{ kind: "user", text: "tab-1" }]);
+  assert.ok(watched.includes(back), "the kept thread's new tab has its terminal watched");
+  assert.deepEqual(kept(), ["box:tab-1", "box:tab-2", "box:tab-4"], "the thread of a tab the machine no longer lists is dropped");
 });
 
 test("what was drawn for a thread is forgotten when another thread comes on screen, and kept while it stays", async () => {

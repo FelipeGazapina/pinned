@@ -468,10 +468,11 @@ function renderGui() {
     fetchWorkspace(tab);
     if (tab === active && !t.history) fetchHistory(tab);
   }
-  // A machine gone offline takes its tabs away. Their threads wait for it, so its return does not read them all again.
+  // A machine gone offline takes its tabs away. Their threads wait for the first list of its tabs
+  // after it is back, which comes after it shows online, so its return does not read them all again.
   for (const [key, t] of threads) {
     if (tabByKey(key)) continue;
-    if (machines.get(t.machine)?.view.online === false) t.away = true;
+    if (machines.get(t.machine)?.listed === false) t.away = true;
     else threads.delete(key);
   }
   if (active !== lastShown) {
