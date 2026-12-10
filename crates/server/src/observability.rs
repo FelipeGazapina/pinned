@@ -10,7 +10,7 @@ use pinned_core::observability::{self, Incident, TriageResult, CHOICES, INSTRUCT
 use pinned_core::reports::Context;
 use pinned_core::vercel::{self, Chosen};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -110,6 +110,21 @@ struct Guard {
     filed_times: HashMap<Uuid, VecDeque<Instant>>,
     cooldowns: HashMap<(Uuid, String), (Instant, TriageResult)>,
     commented: HashMap<String, Instant>,
+    /// Signatures a triage is running for, from any account.
+    triaging: HashSet<String>,
+}
+
+/// A signature held while its triage runs, so a second triage of it cannot file the same issue.
+/// Dropping it frees the signature, however the triage ends.
+struct Reservation<'a> {
+    guard: &'a Mutex<Guard>,
+    sig: String,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.guard.lock().unwrap().triaging.remove(&self.sig);
+    }
 }
 
 fn prune(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
@@ -151,19 +166,12 @@ impl Observability {
         let sig = observability::signature(&incident);
         let now = Instant::now();
 
-        // 1. Per-account signature cooldown avoids duplicate JEV calls during a lag burst.
-        if let Some(prev) = self.check_cooldown(account_id, &sig, now) {
-            return Ok(TriageResult {
-                status: "deduplicated".into(),
-                signature: Some(sig),
-                classification: prev.classification,
-                probability: prev.probability,
-                confidence: prev.confidence,
-                issue_number: prev.issue_number,
-                issue_url: prev.issue_url,
-                reason: Some("Already triaged recently for this signature".into()),
-            });
-        }
+        // 1. Per-account signature cooldown avoids duplicate JEV calls during a lag burst. The
+        // signature stays held until this triage returns, so a concurrent one cannot file it again.
+        let _reservation = match self.reserve(account_id, &sig, now) {
+            Ok(reservation) => reservation,
+            Err(deduplicated) => return Ok(deduplicated),
+        };
 
         let Some(jev) = &self.jev else {
             return Ok(TriageResult {
@@ -301,10 +309,27 @@ impl Observability {
         Ok(result)
     }
 
-    fn check_cooldown(&self, account: Uuid, sig: &str, now: Instant) -> Option<TriageResult> {
+    /// Holds `sig` for this triage, or answers "deduplicated": with what `account` triaged it to within
+    /// the cooldown, or with nothing yet while another triage holds it.
+    fn reserve(&self, account: Uuid, sig: &str, now: Instant) -> Result<Reservation<'_>, TriageResult> {
         let mut g = self.guard.lock().unwrap();
         g.cooldowns.retain(|_, (at, _)| now.saturating_duration_since(*at) < SIGNATURE_COOLDOWN);
-        g.cooldowns.get(&(account, sig.to_owned())).map(|(_, r)| r.clone())
+        if let Some((_, prev)) = g.cooldowns.get(&(account, sig.to_owned())) {
+            return Err(TriageResult { status: "deduplicated".into(), signature: Some(sig.to_owned()), reason: Some("Already triaged recently for this signature".into()), ..prev.clone() });
+        }
+        if !g.triaging.insert(sig.to_owned()) {
+            return Err(TriageResult {
+                status: "deduplicated".into(),
+                signature: Some(sig.to_owned()),
+                classification: None,
+                probability: None,
+                confidence: None,
+                issue_number: None,
+                issue_url: None,
+                reason: Some("Another triage of this signature is running".into()),
+            });
+        }
+        Ok(Reservation { guard: &self.guard, sig: sig.to_owned() })
     }
 
     fn remember_cooldown(&self, account: Uuid, sig: String, now: Instant, result: TriageResult) {
@@ -385,6 +410,14 @@ mod tests {
         }
     }
 
+    struct FailingClassifier;
+
+    impl Classifier for FailingClassifier {
+        fn classify<'a>(&'a self, _config: &'a JevConfig, _state: &'a Value) -> Pin<Box<dyn Future<Output = Result<Chosen, String>> + Send + 'a>> {
+            Box::pin(async { Err("the gateway did not answer".to_owned()) })
+        }
+    }
+
     fn sample_incident() -> Incident {
         Incident {
             severity: "critical".into(),
@@ -453,6 +486,41 @@ mod tests {
         assert_eq!(second.issue_number, Some(1));
         assert_eq!(fake.issue_count(), 1, "no duplicate issue opened");
         assert_eq!(fake.comment_bodies(1).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_triages_of_one_signature_at_once_file_one_issue() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let stub = StubClassifier::new(0, vec![0.92, 0.05, 0.03]);
+        let obs = Observability::with_classifier(Some(jev), stub.clone());
+
+        let (alice, bob, ctx) = (Uuid::new_v4(), Uuid::new_v4(), Context::default());
+        let (first, second) = tokio::join!(
+            obs.triage_with_context(alice, &ctx, sample_incident(), Some(&github), "0.18.20"),
+            obs.triage_with_context(bob, &ctx, sample_incident(), Some(&github), "0.18.20"),
+        );
+        assert_eq!((first.unwrap().status.as_str(), second.unwrap().status.as_str()), ("filed", "deduplicated"));
+        assert_eq!(fake.issue_count(), 1);
+        assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
+
+        // The signature is free again once the triage is done: the next account comments on the issue.
+        let later = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
+        assert_eq!((later.status.as_str(), later.issue_number), ("commented", Some(1)));
+    }
+
+    #[tokio::test]
+    async fn a_triage_that_fails_lets_the_next_one_try() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let failing = Observability::with_classifier(Some(jev.clone()), Arc::new(FailingClassifier));
+        let alice = Uuid::new_v4();
+        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20").await.is_err());
+        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20").await.is_err(), "the failed triage released its signature");
     }
 
     #[tokio::test]
