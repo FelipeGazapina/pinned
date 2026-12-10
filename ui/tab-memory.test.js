@@ -109,6 +109,25 @@ test("a tab's terminal off screen has no elements and no history, and its sessio
   assert.deepEqual(calls, ["attach a", "resize_pty 120x40"]);
 });
 
+test("a fit at the size the session already has sends no resize, and one at a new size or after the machine restarted the session does", async () => {
+  const { sandbox, state, calls, tab } = terminals({ gui: false });
+  const a = tab("a");
+  const size = { cols: 100, rows: 30 };
+  a.fit = { proposeDimensions: () => ({ ...size }), fit: () => a.term.resize(size.cols, size.rows) };
+  state.active = a;
+  await a.attached;
+  const resizes = () => calls.filter((c) => c.startsWith("resize_pty"));
+  sandbox.refit(a);
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30"]);
+  Object.assign(size, { cols: 90, rows: 28 });
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 90x28"]);
+  a.view = { ...a.view, status: "working" };
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 90x28", "resize_pty 90x28"]);
+});
+
 test("a terminal that comes on screen gets its elements and its history replayed, with the modes its session had set", async () => {
   const { sandbox, state, calls, transport, tab } = terminals({ gui: false });
   const a = tab("a");

@@ -709,7 +709,11 @@ function attachTerm(tab) {
       if (!replayed && before && tab.exitNote) tab.term.write(tab.exitNote);
       replayed = true;
     },
-    reset: () => tab.term.reset(),
+    // The hub link came back, and the machine may have started the session over meanwhile.
+    reset: () => {
+      tab.ptySize = null;
+      tab.term.reset();
+    },
   };
   tab.sink = sink;
   tab.attached = tab.attached
@@ -948,7 +952,20 @@ function refit(tab) {
   const dims = tab.term.element ? tab.fit.proposeDimensions() : measured(tab);
   if (!dims || dims.cols < MIN_TERM_COLS || dims.rows < MIN_TERM_ROWS) return;
   withHistory(tab.term, () => (tab.term.element ? tab.fit.fit() : tab.term.resize(dims.cols, dims.rows)));
-  if (tab.view.running) callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {});
+  if (!tab.view.running) return;
+  // `resize_pty` is a sync call on the app's main thread, so a size the session already has is not sent again.
+  const size = ptySizeOf(tab);
+  if (tab.ptySize === size) return;
+  tab.ptySize = size;
+  callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {
+    if (tab.ptySize === size) tab.ptySize = null;
+  });
+}
+
+/** What the tab's session was last sized under: its terminal's size, and what changes when its machine
+ * starts or restarts the session at a size of its own, as for a sleeping session a message woke. */
+function ptySizeOf(tab) {
+  return JSON.stringify([tab.term.cols, tab.term.rows, tab.view.session, tab.view.program, tab.view.account, tab.view.bypass, tab.view.cwd, tab.view.status]);
 }
 
 function render() {
@@ -1364,6 +1381,7 @@ function onMachineEvent(machine, event) {
   const tab = tabByKey(keyOf(machine, event.tab));
   if (!tab) return;
   tab.view = { ...tab.view, running: false };
+  tab.ptySize = null;
   tab.exitNote = `\r\n\x1b[2m[${tab.view.program !== "sign-in" ? `${agentOf(tab)} exited, press Enter to restart` : "sign-in ended, press Enter to run it again"}]\x1b[0m\r\n`;
   tab.term.write(tab.exitNote);
   if (tab.view.program !== "sign-in") return;
@@ -1628,6 +1646,10 @@ if (TAURI) {
   .catch(() => {});
 
 new ResizeObserver(() => refit(active)).observe(terms);
+// Another device may have sized a session while this window was away, so each tab's next fit sends its size.
+const forgetPtySizes = () => tabs.forEach((tab) => (tab.ptySize = null));
+addEventListener("focus", forgetPtySizes);
+document.addEventListener("visibilitychange", forgetPtySizes);
 
 // Safari leaves the page its full height under the on-screen keyboard, shrinks only the visual
 // viewport, and pans that down to the focused field; the page follows both. A pinch-zoomed page
