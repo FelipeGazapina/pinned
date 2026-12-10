@@ -1558,6 +1558,8 @@ pub struct Machine {
     device_agents: Option<PathBuf>,
     pr_watches: crate::prwatch::Watches,
     clones: PathBuf,
+    /// Held while a clone looks at its folder and fills it, so two clones asked at once never fill one folder.
+    cloning: Mutex<()>,
     /// The folders pinned cloned or made, which its sessions may trust without asking.
     made_folders: crate::first_run::Made,
     /// The config file of the built-in Claude account, where its onboarding and folder trust live.
@@ -1862,6 +1864,7 @@ impl Machine {
             device_agents: dir.as_ref().map(|d| d.join("device-agents")),
             pr_watches: Default::default(),
             clones: home.join("pinned"),
+            cloning: Mutex::new(()),
             made_folders: crate::first_run::Made::load(dir.as_ref().map(|d| d.join("made-folders.json"))),
             builtin_claude_config,
             quitting: AtomicBool::new(false),
@@ -10167,6 +10170,7 @@ impl Machine {
     /// Clones `repo` into `dest`, as T3 Code's Add project clones to the folder picked, and opens it as a project.
     fn clone_into(&self, repo: &str, dest: &str, token: Option<&str>) -> Result<PathBuf, String> {
         let target = projects::expand(dest, &home());
+        let _cloning = self.cloning.lock().unwrap();
         if std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some()) {
             return Err(format!("{} already holds files", target.display()));
         }
@@ -10208,6 +10212,7 @@ impl Machine {
         }
         let name = repo_name(repo).ok_or_else(|| format!("{repo} names no repository to clone"))?;
         let target = self.clones.join(name);
+        let _cloning = self.cloning.lock().unwrap();
         if !target.exists() {
             clone(repo, &target, token)?;
             self.made_folders.add(&target);
@@ -15581,6 +15586,31 @@ pub(crate) mod tests {
 
     fn trusted(config: &Value, folder: &Path) -> bool {
         config["projects"][dunce::canonicalize(folder).unwrap().display().to_string()]["hasTrustDialogAccepted"] == true
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_clones_of_one_repository_asked_at_once_both_open_the_one_clone() {
+        let dir = temp("clone-twice-at-once");
+        let repo = dir.join(format!("clone-race-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "first"]);
+        let m = Machine::new(launch(), None, None, |_| {});
+        let target = m.clones.join(repo.file_name().unwrap());
+        let _ = std::fs::remove_dir_all(&target);
+
+        let together = std::sync::Barrier::new(2);
+        let clone = || {
+            together.wait();
+            m.call(Call::Clone { repo: repo.display().to_string(), token: None, dest: None })
+        };
+        let answers: Vec<_> = std::thread::scope(|scope| [scope.spawn(clone), scope.spawn(clone)].map(|asked| asked.join().unwrap()).into());
+
+        let opened = Ok(json!(dunce::canonicalize(&target).unwrap().display().to_string()));
+        assert_eq!(answers, vec![opened.clone(), opened]);
+        let _ = std::fs::remove_dir_all(target);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
