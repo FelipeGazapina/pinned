@@ -13529,6 +13529,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_resize_burst_sends_no_tabs_after_quit() {
+        let dir = temp("pty-size-quit");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let hears = heard.clone();
+        let m = Machine::new(Launch { sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, move |event| {
+            if let Event::Tabs { tabs } = event {
+                hears.lock().unwrap().push(tabs.len());
+            }
+        });
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        m.resize_pty(&tab, 100, 40).unwrap();
+        m.resize_pty(&tab, 110, 40).unwrap();
+        m.quit();
+        let after_quit = heard.lock().unwrap().len();
+        assert_eq!(heard.lock().unwrap().last().copied(), Some(0));
+        std::thread::sleep(RESIZED_TABS_GAP * 2);
+        let after = heard.lock().unwrap()[after_quit..].to_vec();
+        assert_eq!(after, Vec::<usize>::new(), "the resize timer sends no tabs after quit");
+        drop(m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn an_ended_session_does_not_open_at_the_next_launch_even_after_a_late_hook() {
         let (m, dir, claude, tab) = killed_mid_turn("ended-late-hook", true);

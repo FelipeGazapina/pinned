@@ -348,6 +348,22 @@ test("a drawer shell whose resize_pty rejects is resized again on the next rende
   assert.deepEqual(resizes().slice(before), ["resize_pty s 100x30"]);
 });
 
+test("a split drawer thread terminal whose resize_pty rejects is resized again on the next render", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, machine, resizes } = await splitDrawer(screen);
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  Object.assign(screen, { cols: 60, rows: 30 });
+  machine.takes = false;
+  sandbox.renderDrawer();
+  await new Promise((done) => setImmediate(done));
+  const before = resizes().length;
+  machine.takes = true;
+  sandbox.renderDrawer();
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes().slice(before), ["resize_pty a 60x30", "resize_pty s 60x30"]);
+});
+
 test("a paste into a terminal without elements is sent as xterm sends it", () => {
   const { sandbox, typed } = terminals();
   const plain = { term: fakeTerm() };
