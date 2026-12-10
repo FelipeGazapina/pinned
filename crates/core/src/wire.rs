@@ -981,7 +981,8 @@ impl Call {
     /// Runs off the machine's call queue, which carries keystrokes in order: a run or a clone may
     /// clone a repository for minutes, gh waits on GitHub, and the others read files, run git or
     /// read what changes nothing, which need not wait behind a session starting. The app's
-    /// `WAITING_CALLS` in ui/transport.js lists the same calls.
+    /// `MAY_WAIT` in ui/transport.js lists the same calls, and runs all but `KEPT_WITH_KEYS` off
+    /// its main thread.
     pub fn may_wait(&self) -> bool {
         if let Call::ActFor { call, .. } = self {
             return serde_json::from_value::<Call>(call.clone()).is_ok_and(|call| call.may_wait());

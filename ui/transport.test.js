@@ -32,12 +32,15 @@ function between(source, from, until) {
 /** A `Call` variant's `cmd`, as serde's `rename_all = "snake_case"` writes it. */
 const snake = (name) => name.replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
 
-test("the app runs off its main thread exactly the calls Call::may_wait runs off the hub's queue", async () => {
+test("the app runs off its main thread the calls Call::may_wait runs off the hub's queue, but Stop, a model change and Run now", async () => {
   const { readFileSync } = await import("node:fs");
   const wire = readFileSync(new URL("../crates/core/src/wire.rs", import.meta.url), "utf8");
   const variants = [...between(wire, "pub enum Call {", "\n}\n").matchAll(/^ {4}([A-Z]\w*)\b/gm)].map((m) => snake(m[1]));
-  const waiting = new Set([...between(wire, "pub fn may_wait(&self)", "\n    }\n").matchAll(/(?:\||self,)\s+Call::(\w+)/g)].map((m) => snake(m[1])));
-  assert.ok(variants.includes("write_input") && waiting.has("thread"), "read the Call enum and may_wait from wire.rs");
+  const mayWait = [...between(wire, "pub fn may_wait(&self)", "\n    }\n").matchAll(/(?:\||self,)\s+Call::(\w+)/g)].map((m) => snake(m[1]));
+  assert.ok(variants.includes("write_input") && mayWait.includes("thread"), "read the Call enum and may_wait from wire.rs");
+  const keptWithKeys = ["stop_turn", "set_model", "run_now"];
+  assert.deepEqual(keptWithKeys.filter((cmd) => mayWait.includes(cmd)), keptWithKeys);
+  const waiting = new Set(mayWait.filter((cmd) => !keptWithKeys.includes(cmd)));
   const transport = globalThis.localTransport;
   const lane = async (cmd) => [cmd, (await transport.call({ cmd })) === "machine_call_slow"];
   const lanes = Object.fromEntries(await Promise.all(variants.map(lane)));
