@@ -1647,7 +1647,7 @@ const modelOf = (tab) => {
   return modelsFor(tab).find((m) => m.name === name || m.slug === name || m.name === `Claude ${name}`) ?? null;
 };
 /** The signed-in accounts the model picker can run under: every one, where one of another provider
- * starts a new session told the conversation (`startsOver`). The global Orchestrator keeps to its own. */
+ * starts a new session told the conversation (`startsOver`). */
 function modelAccounts(tab) {
   const targets = switchTargets(tab, true);
   const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.id === tab.view.account || targets.includes(a));
@@ -1679,6 +1679,7 @@ async function pickModel(tab, model, account) {
   composerMenu.hidden = true;
   const same = account.id === tab.view.account;
   if (same && modelOf(tab) === model) return;
+  if (tab.view.orchestrator_global && phaseOf(tab) === "working") return showComposerNote("Espere o Orquestrador terminar o turno para trocar de modelo");
   const done = (ok) => {
     if (!ok) return;
     threadOf(tab).picked = account.auth === "opencode-go" ? model.name : model.name.replace(/^Claude /, "");
