@@ -266,14 +266,15 @@ test("startRpc distinguishes concurrent calls for different targets from true du
   assert.equal(perf.snapshot().dupRpcTotal, 1);
 });
 
-test("a call that only waited behind a JS freeze is not IPC lag", () => {
+test("a call that only waited behind a JS freeze already under way is not IPC lag", () => {
   const { perf, advance } = makeHarness();
-  const wake = perf.startRpc("local-sync", "wake");
-  advance(420);
+  advance(1);
+  const plan = perf.startRpc("local-sync", "plan");
+  advance(410);
   perf.recordStall(411);
-  advance(30);
-  wake(true);
-  assert.equal(kinds(perf, "ipc-sync").length, 0, "450 ms minus the 411 ms freeze is 39 ms");
+  advance(39);
+  plan(true);
+  assert.equal(kinds(perf, "ipc-sync").length, 0, "449 ms minus the 410 ms of the freeze inside the call is 39 ms");
   assert.equal(kinds(perf, "stall").length, 1, "the freeze itself is still filed");
 
   const tabs = perf.startRpc("local-sync", "tabs");
@@ -282,14 +283,14 @@ test("a call that only waited behind a JS freeze is not IPC lag", () => {
   assert.equal(kinds(perf, "ipc-sync").length, 1, "a call that waited 450 ms with no freeze is lag");
 });
 
-test("a freeze the heartbeat has not seen yet still counts against the call", () => {
+test("a freeze the heartbeat was already late for when a call started counts against the call", () => {
   const { perf, advance, idle } = makeHarness();
   perf.install();
-  advance(200);
+  advance(400);
   const wake = perf.startRpc("local-sync", "wake");
   advance(450);
   wake(true);
-  assert.equal(kinds(perf, "ipc-sync").length, 0, "the heartbeat due 50 ms into the call is 400 ms late");
+  assert.equal(kinds(perf, "ipc-sync").length, 0, "the heartbeat due at 250 ms was 150 ms late when wake started");
 
   perf.heartbeatTick();
   idle(1_000);
@@ -297,6 +298,22 @@ test("a freeze the heartbeat has not seen yet still counts against the call", ()
   idle(450);
   tabs(true);
   assert.equal(kinds(perf, "ipc-sync").length, 1, "a call that waited while the heartbeat ticked on time is lag");
+  perf.destroy();
+});
+
+test("a sync call that holds the main thread is charged for the freeze it caused", () => {
+  const { perf, advance, idle } = makeHarness();
+  perf.install();
+  idle(1_000);
+  const close = perf.startRpc("local-sync", "close_tab", { tab: "1" });
+  const thread = perf.startRpc("local-async", "thread", { tab: "2" });
+  advance(9_020);
+  close(true);
+  thread(true);
+  perf.heartbeatTick();
+  assert.deepEqual(JSON.parse(JSON.stringify(kinds(perf, "ipc-sync").map((i) => [i.label, i.severity, Math.round(i.ms)]))), [["local-sync:close_tab", "critical", 9020]]);
+  assert.equal(kinds(perf, "ipc-async").length, 0, "an async call that waited behind the freeze is not charged for it");
+  assert.equal(kinds(perf, "stall").length, 1, "the heartbeat still files the freeze");
   perf.destroy();
 });
 
@@ -338,9 +355,9 @@ test("background calls, calls that wait on the person, network calls and a resum
   );
 });
 
-test("a call that failed because nobody could answer is not lag", () => {
+test("a call that failed because the connection was lost is not lag, and one nobody answered in time is", () => {
   const { perf, advance } = makeHarness();
-  for (const error of ["lost the connection to the hub", "imac went offline", "the hub did not answer within 60 seconds"]) {
+  for (const error of ["not connected to the hub", "lost the connection to the hub", "the connection to the hub dropped", "this connection closed", "imac went offline", "the hub stopped answering"]) {
     const done = perf.startRpc("remote", "thread");
     advance(5_000);
     done(false, error);
@@ -348,10 +365,20 @@ test("a call that failed because nobody could answer is not lag", () => {
   }
   assert.equal(perf.snapshot().incidents.length, 0);
 
-  const failed = perf.startRpc("remote", "thread");
-  advance(5_000);
-  failed(false, "no such tab");
-  assert.equal(kinds(perf, "hub-rpc").length, 1);
+  for (const [op, ms, error] of [
+    ["thread", 60_000, "the hub did not answer within 60 seconds"],
+    ["pull_requests", 9_000, "GitHub did not answer in time: operation timed out"],
+    ["thread", 5_000, "no such tab"],
+  ]) {
+    const failed = perf.startRpc("remote", op);
+    advance(ms);
+    failed(false, error);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(kinds(perf, "hub-rpc").map((i) => [i.label, Math.round(i.ms)]).reverse())), [
+    ["remote:thread", 60_000],
+    ["remote:pull_requests", 9_000],
+    ["remote:thread", 5_000],
+  ]);
 });
 
 test("nothing measured while the window was hidden is lag", () => {
@@ -414,6 +441,18 @@ test("a click whose frame lands after the window lost focus to a native picker i
   flushFrames(300);
   assert.equal(perf.snapshot().interactions.count, 1);
   assert.equal(kinds(perf, "interaction").length, 1, "a click that kept the window is still measured");
+  perf.destroy();
+});
+
+test("a click that moves focus into a page frame inside the app is still measured", () => {
+  const { perf, doc, flushFrames, fire, now } = makeHarness();
+  perf.install();
+  fire("click", { timeStamp: now(), target: { tagName: "BUTTON", dataset: { action: "open-page" } } });
+  doc.activeElement = { tagName: "IFRAME" };
+  fire("blur");
+  flushFrames(300);
+  assert.equal(perf.snapshot().interactions.count, 1);
+  assert.equal(kinds(perf, "interaction").length, 1);
   perf.destroy();
 });
 

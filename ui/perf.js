@@ -11,6 +11,10 @@
  *
  * Exposes `createPerfMonitor(env)` for deterministic tests and `pinnedPerf` for the running app. */
 
+/** What a call fails with when its connection was lost, so nobody was there to answer it. A call that
+ * the hub or a provider did not answer in time is not one: that wait is lag. telemetry.js shares it. */
+const LOST_CONNECTION = /not connected to the hub|lost the connection to the hub|the connection to the hub dropped|this connection closed|the hub, which is off|\b(?:is|went) offline\b|\bstopped answering\b/i;
+
 function createPerfMonitor(env = globalThis) {
   const STORAGE_KEY = "pinned-perf-v1";
   const MAX_SAMPLES = 240;
@@ -55,8 +59,6 @@ function createPerfMonitor(env = globalThis) {
 
   /** Calls that make nobody wait on the app: background work, or a wait on the person (a sign-in). */
   const UNWATCHED_OPS = new Set(["telemetry", "report_observability", "mark_sessions", "favicon", "mint_box_claude_token"]);
-  /** What a call fails with when nobody was there to answer it, which says nothing about lag. */
-  const NOBODY = /lost the connection to the hub|the connection to the hub dropped|\b(?:is|went) offline\b|\bdid not answer\b|\bstopped answering\b/i;
   const MAX_FREEZES = 64;
 
   /** The lag and critical cuts for one call, or null when its wait is never the app's lag. */
@@ -311,13 +313,17 @@ function createPerfMonitor(env = globalThis) {
   }
 
   /** How long the main thread was frozen between `start` and `end`, counting a freeze the heartbeat is
-   * already late for but has not ticked to record. */
-  function frozenBetween(start, end) {
+   * already late for but has not ticked to record. A call that `holdsThread` freezes it itself, so only
+   * a freeze already under way when it started counts: never one the call caused. */
+  function frozenBetween(start, end, holdsThread) {
     const spans = freezes.map((f) => [f.end - f.ms, f.end]);
     const late = end - lastTickMono - HEARTBEAT_MS;
     if (heartbeatId !== null && late >= THRESHOLDS.stallMinMs) spans.push([end - late, end]);
     let ms = 0;
-    for (const [from, to] of spans) ms += Math.max(0, Math.min(end, to) - Math.max(start, from));
+    for (const [from, to] of spans) {
+      if (holdsThread && from >= start) continue;
+      ms += Math.max(0, Math.min(end, to) - Math.max(start, from));
+    }
     return Math.min(ms, end - start);
   }
 
@@ -554,9 +560,10 @@ function createPerfMonitor(env = globalThis) {
 
       const slowCut = transport === "local-sync" ? THRESHOLDS.ipcSyncWarnMs : transport === "local-async" ? THRESHOLDS.ipcAsyncLagMs : THRESHOLDS.hubRpcLagMs;
       const cuts = rpcCuts(transport, op);
-      const frozenMs = frozenBetween(start, end);
+      // A local-sync call runs on the app's main thread; the others wait without holding it.
+      const frozenMs = frozenBetween(start, end, transport === "local-sync");
       const waitedMs = ms - frozenMs;
-      const nobody = !ok && NOBODY.test(String(error?.message ?? error ?? ""));
+      const nobody = !ok && LOST_CONNECTION.test(String(error?.message ?? error ?? ""));
 
       if (ms >= slowCut) entry.slow++;
       for (const b of [workspaces[ctx.workspace], pageBucket(ctx.page)]) {
@@ -969,7 +976,10 @@ function createPerfMonitor(env = globalThis) {
     }
     if (env.addEventListener) {
       env.addEventListener("pagehide", () => persist());
-      env.addEventListener("blur", () => blurs++);
+      // Focus moving into a page frame inside the app blurs the window too, but the window still has it.
+      env.addEventListener("blur", () => {
+        if (env.document?.activeElement?.tagName !== "IFRAME") blurs++;
+      });
     }
     if (typeof env.PerformanceObserver === "function") {
       try {
