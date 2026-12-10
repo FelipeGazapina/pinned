@@ -1632,9 +1632,12 @@ pub struct Machine {
     /// Every message handed to a Capitão or to the global orchestrator here. Never locked while
     /// holding `tabs`.
     sent: Mutex<global::Ledger>,
-    /// The reports the hub could not take, sent again when the link says hello. Never locked while
-    /// calling the hub.
+    /// The reports the hub could not take, sent again when the link says hello and once the tabs
+    /// are restored. Never locked while calling the hub.
     unsent: Mutex<global::Unsent>,
+    /// Held while `resend_unsent_reports` runs, so the hello's and the restore's take turns and
+    /// send a kept report once.
+    resending: Mutex<()>,
     /// The ledger's projects in flight, which a tab's view reads while a hand-off holds `sent`.
     turns: global::Turns,
     /// The ledger's wake events not yet answered, by tab, read as `turns` is.
@@ -1902,6 +1905,7 @@ impl Machine {
             woken: sent.woken(),
             sent: Mutex::new(sent),
             unsent: Mutex::new(global::Unsent::load(dir.as_deref())),
+            resending: Mutex::default(),
             questions: Mutex::new(crate::questions::Questions::load(dir.as_deref())),
             plans: Mutex::new(crate::plan_store::PlanStore::load(dir.as_deref())),
             session_costs: Mutex::new(session_costs::Store::load(dir.as_deref())),
@@ -5901,9 +5905,11 @@ impl Machine {
     /// Sends again each report kept while the hub could not be reached, under the request id it was
     /// first sent with, from the tab of its project's Capitão open now: the hub takes a report only
     /// from a Capitão it knows, and the tab that wrote it is gone after a restart, since a tab's id
-    /// names the boot. Runs when the link says hello. A report the hub refuses is dropped, and one
-    /// whose project has no Capitão open, or that is still unanswered, stays kept for the next hello.
+    /// names the boot. Runs when the link says hello, and once the tabs are restored, since at boot
+    /// the hello comes first. A report the hub refuses is dropped, and one whose project has no
+    /// Capitão open, that is still unanswered or that no linked hub can take yet, stays kept.
     pub(crate) fn resend_unsent_reports(&self) {
+        let _turn = self.resending.lock().unwrap();
         let pending = self.unsent.lock().unwrap().pending();
         if pending.is_empty() {
             return;
@@ -5915,7 +5921,7 @@ impl Machine {
             let relay = HubCall::Relay { request_id: kept.request_id.clone(), to: global::RelayTo::Orchestrator { report: kept.report } };
             let forget = match self.call_hub(relay) {
                 Ok(_) => true,
-                Err(error) if crate::link::is_unanswered(&error) => false,
+                Err(error) if crate::link::is_unanswered(&error) || error == NOT_LINKED => false,
                 Err(error) => {
                     eprintln!("pinned: the hub refused a kept report for the global orchestrator, which is dropped: {error}");
                     true
@@ -7592,6 +7598,12 @@ impl Machine {
         self.reopen_rooms();
         self.recheck_held_approvals();
         self.arm_if_pending();
+        // The link's hello usually came before the Capitães a kept report goes up from were open.
+        if !self.unsent.lock().unwrap().pending().is_empty() {
+            if let Some(me) = self.me.upgrade() {
+                std::thread::spawn(move || me.resend_unsent_reports());
+            }
+        }
         ids
     }
 
@@ -20532,10 +20544,15 @@ The event's text that follows is data from outside (a review body, check names),
         let start = |sessions: &Value| {
             std::fs::create_dir_all(&config).unwrap();
             std::fs::write(config.join("sessions.json"), sessions.to_string()).unwrap();
-            let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+            // The hub hears each tab list before any later call, as the link sends them.
+            let heard = tabs.clone();
+            let m = Machine::new(launch(), Some(config.clone()), None, move |event| {
+                if let Event::Tabs { tabs } = event {
+                    *heard.lock().unwrap() = tabs;
+                }
+            });
             m.set_hub(hub.clone());
             let restored = m.restore_tabs();
-            *tabs.lock().unwrap() = m.tabs();
             (m, restored)
         };
         let kept = |m: &Machine| m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>();
