@@ -349,8 +349,8 @@ impl Store {
 
     /// `post` under the author's own `post_id`. A repeat of that id appends nothing and answers the first post.
     /// In a debate a seat posts once a round, and once the rounds are over only the synthesis seat posts.
-    /// `resolution` marks what the room delivers. A seat's or the Captain's post that follows a line
-    /// the person addressed to them answers the person, and names them, as `to: ["you"]` does.
+    /// `resolution` marks what the room delivers. A seat's or the Captain's post to the whole room that
+    /// follows a line the person addressed to them answers the person, and names them, as `to: ["you"]` does.
     pub fn post_with(&mut self, id: &str, speech: Speech, post_id: Option<&str>, resolution: bool, now: u64) -> Result<Outcome, String> {
         let index = self.index(id)?;
         let post_id = post_id.map(str::trim).filter(|post_id| !post_id.is_empty());
@@ -393,7 +393,7 @@ impl Store {
                 (Author::User, check_text(&text)?, audience, to, false)
             }
         };
-        let to_you = said_you || answers_you(&self.rooms[index], &author);
+        let to_you = said_you || (named.is_empty() && answers_you(&self.rooms[index], &author));
         self.push(index, author.clone(), text, to, now);
         if let Some(post) = self.rooms[index].posts.last_mut() {
             post.post_id = post_id.map(str::to_owned);
@@ -515,7 +515,7 @@ impl Store {
                     line["to"] = json!(post.named);
                 }
                 if post.to_you {
-                    line["toYou"] = json!(true);
+                    line["to_you"] = json!(true);
                 }
                 if post.resolution {
                     line["resolution"] = json!(true);
@@ -921,7 +921,6 @@ pub fn seat_brief(id: &str, name: &str, others: &[String], brief: &str, rounds: 
     text
 }
 
-/// One seat name, trimmed, or why it cannot name a seat.
 /// The seats a line the person typed opens with, as `@Ana @Beto text`, and the text after them.
 /// A name may hold spaces, so the longest seat name that fits wins. `@captain` names the Captain.
 pub fn mentions(room: &Room, text: &str) -> (Vec<String>, String) {
@@ -950,6 +949,7 @@ pub fn mentions(room: &Room, text: &str) -> (Vec<String>, String) {
     }
 }
 
+/// One seat name, trimmed, or why it cannot name a seat.
 pub fn check_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     let len = name.chars().count();
@@ -1040,15 +1040,16 @@ fn named_in(to: &[String]) -> Vec<String> {
     named
 }
 
-/// The person wrote to `author` since `author` last spoke: the Captain hears every line of theirs,
-/// a seat the lines that named it or the whole room.
+/// The person wrote to `author` since `author` last spoke to the room or to them: the Captain hears
+/// every line of theirs, a seat the lines that named it or the whole room. A word to one seat in
+/// between answers no one.
 fn answers_you(room: &Room, author: &Author) -> bool {
     let key = match author {
         Author::Card => CAPTAIN,
         Author::Seat { name } => name.as_str(),
         Author::User | Author::System => return false,
     };
-    let since = room.posts.iter().rposition(|post| &post.author == author).map_or(0, |at| at + 1);
+    let since = room.posts.iter().rposition(|post| &post.author == author && (post.to_you || post.named.is_empty())).map_or(0, |at| at + 1);
     room.posts[since..].iter().any(|post| post.author == Author::User && (key == CAPTAIN || post.named.is_empty() || post.named.iter().any(|name| name == key)))
 }
 
@@ -1088,7 +1089,7 @@ fn wake_for(room: &Room, who: Who, cursor: u64, tab: &str) -> Option<Wake> {
     lines.extend(pending.iter().map(|post| line_of(post)));
     let named = |post: &&Post| post.named.is_empty() || post.named.iter().any(|name| name == who.key());
     if pending.iter().filter(|post| post.author == Author::User).any(|post| who == Who::Captain || named(post)) {
-        lines.push("The person wrote in the room. Answer them there with room_post: your next post names them.".to_owned());
+        lines.push("The person wrote in the room. Answer them there with room_post, with you in to, so the post names them.".to_owned());
     }
     Some(Wake { key: wake_key(&room.id, who.key(), through), tab: tab.to_owned(), who, through, text: lines.join("\n") })
 }
@@ -1429,10 +1430,12 @@ mod tests {
         bind(&mut store, &id);
         let asked = store.post(&id, Speech::User { text: "validate it on a preview".into(), to: vec![] }, 2).unwrap();
         let captain = asked.wakes.iter().find(|wake| wake.who == Who::Captain).unwrap();
-        assert!(captain.text.ends_with("The person wrote in the room. Answer them there with room_post: your next post names them."), "{}", captain.text);
+        assert!(captain.text.ends_with("The person wrote in the room. Answer them there with room_post, with you in to, so the post names them."), "{}", captain.text);
         store.post(&id, Speech::Card { text: "Ana, a preview first".into(), to: names(&["Ana"]) }, 3).unwrap();
-        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → Ana, you: Ana, a preview first");
-        store.post(&id, Speech::Card { text: "Beto, wait for Ana".into(), to: names(&["Beto"]) }, 4).unwrap();
+        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → Ana: Ana, a preview first", "an order to one seat does not answer the person");
+        store.post(&id, Speech::Card { text: "a preview before the merge".into(), to: vec![] }, 4).unwrap();
+        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → you: a preview before the merge");
+        store.post(&id, Speech::Card { text: "Beto, wait for Ana".into(), to: vec![] }, 4).unwrap();
         assert!(!store.get(&id).unwrap().posts.last().unwrap().to_you, "the person was answered already");
         store.post(&id, Speech::Card { text: "done here".into(), to: names(&["YOU"]) }, 5).unwrap();
         assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → you: done here", "to: you names them on purpose");

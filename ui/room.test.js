@@ -59,7 +59,7 @@ test("the room shows who each post goes to, names the person, and pins what it d
   assert.match(html, /<span class="author">Ana<\/span><span class="arrow">→<\/span><span class="to all">everyone<\/span>/);
   assert.match(html, /<section class="room-resolutions">[\s\S]*data-room-seq="4"[\s\S]*Beto finished: tests pass/);
   assert.match(html, /class="room-post from-room resolution"[\s\S]*Resolution/);
-  assert.match(html, /class="room-seat done"[^>]*title="Beto: tests pass"/);
+  assert.match(html, /class="room-seat done" aria-pressed="false"[^>]*title="Beto: tests pass"/, "a seat that is done is no target");
 });
 
 test("a line goes to the whole room, the Captain or a seat still working", () => {
@@ -67,4 +67,5 @@ test("a line goes to the whole room, the Captain or a seat still working", () =>
   assert.deepEqual([...roomTargets(ROOM)], ["", "captain", "Ana"]);
   assert.equal(roomLine("", "ship it"), "ship it");
   assert.equal(roomLine("Ana", "ship it"), "@Ana ship it");
+  assert.equal(roomLine("Ana", "@Beto ship it"), "@Beto ship it", "a line that names its own seat keeps it");
 });

@@ -27,7 +27,8 @@ const roomTime = (at) => new Date(at).toLocaleTimeString([], { hour: "2-digit", 
 function roomSeatHtml(seat, to) {
   const state = seat.done ? "done" : "working";
   const title = seat.summary ? `${seat.name}: ${seat.summary}` : `${seat.name} is ${state}. Write to ${seat.name} only.`;
-  return `<button type="button" class="room-seat ${state}" data-room-to="${esc(seat.name)}" aria-pressed="${to === seat.name}" style="--seat-hue:${seatHue(seat.name)}" title="${esc(title)}"><span class="dot"></span><span class="name">${esc(seat.name)}</span><span class="state">${seat.done ? "done" : "working"}</span></button>`;
+  const pick = seat.done ? "" : ` data-room-to="${esc(seat.name)}"`;
+  return `<button type="button" class="room-seat ${state}"${pick} aria-pressed="${to === seat.name}" style="--seat-hue:${seatHue(seat.name)}" title="${esc(title)}"><span class="dot"></span><span class="name">${esc(seat.name)}</span><span class="state">${seat.done ? "done" : "working"}</span></button>`;
 }
 
 function roomStatusText(room) {
@@ -135,8 +136,8 @@ function renderRoomTo(tab) {
 
 const roomPlaceholder = (tab) => (tab.roomTo ? `Write to ${roomName(tab.roomTo)} only. The Captain reads it too.` : "Write to the whole room");
 
-/** The line as the room reads it: the chosen seat in front, as `@seat`. */
-const roomLine = (to, text) => (to ? `@${to} ${text}` : text);
+/** The line as the room reads it: the chosen seat in front, as `@seat`, unless the line names its own. */
+const roomLine = (to, text) => (to && !text.startsWith("@") ? `@${to} ${text}` : text);
 
 async function sendToRoom(tab) {
   const text = prompt.value.trim();
