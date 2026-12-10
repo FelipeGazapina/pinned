@@ -130,6 +130,21 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
   assert.deepEqual(declined.sent, []);
 });
 
+test("a thread whose session ended asks the same before another provider is told its conversation", async () => {
+  const ended = thread({ account: "claude", session: null, conversation: "c1" });
+  ended.run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await ended.settled();
+  assert.deepEqual(ended.asked.map((a) => a.title), ["Continue on Antigravity?"]);
+  assert.deepEqual(ended.sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
+  assert.deepEqual(Array.from(ended.run("switchTargets(tab).map((a) => a.id)")), [], "the account menu moves it to its own provider only");
+
+  const fresh = thread({ account: "claude", session: null, conversation: null });
+  fresh.run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await fresh.settled();
+  assert.deepEqual(fresh.asked, [], "a thread that never held one leaves nothing");
+  assert.deepEqual(Array.from(fresh.run("switchTargets(tab).map((a) => a.id)")), ["antigravity"]);
+});
+
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {
   const refusal = "claude is working in this tab. Switch accounts when the turn ends.";
   const { run, sent, notes, settled } = thread({ account: "claude", session: "s1" }, [], { refuse: refusal });

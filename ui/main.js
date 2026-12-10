@@ -805,12 +805,12 @@ async function setBypass(tab, on) {
 }
 
 /** The other accounts signed in on the tab's machine that can take it over. Only one of the same
- * provider can take over a conversation, unless `startsOver`: then one of another provider starts a
- * new session, told the conversation. */
+ * provider can take over a conversation, running or ended, unless `startsOver`: then one of another
+ * provider starts a new session, told the conversation. */
 const switchTargets = (tab, startsOver = false) => {
   if (tab.view.program === "sign-in" || terminalOnly(tab)) return [];
   const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
-  const takes = (a) => (tab.view.session && !startsOver ? a.provider === provider : HARNESS.has(a.provider));
+  const takes = (a) => ((tab.view.session ?? tab.view.conversation) && !startsOver ? a.provider === provider : HARNESS.has(a.provider));
   return (machines.get(tab.machine)?.accounts ?? []).filter((a) => takes(a) && a.signed_in && a.id !== tab.view.account);
 };
 

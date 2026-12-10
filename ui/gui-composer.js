@@ -1654,9 +1654,9 @@ function modelAccounts(tab) {
   if (!accounts.length) return [{ id: DEFAULT_ACCOUNT, name: "Claude Code", auth: "login", provider: "claude", provider_name: "Claude Code", signed_in: true }];
   return accounts.sort((a, b) => Number(b.id === tab.view.account) - Number(a.id === tab.view.account));
 }
-/** Whether a pick of `account` leaves the thread's conversation: another provider can't resume it, so
- * it starts a new session there that is told the conversation as text. */
-const startsOver = (tab, account) => !!tab.view.session && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
+/** Whether a pick of `account` leaves the thread's conversation, running or ended: another provider
+ * can't resume it, so it starts a new session there that is told the conversation as text. */
+const startsOver = (tab, account) => !!(tab.view.session ?? tab.view.conversation) && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
 const providerLabel = (account) => {
   if (account.auth === "opencode-go") return "OpenCode Go";
   const provider = account.provider === "antigravity" ? "Antigravity" : "Claude";
