@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.19.0 (2026-12-10)
+
+### Added
+
+- Settings › Global orchestrator has Approve every pull request, on by default. The Approver then scores each new pull request in your projects' GitHub repositories, whoever opened it, and posts its score and reasons on the pull request.
+- With Auto-merge on, the Approver merges a pull request that a Captain or worker finishes only when its score reaches the threshold (90 by default, set in Settings › Global orchestrator), the change is not both high-risk and big, it touches nothing on the always-human list, and its checks are green.
+- Settings › Way of working has a Merge by itself section, off by default for each project. Each type of change (bug, chore, docs, test, feature, refactor) has its own limit on size and risk, and by default features and refactors never merge by themselves.
+- Workflows have an Approve step that stops a run until someone decides. It approves, rejects, or expires after a day by default, and a week at most.
+- Workflows have a Post in a channel step that posts a new message in a Slack channel through the workflow's bot, for any run that a message or event starts, PostHog error runs included.
+- A session can report its outcome, and a switch step can route on that outcome or on any value the run has.
+- A failed workflow run tells you as it fails. It shows a Workflow failed card on Needs you with See runs and Dismiss, and counts in the sidebar badge.
+- The sidebar shows where each thread stands in six states: Working, Needs you, Stuck, Waiting, Review and Done. A row shows its steps, such as 3 of 5. A thread with no progress for 10 minutes is marked Stuck, and alerts once. A finished thread with a pull request or a finished step list shows Review.
+- The tray menu has Restart pinned, right above Quit pinned. It saves your open tabs, queues and sessions before it relaunches the app.
+
+### Changed
+
+- Settings › Accounts can remove any agent account, built-in ones included. Removing an account is refused while one of its workflows runs, and the box token that pinned keeps for it goes with the account.
+- Settings › Way of working has one Base rule for the global Orchestrator, every Captain and every project, unless a project sets its own. A running Captain or the global Orchestrator hears a change to the rule straight away, including its worker limits.
+- Pages that a session opens, such as an Artifact or a link a tool opens, open on the device you are using, not on the computer that runs the session. Only a claude.ai artifact opens by itself. Any other page waits in a notice that names the thread asking for it. A page that only that computer can reach, such as a local sign-in page, stays there.
+- Full access is stricter. A Captain in Full access takes messages only from you, from the global orchestrator in Full access on its host, or from the session that started it. A session in auto or plan mode cannot open, wake or start anything in Full access. A global orchestrator on a machine that is not its host never hands on Full access.
+- When the machine is short on memory, a Captain, a worker, a workflow run or a waking tab waits for memory instead of being refused. A message to a stopped Captain waits and starts it once memory allows.
+- A worker's delete outside its worktree no longer always waits for you. A clear delete of an ordinary file or folder in a scratch folder such as `/tmp` goes to the worker's Captain, and another clear delete goes to the global orchestrator. Anything unclear, such as secrets, `.env` files and databases, still waits for you.
+- The Box budget in Settings › Way of working goes down to US$ 0.20. At that budget a small box runs 2 hours, a medium box 1 hour and a large box 30 minutes.
+
+### Fixed
+
+- The Teams block is back on the phone's More page, so you can see your teams, switch team, go back to Just me and create a team.
+- A Cursor account whose subscription has lapsed is marked Limited in Settings › Accounts, so tasks stop going to it until you sign in again or a task succeeds. An OpenCode Go account shows the reset time its provider gives ("resets in 6d 13h") instead of coming back after an hour.
+- Archive closes a headless worker tab that failed before its first message, instead of refusing it. A tab whose session ended is archived under the conversation it continues, so its name, pin and plans are kept.
+- Starting a tab again after its session was cancelled or ended continues the same conversation, for Claude Code and Antigravity, with its effort and read-only limits. Full access and plan mode come back as they were. Auto and accept-edits mode come back only if the tab was opened in that mode. Antigravity's notices now say Antigravity, not Claude.
+- A slow download to the browser, or a big reply, no longer drops the connection as silent, including when a buffering proxy sits between you and the hub.
+- A workflow that asks for a Claude model alias such as opus, sonnet, haiku or fable takes that family's tier, so when the project's model ceiling is lower it says the model is above the ceiling, not that it is missing from the list.
+
+### Known gaps
+
+- The Approver scores pull requests only in repositories that are projects on the machine hosting the global orchestrator. Pull requests opened while no machine hosts it are not scored.
+
 ## 0.18.20 (2026-12-07)
 
 ### Added
