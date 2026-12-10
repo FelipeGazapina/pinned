@@ -888,6 +888,16 @@ struct Dropped {
     cwd: PathBuf,
 }
 
+/// What a closed tab leaves to end: the delegates running under it, its thread's task, the tab
+/// with its session, and the worktrees the tabs still open own, which stay.
+struct Closed {
+    tab: TabId,
+    delegates: Vec<String>,
+    thread: Option<String>,
+    closed: Option<Tab>,
+    owned: Vec<PathBuf>,
+}
+
 struct Tab {
     cwd: PathBuf,
     account: Account,
@@ -2062,7 +2072,7 @@ impl Machine {
             Call::WriteInput { tab, data } => json(self.write_input(&tab, data.as_bytes())?),
             Call::ResizePty { tab, cols, rows } => json(self.resize_pty(&tab, cols, rows)?),
             Call::CloseTab { tab } => {
-                self.close_tab(&tab);
+                self.close_tab_soon(&tab);
                 Ok(Value::Null)
             }
             Call::StopTurn { tab } => json(self.stop_turn(&tab)?),
@@ -4024,15 +4034,26 @@ impl Machine {
 
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
+        let (last, closed) = self.forget_tab(tab);
+        self.end_closed(closed);
+        last
+    }
+
+    /// `close_tab` that answers once the tab is gone, and ends what it held on another thread:
+    /// stopping its delegates and session and removing its worktrees runs git and kill for seconds.
+    /// Join the handle before the process exits, or a worktree may be left behind.
+    pub fn close_tab_soon(&self, tab: &str) -> (bool, std::thread::JoinHandle<()>) {
+        let (last, closed) = self.forget_tab(tab);
+        let machine = self.arc();
+        (last, std::thread::spawn(move || machine.end_closed(closed)))
+    }
+
+    /// The part of a close the caller waits for: the tab leaves the list and the clients hear it.
+    fn forget_tab(&self, tab: &str) -> (bool, Closed) {
         self.escalations.cancel_for_tab(tab);
         self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
-        let path = self.launch.path_env.clone();
-        for id in self.delegates.running_under(tab) {
-            let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
-        }
-        if let Some(task) = self.thread_task(tab, false) {
-            let _ = self.delegates.cancel_tree(&task, "its thread was closed", path.as_deref());
-        }
+        let delegates = self.delegates.running_under(tab);
+        let thread = self.thread_task(tab, false);
         let (closed, owned, last, gone) = {
             let mut tabs = self.tabs.lock().unwrap();
             let closed = tabs.remove(tab);
@@ -4044,19 +4065,29 @@ impl Machine {
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
         }
+        self.save_sessions();
+        self.emit_tabs();
+        (last, Closed { tab: tab.to_owned(), delegates, thread, closed, owned })
+    }
+
+    /// Stops what the closed tab held, ends its session's processes and removes the worktrees no
+    /// open tab owns.
+    fn end_closed(&self, Closed { tab, delegates, thread, closed, owned }: Closed) {
+        let path = self.launch.path_env.clone();
+        for id in delegates {
+            let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
+        }
+        if let Some(task) = thread {
+            let _ = self.delegates.cancel_tree(&task, "its thread was closed", path.as_deref());
+        }
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
-        self.room_tab_closed(tab, task.as_deref());
-        self.delegates.drop_kept_worktrees(tab, &owned, path.as_deref());
-        if let Some(made) = made {
-            if !owned.iter().any(|dir| dir == &made) {
-                branches::drop_worktree(&made, path.as_deref());
-            }
+        self.room_tab_closed(&tab, task.as_deref());
+        self.delegates.drop_kept_worktrees(&tab, &owned, path.as_deref());
+        if let Some(made) = made.filter(|made| !owned.contains(made)) {
+            branches::drop_worktree(&made, path.as_deref());
         }
-        self.save_sessions();
-        self.emit_tabs();
-        last
     }
 
     /// Moves the tab to the folder at `path`, recorded as a project, and returns it canonical.
@@ -12935,6 +12966,48 @@ pub(crate) mod tests {
         assert!(owned.is_dir(), "closing the parent removed a worktree an opened tab owns");
         m.close_tab(&opened);
         assert!(!owned.exists(), "closing the opened tab left its worktree");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_closed_tab_is_gone_at_once_and_its_worktree_goes_after() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("close-soon");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "first"]);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real_path = std::env::var("PATH").unwrap();
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\nsleep 1\nPATH='{real_path}' exec git \"$@\"\n")).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { path_env: Some(format!("{}:{real_path}", bin.display())), ..launch() }, None, Some("/repo".into()), |_| {});
+        let made_tab = |m: &Machine| {
+            let made = branches::new_worktree(&repo, None).unwrap();
+            let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+            m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
+            (tab, made)
+        };
+        let (first, first_made) = made_tab(&m);
+        let (second, second_made) = made_tab(&m);
+
+        let start = Instant::now();
+        assert_eq!(m.call(Call::CloseTab { tab: first.clone() }), Ok(Value::Null));
+        let (last, _ending) = m.close_tab_soon(&second);
+        let took = start.elapsed();
+
+        assert!(took < Duration::from_secs(1), "the closes waited {took:?} on git");
+        assert!(last, "the second close leaves no tab");
+        assert_eq!(m.tabs().len(), 0);
+        let listed = || String::from_utf8(crate::process::command("git").args(["worktree", "list"]).current_dir(&repo).output().unwrap().stdout).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while [&first_made, &second_made].iter().any(|made| listed().contains(&*made.display().to_string())) {
+            assert!(Instant::now() < deadline, "the worktrees are still listed:\n{}", listed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!first_made.exists() && !second_made.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
