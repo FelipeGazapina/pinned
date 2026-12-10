@@ -83,8 +83,22 @@ pub fn append(file: &Path, turn: &Turn) {
 
 /// Every turn saved for the project, newest first. Lines that don't parse are skipped.
 pub fn load(file: &Path) -> Vec<Turn> {
+    load_lines(file, |_| true)
+}
+
+/// `session`'s turns, newest first. Other sessions' lines are read for their session id alone, so
+/// their patches are never parsed.
+pub fn load_session(file: &Path, session: &str) -> Vec<Turn> {
+    #[derive(Deserialize)]
+    struct Probe {
+        session: String,
+    }
+    load_lines(file, |line| serde_json::from_str::<Probe>(line).is_ok_and(|p| p.session == session))
+}
+
+fn load_lines(file: &Path, keep: impl Fn(&str) -> bool) -> Vec<Turn> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let mut turns: Vec<Turn> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let mut turns: Vec<Turn> = text.lines().filter(|l| keep(l)).filter_map(|l| serde_json::from_str(l).ok()).collect();
     turns.reverse();
     turns
 }
@@ -318,6 +332,22 @@ mod tests {
         let sessions: Vec<String> = load(&file).into_iter().map(|t| t.session).collect();
         assert_eq!(sessions, vec!["s3", "s2", "s1"]);
         assert_eq!(load(Path::new("/nonexistent/h.jsonl")), vec![]);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn one_sessions_turns_load_newest_first_past_lines_only_another_session_could_read() {
+        let file = temp("one-session.jsonl");
+        let _ = std::fs::remove_file(&file);
+        let turn = |session: &str, ended| Turn { session: session.into(), title: None, prompt: None, ended, files: vec![], patch: "diff".into(), truncated: false, tree: None, before: None };
+        append(&file, &turn("mine", 1));
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"session\":\"other\",\"files\":\"not a list\",\"patch\":7}\n").unwrap();
+        append(&file, &turn("other", 2));
+        append(&file, &turn("mine", 3));
+        let ended: Vec<u64> = load_session(&file, "mine").into_iter().map(|t| t.ended).collect();
+        assert_eq!(ended, vec![3, 1]);
+        assert_eq!(load_session(&file, "nobody"), vec![]);
+        assert_eq!(load_session(Path::new("/nonexistent/h.jsonl"), "mine"), vec![]);
         let _ = std::fs::remove_file(file);
     }
 
