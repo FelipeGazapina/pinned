@@ -13042,7 +13042,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A repository with one commit, and a machine whose git sleeps `secs` seconds before each run.
+    /// A repository with one commit, and a machine whose git waits `secs` seconds before each run, or
+    /// stops waiting once `dir/release` exists.
     #[cfg(unix)]
     fn slow_git_repo(dir: &Path, secs: u64) -> (Arc<Machine>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -13053,7 +13054,13 @@ pub(crate) mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let real_path = std::env::var("PATH").unwrap();
-        std::fs::write(bin.join("git"), format!("#!/bin/sh\nsleep {secs}\nPATH='{real_path}' exec git \"$@\"\n")).unwrap();
+        let release = dir.join("release");
+        let tenths = secs * 10;
+        std::fs::write(
+            bin.join("git"),
+            format!("#!/bin/sh\nn={tenths}\nwhile [ $n -gt 0 ] && [ ! -e '{}' ]; do sleep 0.1; n=$((n-1)); done\nPATH='{real_path}' exec git \"$@\"\n", release.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let m = Machine::new(Launch { path_env: Some(format!("{}:{real_path}", bin.display())), ..launch() }, None, Some("/repo".into()), |_| {});
         (m, repo)
@@ -13146,6 +13153,8 @@ pub(crate) mod tests {
         });
         assert_eq!(quitted.recv_timeout(CLOSES_WAIT + Duration::from_secs(5)), Ok(()), "quit waited on the hung close");
         assert!(made.exists(), "the close finished, so the wait was never bounded");
+        std::fs::write(dir.join("release"), "").unwrap();
+        wait_for("the released close to remove the worktree", || !made.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

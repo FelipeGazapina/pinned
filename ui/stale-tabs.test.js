@@ -34,6 +34,7 @@ function showMachinesContext() {
     ["box", { view: { id: "box", name: "railway", online: true }, tabs: [{ id: "tab-old" }] }],
   ]);
   context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+  context.showPushedTabs = context.setTabs;
   context.refreshTabs = (machine) => {
     refreshed.push(machine);
     return Promise.resolve();
@@ -395,4 +396,25 @@ test("a tab list that comes back after a later one does not replace it", async (
   await other;
 
   assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }, { machine: "mini", ids: ["tab-m"] }]);
+});
+
+test("a tab list asked before a pushed one does not bring back a tab the push closed", async () => {
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return src.slice(start, src.indexOf(endAt, start));
+  };
+  const context = { console, LOCAL: "local", machines: new Map([["box", {}]]) };
+  vm.createContext(context);
+  vm.runInContext(`${take("let tabsAsked", "const tabListed")}\n${take("function onMachineEvent", "// A page a session here asks")}`, context);
+  const replies = [];
+  const applied = [];
+  context.callOn = (machine, call) => new Promise((resolve) => replies.push({ machine, cmd: call.cmd, resolve }));
+  context.setTabs = (machine, views) => applied.push({ machine, ids: views.map((view) => view.id) });
+
+  const older = vm.runInContext("refreshTabs", context)("box");
+  vm.runInContext("onMachineEvent", context)("box", { kind: "tabs", tabs: [{ id: "tab-1" }] });
+  replies[0].resolve([{ id: "tab-1" }, { id: "tab-closed" }]);
+  await older;
+
+  assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }]);
 });
