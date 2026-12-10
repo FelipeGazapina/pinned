@@ -6787,9 +6787,10 @@ impl Machine {
     }
 
     /// The Antigravity account that offers `model`, when `account` runs Claude Code and does not:
-    /// a worker for it would ask Claude Code for another provider's model.
+    /// a worker for it would ask Claude Code for another provider's model. A `claude-` id is
+    /// Claude's own, even one this machine's Claude list does not hold yet.
     fn model_elsewhere(&self, account: &Account, model: Option<&str>) -> Option<Account> {
-        let model = model.filter(|m| !m.is_empty() && account.provider == Provider::Claude)?;
+        let model = model.filter(|m| !m.is_empty() && !m.starts_with("claude-") && account.provider == Provider::Claude)?;
         let offers = |account: &Account| self.catalog_of(account, true).0.iter().any(|listed| listed.id == model);
         if offers(account) {
             return None;
@@ -6811,15 +6812,17 @@ impl Machine {
         ))
     }
 
-    /// Refuses a box worker that a box can't run, since a box runs Claude Code only: one on an
-    /// account or `driverKind` of another provider, or on a model only an Antigravity account offers.
-    fn require_box_runs(&self, account: &Account, target: &crate::delegate::Target) -> Result<(), String> {
-        let named = target.driver_kind.as_deref().map(crate::delegate::driver_provider).transpose()?;
-        if let Some(owner) = self.model_elsewhere(account, target.model.as_deref()) {
+    /// Refuses a box worker that a box can't run, since a box runs Claude Code only: one on a
+    /// named `account` or a `driverKind` of another provider, or on a model only an Antigravity
+    /// account offers.
+    fn require_box_runs(&self, account: Option<&Account>, target: &crate::delegate::Target) -> Result<(), String> {
+        let kind = target.driver_kind.as_deref().map(crate::delegate::driver_provider).transpose()?;
+        let claude = Account::builtin(Provider::Claude);
+        if let Some(owner) = self.model_elsewhere(account.unwrap_or(&claude), target.model.as_deref()) {
             let refusal = owner.provider.box_refusal().unwrap_or_default();
             return Err(format!("{} is a model of account {}. {refusal}", target.model.as_deref().unwrap_or_default(), owner.id));
         }
-        match [account.provider].into_iter().chain(named).find_map(Provider::box_refusal) {
+        match account.map(|account| account.provider).into_iter().chain(kind).find_map(Provider::box_refusal) {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }
@@ -7962,8 +7965,10 @@ impl Machine {
             Some(Err(id)) => (Account { id, ..Account::builtin(Provider::Claude) }, true),
             None => (account, false),
         };
+        // A box that names no account runs Claude Code on the stored Claude token, whatever the caller runs.
         if request.target.boxed.is_some() {
-            self.require_box_runs(&account, &request.target)?;
+            let named = request.target.account.as_deref().is_some_and(|id| !id.is_empty());
+            self.require_box_runs(named.then_some(&account), &request.target)?;
         }
         let provider = account.provider;
         let place = Some(placed.machine_name.clone()).filter(|name| !name.is_empty()).or_else(|| request.target.machine.clone()).unwrap_or_else(|| "an Upstash Box".into());
@@ -21854,6 +21859,38 @@ Review each worker's diff before you accept its work.";
         assert!(m.delegates.running().is_empty(), "a refused worker claimed no task: {:?}", m.delegates.running());
         assert_eq!(spawned(), before, "Claude Code was not started on gemini-3.8-flash");
         assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working", "a Claude model still starts on work");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_claude_id_another_providers_account_lists_too_is_never_refused_as_that_providers() {
+        let (m, dir, captain) = captain_beside_antigravity("claude-id-on-antigravity");
+        let models = json!([{ "slug": "claude-sonnet-9-9", "name": "Claude Sonnet 9.9", "efforts": ["low", "high"], "context": 200_000, "cost": crate::delegate::cost_of("claude-sonnet-9-9") }]);
+        std::fs::write(dir.join("config/accounts/google/models.json"), models.to_string()).unwrap();
+        let started = m.start_delegate(Some(captain.clone()), None, None, crate::delegate::parse_request(&work(Some("claude-sonnet-9-9"), None)).unwrap());
+        assert!(!started.as_ref().is_err_and(|refusal| refusal.contains("account google")), "a claude- id is Claude's own: {started:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_box_worker_of_an_antigravity_thread_that_names_no_account_runs_on_the_stored_claude_token() {
+        let (m, dir, captain) = captain_beside_antigravity("box-from-antigravity");
+        let google = m.accounts.get("google").unwrap();
+        m.tab(&captain, |t| t.account = google).unwrap();
+        let sent = Arc::new(Mutex::new(vec![]));
+        let seen = sent.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Delegate { request, .. } => {
+                seen.lock().unwrap().push(request.target.account.clone());
+                Ok(json!({ "machine": "m-box", "machineName": "Box · App", "box": "b1", "workState": "working" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let started = delegate_task(&m, &captain, json!({ "task": "Run the suite.", "title": "Suite", "target": { "box": { "repo": "acme/app" } } }));
+        assert_eq!(started["workState"], "working", "{started}");
+        assert_eq!(*sent.lock().unwrap(), vec![None], "the box picks the stored Claude token");
         let _ = std::fs::remove_dir_all(dir);
     }
 
