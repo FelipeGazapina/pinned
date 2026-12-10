@@ -30,6 +30,50 @@ function reportFoldLabel(blocks) {
   return `${blocks.length} ${blocks.length === 1 ? "report" : "reports"} · ${names.join(", ")}`;
 }
 
+/** A report's line of markdown as plain words: no heading or list mark, emphasis, code ticks or
+ * link targets. */
+const plainLine = (line) =>
+  line
+    .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+|>\s*)/, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|\*|_|~~|`)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/** Cuts plain words to `max` characters at a word, with an ellipsis when it cut. */
+function cutWords(text, max) {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 1);
+  const at = head.lastIndexOf(" ");
+  return `${(at > max / 2 ? head.slice(0, at) : head).replace(/[\s,;:.–—-]+$/, "")}…`;
+}
+
+/** What a report's card says before it opens, as the worker cards do: a title and a short summary,
+ * in plain words. The title is the report's first heading or bold line, else its first sentence;
+ * the summary is the prose after it, without code, tables or rules, a line that ends without a
+ * stop joined to the next by a semicolon. Either may be empty. */
+function reportDigest(text) {
+  const lines = [];
+  let fenced = false;
+  for (const raw of String(text ?? "").split("\n")) {
+    if (/^\s*(```|~~~)/.test(raw)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || /^\s*\|/.test(raw) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(raw)) continue;
+    const words = plainLine(raw);
+    if (words) lines.push({ words, heading: /^\s*#{1,6}\s/.test(raw) || /^\s*(\*\*|__)[^*_].*\1:?\s*$/.test(raw) });
+  }
+  if (!lines.length) return { title: "", summary: "" };
+  const first = lines[0].words;
+  const end = lines[0].heading ? -1 : first.search(/[.!?](?=\s|$)/);
+  const title = end < 0 ? first : first.slice(0, end + 1);
+  const rest = [first.slice(title.length).trim(), ...lines.slice(1).map((l) => l.words)]
+    .filter(Boolean)
+    .reduce((said, words) => (!said ? words : `${said}${/[.!?:;,]$/.test(said) ? " " : "; "}${words}`), "");
+  return { title: cutWords(title.replace(/:$/, ""), 100), summary: cutWords(rest, 240) };
+}
+
 /** The quick replies an answer offers: its last non-empty line must read `Opções: a | b` (`Options: a | b` reads the same). Returns
  * the options and the answer without that line, or null when it offers nothing. */
 function quickReplyOf(text) {
