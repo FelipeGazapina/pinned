@@ -5850,7 +5850,7 @@ impl Machine {
         Ok((chosen.machine.clone(), chosen.path.clone()))
     }
 
-    /// Sends a Capitão's report up to the account's global orchestrator: `deliver_report` when this
+    /// Sends a Capitão's report up to the account's global orchestrator: `deliver_wake` when this
     /// machine hosts it, else `HubCall::Relay`, whose hub fills in this machine's id and name. The
     /// id is the hub's for this machine, so the chat links the report to the Capitão's thread.
     /// `answers` are the request ids the report ends.
@@ -5866,8 +5866,9 @@ impl Machine {
         };
         // Its own namespace, so a report's id never meets the id of a message the orchestrator sent.
         let request_id = format!("report:{:016x}", fresh_boot());
+        // The hub stores a relayed report under its request id, so a local one wakes under the same key.
         if self.global_settings().host {
-            return self.deliver_report(&request_id, &report);
+            return self.deliver_wake(&request_id, &request_id, &WakeEvent::Report { report });
         }
         let relay = HubCall::Relay { request_id: request_id.clone(), to: global::RelayTo::Orchestrator { report: report.clone() } };
         match self.call_hub(relay) {
@@ -20386,7 +20387,7 @@ while True:
         said(&dir, "s1", "The form validates now. PR #12 is open.");
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&capitao, AgentStatus::Done) })).unwrap();
         ask(&sock, &done).unwrap();
-        let report = format!("[pinned] Capitão site ({host}) [m-mini {capitao}]: The form validates now. PR #12 is open.");
+        let report = format!("{}\n\n[pinned] Capitão site ({host}) [m-mini {capitao}]: The form validates now. PR #12 is open.", global::wake_prompt());
         assert_eq!(started(&claude, &global_tab)[8..], [report, "--append-system-prompt".into(), format!("{}\n\n{}", global::prompt("Orchestrator", &host, 8), taste::Taste::default().brief())], "the report started the global orchestrator");
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Answered));
 
@@ -20535,6 +20536,9 @@ while True:
 
         turn(Some("r-1"), Some("Reply one."));
         wait_for("the first report", || reports().len() == 1);
+        let woken = || m.view(&global).unwrap().woken;
+        wait_for("the report's wake", || woken().is_some());
+        let first_id = woken().unwrap();
         m.record_event(hook(&capitao, AgentStatus::Done));
         global_idle();
         turn(None, Some("Reply two."));
@@ -20545,13 +20549,12 @@ while True:
         wait_for("the second report", || reports().len() == 2);
         global_idle();
 
-        let delivered = m.sent.lock().unwrap().in_flight(&m.global_folder());
         let first = CaptainReport { machine: String::new(), machine_name: crate::account::hostname(), project: "site".into(), path: path.clone(), tab: capitao.clone(), text: "Reply one.".into(), answers: vec!["r-1".into()] };
-        let retried = m.call(Call::OrchestratorReport { request_id: delivered[0].request_id.clone(), report: first });
+        let retried = m.call(Call::OrchestratorReport { request_id: first_id, report: first });
         assert_eq!(retried, Ok(json!({ "outcome": "entregue", "tab": global })), "a retry answers the first outcome");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(reports(), ["Reply one.", "Reply four."], "each report once, and none for a turn with no text");
-        assert_eq!(m.sent.lock().unwrap().in_flight(&m.global_folder()).len(), 2);
+        assert_eq!(m.sent.lock().unwrap().in_flight(&m.global_folder()).len(), 0, "each woken turn that ended answered its report");
         assert_eq!(m.sent.lock().unwrap().find("r-3").map(|s| s.progress), Some(Progress::Answered), "r-3 is answered by the report that ends its work");
         let read: Value = serde_json::from_str(&m.read_captain(&path, None).unwrap()).unwrap();
         assert_eq!(read["conversation"]["items"].as_array().unwrap().last().unwrap()["text"], "Reply four.", "read_captain reads the end of the transcript");
@@ -20655,6 +20658,29 @@ while True:
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(reports(), Vec::<String>::new());
         assert_eq!(m.sent.lock().unwrap().in_flight(&PathBuf::from(&path)).len(), 2, "both messages still wait for a reply");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On the host a Captain's report never passes through the hub, so the host wakes its
+    /// Orchestrator on it as a report the hub delivers does: under the wake prompt, with the turn
+    /// naming the report as `woken` until it ends, and that turn marked `woke`.
+    #[test]
+    #[cfg(unix)]
+    fn a_report_on_the_host_wakes_its_orchestrator_as_one_the_hub_delivers() {
+        let (m, dir, path, capitao, reports) = report_stack("report-host-wake");
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        captain_turn(&m, &dir, &path, &capitao, 1, "r-1", Some("The form ships: PR #7."));
+        wait_for("the report", || reports().len() == 1);
+        assert_eq!(reports(), ["The form ships: PR #7."]);
+        let typed = read_pty(&dir.join("global.bin"));
+        assert!(typed.contains("You were woken by the event below. No one asked you anything."), "the wake prompt: {typed:?}");
+        let woken = || m.view(&global).unwrap().woken;
+        wait_for("the turn named woken", || woken().is_some());
+        assert!(woken().is_some_and(|key| key.starts_with("report:")), "{:?}", woken());
+
+        m.record_event(hook(&global, AgentStatus::Working));
+        m.record_event(AgentEvent { reply: Some("Noted.".into()), ..hook(&global, AgentStatus::Done) });
+        assert_eq!(m.view(&global).map(|v| (v.woken, v.woke)), Ok((None, true)), "the woken turn ended quietly");
         let _ = std::fs::remove_dir_all(dir);
     }
 
