@@ -1122,6 +1122,10 @@ pub struct ThreadPage {
     /// For a read with `limit` that does not reach the start: the conversation's first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// A room thread's seats and the posts of these items, with who each names and what it delivers.
+    /// An older machine leaves it out, and its items read as plain lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<crate::room::View>,
 }
 
 /// A connector's session, the same on any machine.

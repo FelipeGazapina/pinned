@@ -73,7 +73,7 @@ impl Machine {
             Some(name) => room::Speech::Seat { name: name.clone(), text: call.text, to: call.to },
             None => room::Speech::Card { text: call.text, to: call.to },
         };
-        let outcome = self.rooms.lock().unwrap().post_with(&place.id, speech, call.id.as_deref(), super::unix_millis())?;
+        let outcome = self.rooms.lock().unwrap().post_with(&place.id, speech, call.id.as_deref(), call.resolution, super::unix_millis())?;
         self.after_speech(&place.id, outcome, true, None)
     }
 
@@ -104,10 +104,14 @@ impl Machine {
         self.after_speech(&place.id, outcome, true, None)
     }
 
-    /// A line typed into the room thread. It wakes every seat still working, and the Captain.
+    /// A line typed into the room thread. It wakes the seats it opens with as `@name`, else every seat
+    /// still working, and the Captain either way.
     pub(super) fn room_user_post(&self, tab: &str, text: &str) -> Result<(), String> {
         let id = self.tab(tab, |t| room::id_in(&t.env))?.ok_or_else(|| format!("no room on {tab}"))?;
-        let outcome = self.rooms.lock().unwrap().post(&id, room::Speech::User { text: text.to_owned() }, super::unix_millis())?;
+        let mut rooms = self.rooms.lock().unwrap();
+        let (to, text) = rooms.get(&id).map(|saved| room::mentions(saved, text)).ok_or_else(|| format!("no room {id}"))?;
+        let outcome = rooms.post(&id, room::Speech::User { text, to }, super::unix_millis())?;
+        drop(rooms);
         self.after_speech(&id, outcome, true, None)?;
         Ok(())
     }
@@ -116,19 +120,22 @@ impl Machine {
         let id = self.tab(tab, |t| room::id_in(&t.env))?.ok_or_else(|| format!("no room on {tab}"))?;
         let room = self.rooms.lock().unwrap().get(&id).cloned().ok_or_else(|| format!("no room {id}"))?;
         let all = page_items(&room);
-        let (items, start) = match limit {
+        let (page, start) = match limit {
             Some(limit) => {
                 let before = before.unwrap_or(u64::MAX);
                 let eligible: Vec<_> = all.into_iter().filter(|(seq, _)| *seq < before).collect();
                 let keep = (limit as usize).clamp(1, 200);
                 let start_at = eligible.len().saturating_sub(keep);
-                let page = &eligible[start_at..];
+                let page = eligible[start_at..].to_vec();
                 let start = if start_at == 0 { 0 } else { page.first().map(|(seq, _)| *seq).unwrap_or(0) };
-                (page.iter().map(|(_, item)| item.clone()).collect(), Some(start))
+                (page, Some(start))
             }
-            None => (all.into_iter().filter(|(seq, _)| *seq > from || (*seq == 0 && from == 0)).map(|(_, item)| item).collect(), None),
+            None => (all.into_iter().filter(|(seq, _)| *seq > from || (*seq == 0 && from == 0)).collect(), None),
         };
-        Ok(ThreadPage { session: None, items, next: room.seq, reset: false, context: None, branch: None, todos: None, agents: vec![], start, opening: None })
+        let seqs: Vec<u64> = page.iter().map(|(seq, _)| *seq).collect();
+        let view = room.view(|seq| seqs.contains(&seq));
+        let items = page.into_iter().map(|(_, item)| item).collect();
+        Ok(ThreadPage { session: None, items, next: room.seq, reset: false, context: None, branch: None, todos: None, agents: vec![], start, opening: None, room: Some(view) })
     }
 
     /// A room thread carries `PINNED_ROOM` and no role. A worker also carries the variable, and a role.
@@ -862,7 +869,7 @@ mod tests {
         }
         // The seats did not come back, so the room closed with the restart.
         let read = std::fs::read_to_string(&typed).unwrap_or_default();
-        assert_eq!(read, "\u{1b}[200~[room room-1]\nAna: Captain, the split is wrong\n[room room-1]\nroom-1 is closed\u{1b}[201~\r", "the post reaches the Captain once memory lets it wake");
+        assert_eq!(read, "\u{1b}[200~[room room-1]\nAna → Captain: Captain, the split is wrong\n[room room-1]\n[resolution] room-1 is closed\u{1b}[201~\r", "the post reaches the Captain once memory lets it wake");
         assert!(!again.delegates.has_news(&back), "nothing waits once it is typed");
         let _ = std::fs::remove_dir_all(&dir);
     }

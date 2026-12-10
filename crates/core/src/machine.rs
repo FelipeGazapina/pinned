@@ -2564,7 +2564,7 @@ impl Machine {
         let file = session.as_deref().and_then(|s| self.kept_transcript(tab, &account, s, kept, || self.find_transcript(&account, s)));
         let Some(file) = file else {
             let start = limit.map(|_| 0);
-            return Ok(ThreadPage { session, items: vec![], next: 0, reset: false, context: None, branch: None, todos: None, agents: self.delegates.cards(tab), start, opening: None });
+            return Ok(ThreadPage { session, items: vec![], next: 0, reset: false, context: None, branch: None, todos: None, agents: self.delegates.cards(tab), start, opening: None, room: None });
         };
         let failed = |e: std::io::Error| format!("could not read the transcript: {e}");
         let (page, start) = match limit {
@@ -2577,7 +2577,7 @@ impl Machine {
         let opening = start.filter(|s| *s > 0).and_then(|_| thread::opening(&file));
         let mut agents = subagents::scan(&file.with_extension("").join("subagents"), &mut self.agents.lock().unwrap(), process);
         agents.extend(self.delegates.cards(tab));
-        Ok(ThreadPage { session, items: page.items, next: page.next, reset: page.reset, context: page.context, branch: page.branch, todos: page.todos, agents, start, opening })
+        Ok(ThreadPage { session, items: page.items, next: page.next, reset: page.reset, context: page.context, branch: page.branch, todos: page.todos, agents, start, opening, room: None })
     }
 
     /// The tab's transcript, once claude reported a session that has one.
