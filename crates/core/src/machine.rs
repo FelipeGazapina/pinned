@@ -3990,12 +3990,8 @@ impl Machine {
         }
         self.awake(tab)?;
         let mut cleared = false;
-        let mut interrupted = false;
-        // Esc and Ctrl-C interrupt a turn, unless they close a dialog, as the composer's Esc does before it types.
-        let interrupt = matches!(data, b"\x1b" | b"\x03") && self.blocker(tab) != Some(Blocker::Dialog);
         let (submitted, mode_unknown) = self.tab(tab, |t| {
             let submitted = note_draft(&mut t.draft, data);
-            interrupted = interrupt && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
             if submitted {
@@ -4021,10 +4017,6 @@ impl Machine {
             }
             Ok::<_, String>((submitted, mode_unknown))
         })??;
-        // Claude Code runs no Stop hook on a user interrupt, so no Done answers the wake of the turn it ends.
-        if interrupted && self.sent.lock().unwrap().answer_wakes(tab) {
-            self.emit_tabs();
-        }
         if mode_unknown || cleared {
             self.save_sessions();
             // The hub reads the tab's `read_only` from this frame, so the mode change reaches it now.
@@ -20314,8 +20306,8 @@ The event's text that follows is data from outside (a review body, check names),
     }
 
     /// The hub delivers an account's next event only once no tab names the one before. A woken turn
-    /// that ends with no Done or Failed hook, since its session ended, the user pressed Esc or Ctrl-C
-    /// or the tab closed, still stops naming its wake, so the next event goes in.
+    /// that ends with no Done or Failed hook, since its session ended or the tab closed, still stops
+    /// naming its wake, so the next event goes in.
     #[cfg(unix)]
     fn woken_orchestrator(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
         let dir = temp(name);
@@ -20353,61 +20345,21 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Claude Code runs no Stop hook on a user interrupt, so the Esc that ends a woken turn ends its wake.
-    #[test]
-    #[cfg(unix)]
-    fn a_woken_turn_the_user_stops_with_esc_names_its_wake_no_more_and_the_next_event_goes_in() {
-        let (m, dir, _claude, global) = woken_orchestrator("global-wake-esc");
-        m.write_input(&global, b"\x1b").unwrap();
-        let view = m.view(&global).unwrap();
-        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the stopped wake done");
-
-        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
-        assert_eq!(next["tab"], global.as_str());
-        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// pinned's composer presses Esc to close a Claude dialog before it types, which ends no turn.
-    #[test]
-    #[cfg(unix)]
-    fn an_esc_that_closes_a_dialog_keeps_the_woken_turns_wake_and_one_with_no_dialog_ends_it() {
-        let (m, dir, _claude, global) = woken_orchestrator("global-wake-esc-dialog");
-        show(&m, &global, &dialog());
-        assert_eq!(m.blocker(&global), Some(Blocker::Dialog));
-        m.write_input(&global, b"\x1b").unwrap();
-        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:1"), "the turn goes on");
-
-        show(&m, &global, ERASE);
-        m.write_input(&global, b"\x1b").unwrap();
-        let view = m.view(&global).unwrap();
-        assert_eq!((view.woken, view.wakes), (None, vec![]));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Ctrl-C interrupts a turn as Esc does, and Claude Code runs no Stop hook for either.
-    #[test]
-    #[cfg(unix)]
-    fn a_woken_turn_the_user_stops_with_ctrl_c_names_its_wake_no_more_and_the_next_event_goes_in() {
-        let (m, dir, _claude, global) = woken_orchestrator("global-wake-ctrl-c");
-        m.write_input(&global, b"\x03").unwrap();
-        let view = m.view(&global).unwrap();
-        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the stopped wake done");
-
-        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
-        assert_eq!(next["tab"], global.as_str());
-        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     /// With the Orchestrator's tab closed no tab list settles the wake, so the hub delivers it again
-    /// once its turn runs past the wait. That delivery opens the Orchestrator on it, rather than
+    /// once its turn runs past the wait. Closing the tab answers the in-flight wake so the ledger
+    /// stops counting its turn; the next delivery opens the Orchestrator on it, rather than
     /// answering the closed tab, so its turn ends and the next event goes in.
     #[test]
     #[cfg(unix)]
     fn a_woken_turn_whose_tab_closes_is_delivered_again_to_an_open_tab_and_the_next_event_goes_in() {
         let (m, dir, claude, closed) = woken_orchestrator("global-wake-close");
+        assert_eq!(m.sent.lock().unwrap().find("ev:1:1").map(|s| s.progress), Some(Progress::InFlight));
+        assert_eq!(m.turns.lock().unwrap().iter().cloned().collect::<Vec<_>>(), [m.global_folder()]);
+
         m.close_tab(&closed);
+        assert_eq!(m.sent.lock().unwrap().find("ev:1:1").map(|s| s.progress), Some(Progress::Answered), "closing the tab answers its in-flight wake");
+        assert_eq!(m.turns.lock().unwrap().iter().cloned().collect::<Vec<_>>(), Vec::<PathBuf>::new(), "the ledger stops counting the closed tab's turn");
+        assert_eq!(m.woken.lock().unwrap().get(&closed).cloned(), None, "the closed tab keeps no open wake");
 
         let again = reminder_wake(&m, "ev:1:2", "reminder:1").unwrap();
         let global = again["tab"].as_str().unwrap().to_owned();
