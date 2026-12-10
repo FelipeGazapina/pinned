@@ -1034,7 +1034,6 @@ fn run_row(run: &TaskRun) -> Result<(Uuid, String, Value), String> {
     Ok((task, value["state"].as_str().unwrap_or_default().to_owned(), value))
 }
 
-/// The `ORCHESTRATOR_EVENT_COLUMNS` row of an event.
 /// The condition an `orchestrator_events` row may be claimed under now: waiting, claimed with its lease
 /// run out, or delivered longer ago than the seconds in the parameter `redeliver_secs` names.
 fn orchestrator_event_claimable(redeliver_secs: &str) -> String {
@@ -1043,6 +1042,7 @@ fn orchestrator_event_claimable(redeliver_secs: &str) -> String {
     )
 }
 
+/// The `ORCHESTRATOR_EVENT_COLUMNS` row of an event.
 fn orchestrator_event(r: &tokio_postgres::Row) -> OrchestratorEvent {
     OrchestratorEvent { id: r.get(0), key: r.get(1), kind: r.get(2), body: r.get(3), state: r.get(4), machine: r.get(5), tab: r.get(6), tries: r.get(7) }
 }
@@ -2536,6 +2536,31 @@ impl Db {
             .await
             .map_err(err)?;
         Ok(stored == 1)
+    }
+
+    /// The account's event stored under `key`, if any.
+    pub async fn orchestrator_event_by_key(&self, account: Uuid, key: &str) -> Result<Option<OrchestratorEvent>, String> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(&format!("select {ORCHESTRATOR_EVENT_COLUMNS} from orchestrator_events where account = $1 and key = $2"), &[&account, &key])
+            .await
+            .map_err(err)?;
+        Ok(row.as_ref().map(orchestrator_event))
+    }
+
+    /// How many of the account's events still waiting or claimed were stored at or before the one under `key`, that one included.
+    pub async fn orchestrator_event_position(&self, account: Uuid, key: &str) -> Result<usize, String> {
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "select count(*) from orchestrator_events where account = $1 and state in ('waiting', 'claimed') and created_at <= (select created_at from orchestrator_events where account = $1 and key = $2)",
+                &[&account, &key],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.get::<_, i64>(0) as usize)
     }
 
     /// The account's events a pass may claim, oldest first: waiting ones, claimed ones whose lease ran out,

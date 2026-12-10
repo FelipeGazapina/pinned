@@ -10,7 +10,7 @@ use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
 use pinned_core::agent::Role;
 use pinned_core::escalation::Decider;
-use pinned_core::global_orchestrator::{self as global, MachineSnapshot, RelayTo};
+use pinned_core::global_orchestrator::{self as global, Handoff, MachineSnapshot, RelayTo, WakeEvent};
 use pinned_core::link::is_unknown_command;
 use pinned_core::reading;
 use pinned_core::wire::{Call, HubCall, MachineId, ProjectView, TabView};
@@ -84,8 +84,17 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
                 return Err(format!("tab {} on {name} is not the Capitão of {}, so it can't report to the global orchestrator", report.tab, report.path));
             }
             (report.machine, report.machine_name) = (from, name);
-            let (host, _) = host(hub, account).await?;
-            call(hub, account, &host, Call::OrchestratorReport { request_id, report }).await
+            // Stored before anything else, so a report no host takes now waits for one under its id, and a resent one is stored once.
+            let body = serde_json::to_value(WakeEvent::Report { report }).map_err(|e| e.to_string())?;
+            hub.db.put_orchestrator_event(account.id, &request_id, "report", &body).await?;
+            crate::orchestrator_events::deliver(hub.clone(), account.clone()).await;
+            let event = hub.db.orchestrator_event_by_key(account.id, &request_id).await?.ok_or_else(|| format!("report {request_id} was not stored"))?;
+            let handoff = match event.state.as_str() {
+                "delivered" | "done" => Handoff::Delivered { tab: event.tab.unwrap_or_default() },
+                "failed" => return Err(format!("report {request_id} was not taken: its deliveries ran out")),
+                _ => Handoff::Queued { tab: event.tab.unwrap_or_default(), position: hub.db.orchestrator_event_position(account.id, &request_id).await? },
+            };
+            serde_json::to_value(handoff).map_err(|e| e.to_string())
         }
         RelayTo::Escalation { mut escalation } => {
             let from = match from {

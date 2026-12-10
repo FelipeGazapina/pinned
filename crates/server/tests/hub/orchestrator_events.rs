@@ -270,3 +270,84 @@ fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
     }
     assert!(old.calls("orchestrator_wake") >= 6, "each pass offered it");
 }
+
+/// The report a Captain on the node `machine` at `path` sends up from `tab`. The hub fills in the
+/// machine's id and name, so a node named `mac` reads as `mac` here.
+fn captain_report(machine: &str, path: &str, tab: &str) -> CaptainReport {
+    CaptainReport { machine: machine.into(), machine_name: "mac".into(), project: "site".into(), path: path.into(), tab: tab.into(), text: "Done: PR #12 is open.".into(), answers: vec![] }
+}
+
+/// How many events the account `id` keeps on the database at `url`, read on a connection of the test's own.
+fn events_kept(runtime: &tokio::runtime::Runtime, url: &str, id: Uuid) -> i64 {
+    runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.query_one("select count(*) from orchestrator_events where account = $1", &[&id]).await.unwrap().get(0)
+    })
+}
+
+/// A paired node `name` with a project `site` and its Captain open on it, online at the hub. Returns
+/// the node, its machine id, the project's path and the Captain's tab.
+fn node_with_captain(hub: &TestHub, client: &mut Client, name: &str) -> (Node, String, String, String) {
+    let dir = node_dir(name);
+    let creds = pair(&hub.url, client, name, &dir);
+    let node = Node::start(&dir, creds.clone());
+    wait_for("the node online", || node.online());
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    let path = node.machine.open_project(dir.join("site")).display().to_string();
+    let captain = client.call(&creds.machine_id, json!({ "cmd": "open_orchestrator", "path": path })).unwrap().as_str().unwrap().to_owned();
+    client.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == captain.as_str()));
+    (node, creds.machine_id, path, captain)
+}
+
+#[test]
+fn a_captain_report_waits_for_an_offline_host_and_reaches_it_once_when_it_connects() {
+    let hub = TestHub::start("orch_report_wait");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
+    let (_mac, mac, path, captain) = node_with_captain(&hub, &mut client, "mac");
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let url = format!("{}/{}", postgres(), hub.database);
+    let report = captain_report(&mac, &path, &captain);
+    let relay = |client: &mut Client| client.hub(json!({ "cmd": "relay", "request_id": "report:1", "to": { "kind": "orchestrator", "report": serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap() } }));
+
+    assert_eq!(relay(&mut client), Ok(json!({ "outcome": "na_fila", "tab": "", "position": 1 })), "with its host offline the report waits");
+    let waiting = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap();
+    assert_eq!(waiting.iter().map(|e| (e.key.as_str(), e.state.as_str())).collect::<Vec<_>>(), [("report:1", "waiting")]);
+
+    let node = recording_node(&dir, creds.clone());
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the report delivered", || !delivered().is_empty());
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(delivered().iter().map(|e| (e.tries, e.tab.clone())).collect::<Vec<_>>(), [(1, Some(global.id.clone()))]);
+    let line = report.line();
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == line).count();
+    wait_for("the Orchestrator started on the report", || typed() == 1);
+
+    assert_eq!(relay(&mut client), Ok(json!({ "outcome": "entregue", "tab": global.id })), "the same request id again answers the outcome it has");
+    assert_eq!(events_kept(&hub.runtime, &url, ann), 1, "and stores nothing new");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(typed(), 1, "and types nothing again");
+}
+
+#[test]
+fn a_captain_report_with_the_host_online_answers_entregue() {
+    let hub = TestHub::start("orch_report_online");
+    let (token, _) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = node_dir("mini");
+    let creds = pair(&hub.url, &mut client, "mini", &dir);
+    let node = recording_node(&dir, creds.clone());
+    wait_for("the host online", || node.online());
+    client.call(&creds.machine_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let (_mac, mac, path, captain) = node_with_captain(&hub, &mut client, "mac");
+
+    let report = serde_json::to_value(captain_report(&mac, &path, &captain)).unwrap();
+    let answer = client.hub(json!({ "cmd": "relay", "request_id": "report:1", "to": { "kind": "orchestrator", "report": report } }));
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(answer, Ok(json!({ "outcome": "entregue", "tab": global.id })));
+    assert_eq!(launches(&dir, &global.id).lines().filter(|l| *l == captain_report(&mac, &path, &captain).line()).count(), 1, "typed once into the host's Orchestrator");
+}
