@@ -917,6 +917,9 @@ struct Tab {
     launches: u64,
     /// When the running claude started, so a subagent an earlier claude left mid-step reads as stopped.
     started: Option<SystemTime>,
+    /// The one-time arguments a start on its way took from `launch`, put back for a start that
+    /// replaces it before its session runs: a worker's brief reaches the session that runs.
+    launching: Vec<String>,
     /// Extra `claude` arguments for the first start only, so a restart doesn't redo the task.
     launch: Vec<String>,
     /// The conversation has no process: `launch` resumes it once something needs it. Clients see
@@ -3275,8 +3278,13 @@ impl Machine {
                 return None;
             }
             let slept = std::mem::take(&mut t.asleep);
+            if t.starting && t.launch.is_empty() {
+                t.launch = std::mem::take(&mut t.launching);
+            }
             (t.starting, t.cleared) = (true, false);
             t.launches += 1;
+            // The screen takes the start's size now, and a resize sent while it is on its way after it.
+            t.screen.lock().unwrap().size = (rows, cols);
             t.waking = slept;
             // What was typed for a session this start replaces is not for the next one. What was
             // typed for a session that sleeps is why it starts.
@@ -3302,6 +3310,7 @@ impl Machine {
             let mut args = std::mem::take(&mut t.launch);
             t.owes_turn = t.claude_session.is_none() && !args.is_empty();
             let asked = args.clone();
+            t.launching = if t.owes_turn { asked.clone() } else { Vec::new() };
             t.bare = t.claude_session.as_deref().is_some_and(|session| args == crate::delegate::resume_args(t.account.provider, session));
             // Every start of a read-only worker refuses its tools, whatever path asked for it. A
             // role's own --disallowedTools comes after this.
@@ -3394,7 +3403,7 @@ impl Machine {
             self.seed_first_run(&account, &cwd);
         }
         let cmd = self.launch.command(program, &account, tab, &cwd, bypass, args, &env, &plugin_dirs, mcp.as_ref(), own_settings.as_ref());
-        let ran = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked, launch);
+        let ran = self.spawn_with(tab, cmd, (mcp, own_settings), &asked, launch);
         if let Err(error) = ran {
             // The next start asks for the same again: with its arguments gone it would open a new
             // conversation in place of this one. A later start that took the tab since keeps it.
@@ -3403,6 +3412,7 @@ impl Machine {
                     return;
                 }
                 (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
+                t.launching.clear();
                 // A conversation that ended waits for the person again, and not for the next launch.
                 if resumed.is_some() && t.claude_session == resumed {
                     t.ended_session = t.claude_session.take();
@@ -3789,23 +3799,27 @@ impl Machine {
 
     #[cfg(test)]
     fn spawn(&self, tab: &str, cmd: CommandBuilder, size: PtySize) -> Result<(), String> {
-        let launch = self.tab(tab, |t| t.launches)?;
-        self.spawn_with(tab, cmd, size, (None, None), &[], launch).map(|_| ())
+        let launch = self.tab(tab, |t| {
+            t.screen.lock().unwrap().size = (size.rows, size.cols);
+            t.launches
+        })?;
+        self.spawn_with(tab, cmd, (None, None), &[], launch).map(|_| ())
     }
 
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
-    /// `asked` is what the start was asked with, which names the conversation it resumes. Answers
-    /// false, having run nothing, when a start after `launch` took the tab.
-    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String], launch: u64) -> Result<bool, String> {
+    /// `asked` is what the start was asked with, which names the conversation it resumes. It runs
+    /// at the screen's size, which a resize sent while the start was on its way set. Answers false,
+    /// having run nothing, when a start after `launch` took the tab.
+    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String], launch: u64) -> Result<bool, String> {
         // The screen moves on under the tabs lock, so the latest start's session is the screen's.
         let taken = self.tab(tab, |t| {
             (t.launches == launch).then(|| {
                 let mut screen = t.screen.lock().unwrap();
-                screen.size = (size.rows, size.cols);
-                (t.session.take(), t.screen.clone(), screen.restart())
+                let (rows, cols) = screen.size;
+                (t.session.take(), t.screen.clone(), screen.restart(), pty::size(cols, rows))
             })
         })?;
-        let Some((old, screen, session)) = taken else { return Ok(false) };
+        let Some((old, screen, session, size)) = taken else { return Ok(false) };
         // Only once the screen has moved on: dropping a session echoes the EOF it sends as "^D", which
         // would otherwise reach the viewers. It kills it silently, so its exit can't be mistaken for the new one's.
         drop(old);
@@ -3828,6 +3842,7 @@ impl Machine {
             t.session = Some(pty);
             (t.mcp, t.own_settings) = own;
             (t.starting, t.ended) = (false, false);
+            t.launching.clear();
             t.started = Some(started);
             (t.status, t.title, t.message) = (None, None, None);
             (t.headless, t.stopped) = (false, None);
@@ -9651,6 +9666,7 @@ impl Machine {
             own_settings: None,
             starting: false,
             launches: 0,
+            launching: Vec::new(),
             started: None,
             launch,
             headless: false,
@@ -13772,33 +13788,122 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(unsaid_dir);
     }
 
+    /// A machine whose claude writes `<pid> <rows> <cols> <arguments>` to a log, a tab on it, and
+    /// what the claude with a pid wrote, once it has.
+    #[cfg(unix)]
+    fn logging_claude(dir: &Path) -> (Arc<Machine>, TabId, impl Fn(u32) -> Option<String>) {
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"$$ $(stty size) $*\" >> \"$0.log\"\nexec cat > /dev/null\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let log = dir.join("claude.log");
+        (m, tab, move |pid| std::fs::read_to_string(&log).unwrap_or_default().lines().find_map(|line| line.strip_prefix(&format!("{pid} ")).map(str::to_owned)))
+    }
+
+    /// Runs `change` the first time a start asks the hub for the account's MCP servers: after the
+    /// start's last look at the tab and before its process runs, which is where the app's model
+    /// change, restart or resize lands while a start runs off its main thread. The hub asks on a
+    /// thread of its own, which the start waits on for a while only: the answer says when `change` ended.
+    fn during_the_start(m: &Arc<Machine>, tab: &str, change: impl Fn(&Machine, &str) + Send + Sync + 'static) -> Arc<AtomicBool> {
+        let (machine, tab, first, ended) = (Arc::downgrade(m), tab.to_owned(), AtomicBool::new(true), Arc::new(AtomicBool::new(false)));
+        let changed = ended.clone();
+        m.set_hub(Arc::new(move |call| {
+            if matches!(call, HubCall::LoadMcpServers) && first.swap(false, Ordering::SeqCst) {
+                change(&machine.upgrade().unwrap(), &tab);
+                changed.store(true, Ordering::SeqCst);
+            }
+            Err("not this test's".into())
+        }));
+        ended
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_model_change_while_the_tab_starts_runs_the_session_it_asked_for() {
         let dir = temp("model-change-mid-start");
-        let app = dir.join("app");
-        std::fs::create_dir_all(&app).unwrap();
-        let claude = dir.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\necho \"$$ $*\" >> \"$0.log\"\nexec cat > /dev/null\n").unwrap();
-        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, |_| {});
-        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
-        // A start asks the hub for the account's MCP servers after its last look at the tab and before
-        // its process runs, which is where the app's model change lands while the start runs off its main thread.
-        let (machine, changed, first) = (Arc::downgrade(&m), tab.clone(), AtomicBool::new(true));
-        m.set_hub(Arc::new(move |call| {
-            if matches!(call, HubCall::LoadMcpServers) && first.swap(false, Ordering::SeqCst) {
-                machine.upgrade().unwrap().set_model(&changed, "claude-opus-4-8", 80, 24, None).unwrap();
-            }
-            Err("not this test's".into())
-        }));
+        let (m, tab, ran) = logging_claude(&dir);
+        let changed = during_the_start(&m, &tab, |m, tab| {
+            m.set_model(tab, "claude-opus-4-8", 80, 24, None).unwrap();
+        });
 
         assert!(m.start_claude(&tab, 80, 24).is_ok());
-        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap();
-        let log = PathBuf::from(format!("{}.log", claude.display()));
-        let args = || std::fs::read_to_string(&log).unwrap_or_default().lines().find_map(|line| line.strip_prefix(&format!("{pid} ")).map(str::to_owned));
-        wait_for("the running session's claude to start", || args().is_some());
-        assert!(args().unwrap().contains("--model claude-opus-4-8"), "the start the model change replaced runs: {}", args().unwrap());
+        wait_for("the model change to end", || changed.load(Ordering::SeqCst));
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().contains("--model claude-opus-4-8"), "the start the model change replaced runs: {}", ran(pid).unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_while_a_worker_starts_still_hands_its_session_the_brief() {
+        let dir = temp("restart-mid-brief");
+        let (m, tab, ran) = logging_claude(&dir);
+        let brief = "--name Fix the form --permission-mode auto Fix the form: make the submit button work";
+        m.tab(&tab, |t| t.launch = ["--name", "Fix the form", "--permission-mode", "auto", "Fix the form: make the submit button work"].map(str::to_owned).into()).unwrap();
+        let restarted = during_the_start(&m, &tab, |m, tab| {
+            m.restart_claude(tab, 80, 24).unwrap();
+        });
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        wait_for("the restart to end", || restarted.load(Ordering::SeqCst));
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().contains(brief), "the worker's session runs without its brief: {}", ran(pid).unwrap());
+        assert_eq!(m.tab(&tab, |t| t.launch.clone()).unwrap(), Vec::<String>::new(), "a later start would do the task again");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_resize_while_the_tab_starts_sizes_the_session_that_runs() {
+        let dir = temp("resize-mid-start");
+        let (m, tab, ran) = logging_claude(&dir);
+        let resized = during_the_start(&m, &tab, |m, tab| m.resize_pty(tab, 120, 40).unwrap());
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        assert!(resized.load(Ordering::SeqCst), "the start ran before the resize reached the machine");
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().starts_with("40 120 "), "the session runs at the start's size, not the resize sent since: {}", ran(pid).unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_a_later_one_takes_over_after_its_claude_ran_leaves_no_session_behind() {
+        let dir = temp("replaced-after-spawn");
+        let (m, tab, _) = logging_claude(&dir);
+        // The session the start ends is a deep tree, so the start spends a while killing it between
+        // its first look at the tab and its last.
+        let deep = dir.join("deep");
+        std::fs::write(&deep, "#!/bin/sh\nif [ \"$1\" -gt 0 ]; then \"$0\" $(($1 - 1)); else touch \"$0.ready\"; sleep 300; fi\n").unwrap();
+        std::fs::set_permissions(&deep, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut tree = CommandBuilder::new(&deep);
+        tree.arg("40");
+        m.spawn(&tab, tree, pty::size(80, 24)).unwrap();
+        wait_for("the old session's tree to run", || dir.join("deep.ready").exists());
+
+        let started = std::thread::scope(|scope| {
+            let start = scope.spawn(|| m.restart_claude(&tab, 80, 24));
+            // A later start's first look at the tab, taken while this start has let the old session go
+            // and has not put its own in.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !m.tab(&tab, |t| (t.starting && t.session.is_none()).then(|| t.launches += 1).is_some()).unwrap() {
+                assert!(Instant::now() < deadline && !start.is_finished(), "the start ended before a later one could take over");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            start.join().unwrap()
+        });
+
+        assert!(started.is_ok(), "{started:?}");
+        assert!(m.tab(&tab, |t| t.session.is_none()).unwrap(), "the start a later one took over put its session in");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }

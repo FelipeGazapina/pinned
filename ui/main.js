@@ -120,7 +120,11 @@ function setTabs(machine, views, { forget = true } = {}) {
   const keep = new Set(views.map((v) => keyOf(machine, v.id)));
   const shown = active;
   if (shown?.machine === machine && !keep.has(shown.key)) lost = { machine, key: shown.key, session: shown.view.session ?? null };
-  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) removeTab(tab, forget);
+  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) {
+    // A list from the machine without the tab: it was closed, here or on another device.
+    if (forget) tab.closed = true;
+    removeTab(tab, forget);
+  }
   for (const view of views) {
     const tab = tabByKey(keyOf(machine, view.id));
     if (tab) updateView(tab, view);
@@ -796,14 +800,14 @@ async function startClaude(tab) {
     tab.view = { ...tab.view, running: true };
     render();
   } catch (e) {
-    // Closed here while it started: the start found no tab, and nothing went wrong.
-    if (tab.closed) return;
     const kept = tabs.includes(tab);
     const restored = !kept && tab.view.session ? tabs.find((t) => t.machine === tab.machine && t.view.session === tab.view.session) : null;
     if (restored) {
       activate(restored);
       return;
     }
+    // Closed while it started, here or on another device: the start found no tab, and nothing went wrong.
+    if (tab.closed) return;
     const text = kept ? `could not start ${agentOf(tab)}: ${e}` : "That session ended when the machine restarted. Open it again to continue.";
     if (guiOn()) showComposerNote(text, true);
     if (kept) tab.term.write(`\r\n\x1b[31m[${text}]\x1b[0m\r\n`);
