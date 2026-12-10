@@ -7284,14 +7284,21 @@ impl Machine {
         let tabs: Vec<String> = self.tabs.lock().unwrap().keys().cloned().collect();
         self.pr_watches.forget(&tabs);
         for tab in tabs {
-            let Ok(cwd) = self.tab(&tab, |t| t.cwd.clone()) else { continue };
+            // A Capitão's and a worker's pull requests also wake the global Orchestrator.
+            let Ok((cwd, seat)) = self.tab(&tab, |t| (t.cwd.clone(), matches!(role_of(&t.env), Some((Role::Orchestrator | Role::Worker, _))))) else { continue };
             for url in self.pr_watches.of(&tab) {
                 let view = workspace::run(&cwd, self.launch.path_env.as_deref(), "gh", &["pr", "view", "--json", crate::prwatch::FIELDS, "--", &url]);
                 if let Some(view) = view.ok().and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
                     if view["state"] == "MERGED" {
                         self.accept_merged(&tab, view["number"].as_u64());
                     }
-                    self.pr_watches.update(&tab, &url, crate::prwatch::snapshot(&view));
+                    let now = crate::prwatch::snapshot(&view);
+                    let fresh = self.pr_watches.update(&tab, &url, now.clone());
+                    if seat {
+                        for news in crate::prwatch::orchestrator_news(&now, &fresh) {
+                            self.tell_orchestrator_of_pr(&tab, news);
+                        }
+                    }
                 }
             }
             let free = self.tab(&tab, |t| t.live() && matches!(t.status, None | Some(AgentStatus::Done))).unwrap_or(false);
@@ -7349,6 +7356,23 @@ impl Machine {
                 let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only };
                 return self.start_approval_in_background(live);
             }
+        }
+    }
+
+    /// Hands the hub what happened on a pull request the Capitão or worker `tab` watches, which the
+    /// hub stores once under its key and wakes the global Orchestrator with. Nothing keeps or
+    /// resends it: a machine not linked drops it, and a hub too old for it is named once in the log.
+    fn tell_orchestrator_of_pr(&self, tab: &str, news: global::PullRequestNews) {
+        let request_id = news.key();
+        let Err(error) = self.call_hub(HubCall::Relay { request_id, to: global::RelayTo::PullRequest { tab: tab.to_owned(), news } }) else { return };
+        if error == NOT_LINKED {
+            return;
+        }
+        if !crate::link::is_unknown_command(&error) {
+            return eprintln!("pinned: the hub did not take a pull request's news for the global orchestrator: {error}");
+        }
+        if !self.pr_watches.hub_too_old.swap(true, Ordering::Relaxed) {
+            eprintln!("pinned: the hub is too old to wake the global orchestrator on a pull request, so that news is dropped: {error}");
         }
     }
 
@@ -25392,6 +25416,74 @@ Review each worker's diff before you accept its work.";
         m.read_watches();
         wait_for("the update", || kept(&claude, "typed", &tab).ends_with('\r'));
         assert!(kept(&claude, "typed", &tab).contains("pull request #41"), "the update was kept for the read after the menu");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captains_and_a_workers_watch_send_the_hub_a_failed_run_and_a_review_once_each_and_a_plain_session_sends_none() {
+        let dir = temp("pr-news");
+        let (app, config, bin) = (dir.join("app"), dir.join("config"), dir.join("bin"));
+        for d in [&app, &config, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // gh answers with the pull request as the test last wrote it.
+        let pr = dir.join("pr.json");
+        std::fs::write(bin.join("gh"), format!("#!/bin/sh\ncat '{}'\n", pr.display())).unwrap();
+        std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = app.display().to_string();
+        std::fs::write(config.join("projects.json"), json!([{ "path": path }]).to_string()).unwrap();
+        let role = |role: &str| json!([["PINNED_ROLE", role], ["PINNED_PROJECT", path]]);
+        let sessions = json!([{ "cwd": path, "session": "s1", "env": role("orchestrator") }, { "cwd": path, "session": "s2", "env": role("worker") }, { "cwd": path, "session": "s3", "env": [] }]);
+        std::fs::write(config.join("sessions.json"), sessions.to_string()).unwrap();
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let m = Machine::new(Launch { path_env: Some(path_env), ..launch() }, Some(config), None, |_| {});
+        let sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = sent.clone();
+        m.set_hub(Arc::new(move |call| {
+            // The machine's other calls, as the one that records its tabs, are not this test's.
+            let HubCall::Relay { request_id, to: global::RelayTo::PullRequest { tab, news } } = call else { return Err("not in this test".into()) };
+            assert_eq!(request_id, news.key(), "the request is sent under the news's own key");
+            seen.lock().unwrap().push((tab, request_id.clone()));
+            Ok(json!({ "key": request_id, "stored": true }))
+        }));
+        let tabs = m.restore_tabs();
+        let session = |s: &str| tabs.iter().find(|t| m.tab(t, |t| t.claude_session.as_deref() == Some(s)).unwrap()).unwrap().clone();
+        let (captain, worker, plain) = (session("s1"), session("s2"), session("s3"));
+
+        let url = "https://github.com/o/r/pull/41";
+        let read = |status: &str, conclusion: &str, comments: Value, reviews: Value| {
+            let view = json!({ "number": 41, "url": url, "state": "OPEN", "headRefOid": "abc1234def5678", "baseRefName": "main", "mergeable": "MERGEABLE",
+                "statusCheckRollup": [{ "name": "lint", "status": status, "conclusion": conclusion }], "comments": comments, "reviews": reviews });
+            std::fs::write(&pr, view.to_string()).unwrap();
+        };
+        read("IN_PROGRESS", "", json!([]), json!([]));
+        for tab in [&captain, &worker, &plain] {
+            assert_eq!(m.watch_pr(tab, Some(url), true), Ok(vec![url.to_owned()]));
+        }
+        let sent = || sent.lock().unwrap().clone();
+        m.read_watches();
+        assert_eq!(sent(), [], "running checks send nothing");
+
+        read("COMPLETED", "FAILURE", json!([]), json!([]));
+        m.read_watches();
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678";
+        assert_eq!(sent(), [(captain.clone(), failed.to_owned()), (worker.clone(), failed.to_owned())], "the Capitão and the worker each send it once, and the plain session does not");
+
+        m.read_watches();
+        assert_eq!(sent().len(), 2, "the same failure read again sends nothing new");
+
+        let comment = json!([{ "author": { "login": "hubot" }, "body": "Nice.", "createdAt": "2026-12-10T09:00:00Z" }]);
+        read("COMPLETED", "FAILURE", comment.clone(), json!([]));
+        m.read_watches();
+        assert_eq!(sent().len(), 2, "a comment sends nothing");
+
+        let review = json!([{ "author": { "login": "monalisa" }, "body": "Rename the flag.", "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-10T09:05:00Z" }]);
+        read("COMPLETED", "FAILURE", comment, review);
+        m.read_watches();
+        let reviewed = "review:https://github.com/o/r/pull/41:monalisa@2026-12-10T09:05:00Z";
+        assert_eq!(sent()[2..], [(captain.clone(), reviewed.to_owned()), (worker.clone(), reviewed.to_owned())], "a review sends one event each");
+        assert!(m.pr_watches.tabs.lock().unwrap()[&plain].iter().any(|w| !w.pending.is_empty()), "the plain session's own wake still waits for it");
         let _ = std::fs::remove_dir_all(dir);
     }
 

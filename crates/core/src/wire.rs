@@ -2457,6 +2457,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_wake_and_its_relay_round_trip_as_a_pull_request_kind() {
+        let url = "https://github.com/o/r/pull/41";
+        let news = global::PullRequestNews { url: url.into(), number: 41, happened: global::PullRequestHappened::ChecksFailed { head: "abc1234def".into(), checks: vec!["lint".into()] } };
+        let sent = json!({ "url": url, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def", "checks": ["lint"] } });
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:3:1".into(), key: news.key(), event: WakeEvent::PullRequest { news: news.clone() } },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:3:1", "key": "ci:https://github.com/o/r/pull/41:abc1234def", "event": { "kind": "pull_request", "news": sent } }),
+        );
+        round_trip(
+            MachineFrame::Call { id: 13, call: HubCall::Relay { request_id: news.key(), to: RelayTo::PullRequest { tab: "tab-1a-3".into(), news } } },
+            json!({ "type": "call", "id": 13, "call": { "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234def", "to": { "kind": "pull_request", "tab": "tab-1a-3", "news": sent } } }),
+        );
+        let reviewed = global::PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: "CHANGES_REQUESTED".into(), body: "Rename it.".into() };
+        round_trip(reviewed, json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:00:00Z", "state": "CHANGES_REQUESTED", "body": "Rename it." }));
+        let bare: global::PullRequestHappened = serde_json::from_value(json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:00:00Z" })).unwrap();
+        assert_eq!(bare, global::PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: String::new(), body: String::new() });
+    }
+
+    #[test]
     fn global_orchestrator_calls_keep_their_wire_shape() {
         round_trip(
             Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse), bypass: true },

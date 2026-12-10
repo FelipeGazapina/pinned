@@ -3935,6 +3935,104 @@
                   "text",
                   "due_at"
                 ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
               }
             ]
           },
@@ -11851,6 +11949,27 @@
                   "repo",
                   "text",
                   "sender"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -20495,6 +20614,102 @@
                   "text",
                   "due_at"
                 ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
+                ]
               }
             ]
           },
@@ -28210,6 +28425,27 @@
                   "kind",
                   "repo",
                   "text"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -40308,6 +40544,27 @@
                 ]
               },
               {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
+                ]
+              },
+              {
                 "description": "A permission, startup trust, or open question escalation routed between machines.",
                 "type": "object",
                 "properties": {
@@ -40460,6 +40717,87 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -53360,6 +53698,27 @@
                 ]
               },
               {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
+                ]
+              },
+              {
                 "description": "A permission, startup trust, or open question escalation routed between machines.",
                 "type": "object",
                 "properties": {
@@ -53509,6 +53868,85 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -100771,6 +101209,104 @@
                   "text",
                   "due_at"
                 ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
               }
             ]
           },
@@ -106995,6 +107531,102 @@
                   "title",
                   "text",
                   "due_at"
+                ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
                 ]
               }
             ]

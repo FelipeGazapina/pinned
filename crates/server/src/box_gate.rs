@@ -97,9 +97,9 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         // A decision model asked with the account's key, with no spend limit, on text a box may have read anywhere.
         HubCall::Classify { .. } => return Err("a box may not spend the account's Vercel AI Gateway key".into()),
         HubCall::ElevenlabsVoices | HubCall::Speak { .. } => return Err("a box may not spend the account's ElevenLabs key".into()),
-        // A Capitão's report on its own work, and a worker it hands to another box, which is held
-        // to this gate as this box is.
-        HubCall::Relay { to: RelayTo::Orchestrator { .. } | RelayTo::Escalation { .. }, .. } => return Ok(()),
+        // A Capitão's report on its own work, news of a pull request its Capitão or worker watches,
+        // and a worker it hands to another box, which is held to this gate as this box is.
+        HubCall::Relay { to: RelayTo::Orchestrator { .. } | RelayTo::PullRequest { .. } | RelayTo::Escalation { .. }, .. } => return Ok(()),
         HubCall::Delegate { request, .. } if request.target.boxed.is_some() => return Ok(()),
         // Writes: what the account's other machines load or run, and what its clients read.
         // The account's synced files, refused as the size limit is (`SYNC_REFUSAL`).
@@ -366,6 +366,13 @@ mod tests {
         }
         assert_eq!(box_may_act(BOX, &acted("update_bunny", serde_json::json!({ "zone": "media", "make_default": true })), true, false), settings);
         assert_eq!(box_may_act(BOX, &acted("disconnect_bunny", serde_json::json!({ "zone": "media" })), true, false), settings);
+    }
+
+    #[test]
+    fn a_box_may_send_the_news_of_a_pull_request_it_watches() {
+        let news = serde_json::json!({ "url": "https://github.com/o/r/pull/41", "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234", "checks": ["lint"] } });
+        let relay = call(serde_json::json!({ "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234", "to": { "kind": "pull_request", "tab": "tab-1", "news": news } }));
+        assert_eq!(box_may_send(&relay), Ok(()));
     }
 
     #[test]

@@ -96,6 +96,20 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
             };
             serde_json::to_value(handoff).map_err(|e| e.to_string())
         }
+        // Its key is the news's own, whatever `request_id` says, so every machine's copy is stored once.
+        RelayTo::PullRequest { tab, news } => {
+            let Source::Machine(from) = from else { return Err("only a machine tells the global orchestrator of a pull request it watches".into()) };
+            let name = account.name_of(from).ok_or_else(|| format!("machine {from} is offline"))?;
+            let seat = account.tab(from, &tab).is_some_and(|t| matches!(t.role, Some(Role::Orchestrator | Role::Worker)));
+            if !seat {
+                return Err(format!("tab {tab} on {name} is neither a Capitão nor a worker, so the pull requests it watches don't wake the global orchestrator"));
+            }
+            let key = news.key();
+            let body = serde_json::to_value(WakeEvent::PullRequest { news }).map_err(|e| e.to_string())?;
+            let stored = hub.db.put_orchestrator_event(account.id, &key, "pull_request", &body).await?;
+            tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), account.clone()));
+            Ok(json!({ "key": key, "stored": stored }))
+        }
         RelayTo::Escalation { mut escalation } => {
             let from = match from {
                 Source::Machine(from) => from.to_owned(),
