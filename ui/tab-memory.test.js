@@ -68,7 +68,7 @@ function terminals({ gui = true, drawer = "closed" } = {}) {
     } },
   };
   sandbox.Terminal.prototype = {};
-  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } } }) });
+  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } }, getElementById: () => ({}) }) });
   Object.defineProperty(sandbox, "tabs", { get: () => state.tabs });
   Object.defineProperty(sandbox, "active", { get: () => state.active });
   vm.createContext(sandbox);
@@ -252,6 +252,52 @@ test("a stopped tab gets no resize, and gets this screen's size once it runs", a
   a.view = { ...a.view, running: true };
   await show(a);
   assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+/** gui-composer.js's drawer, open on the thread's terminal split beside a shell, over main.js's
+ * refit, on a screen where the thread's terminal fits `screen`. */
+async function splitDrawer(screen) {
+  const made = terminals({ gui: true, drawer: "open" });
+  const a = made.tab("a");
+  made.state.active = a;
+  const place = () => ({ hidden: false, style: {}, classList: { remove() {}, toggle() {} } });
+  Object.assign(a.el, place());
+  a.fit = { proposeDimensions: () => ({ ...screen }), fit: () => a.term.resize(screen.cols, screen.rows) };
+  const shell = { id: "s", tab: a, el: place(), term: fakeTerm() };
+  shell.fit = { fit: () => shell.term.resize(screen.cols, screen.rows) };
+  const group = { vertical: false, members: [null, shell] };
+  shell.group = group;
+  const thread = { drawerShell: null, claudeGroup: group };
+  made.sandbox.callOn = (_, call) => (made.calls.push(`${call.cmd} ${call.tab} ${call.cols}x${call.rows}`), Promise.resolve());
+  Object.assign(made.sandbox, { scriptShells: [shell], threadOf: () => thread, narrow: () => false, drawerTabs: {}, setPressed() {}, setHtml() {}, icon: () => "", accountIcon() {}, accountOf() {}, agentOf: () => "Claude", esc: String });
+  vm.runInContext(slice(source("gui-composer.js"), "function renderDrawer()", 'drawerTabs.addEventListener("click"'), made.sandbox);
+  await a.attached;
+  return { ...made, a, shell, resizes: () => made.calls.filter((call) => call.startsWith("resize_pty")) };
+}
+
+test("a tab list that says another device resized the thread's terminal sends its machine no resize while the drawer shows it split", async () => {
+  const { sandbox, a, resizes } = await splitDrawer({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  const before = resizes();
+  a.view = { ...a.view, pty_size: { cols: 140, rows: 45 } };
+  sandbox.renderDrawer();
+  a.view = { ...a.view, pty_size: { cols: 90, rows: 20 } };
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes(), before, "each render of a tab list leaves both terminals' sizes alone");
+});
+
+test("a split drawer that this screen's resize gives the thread's terminal another size sends that size, once", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, resizes } = await splitDrawer(screen);
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  const before = resizes().length;
+  Object.assign(screen, { cols: 60, rows: 30 });
+  sandbox.renderDrawer();
+  a.view = { ...a.view, pty_size: { cols: 60, rows: 30 } };
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes().slice(before), ["resize_pty a 60x30", "resize_pty s 60x30"]);
 });
 
 test("a paste into a terminal without elements is sent as xterm sends it", () => {
