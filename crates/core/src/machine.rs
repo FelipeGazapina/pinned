@@ -88,6 +88,9 @@ enum Judging {
 }
 /// How long input for a session waits for a start under way to give it a process.
 const START_WAIT: Duration = Duration::from_secs(5);
+/// How long `quit` waits, in all, for the threads ending closed tabs, so a hung git or ps never
+/// holds the app open.
+const CLOSES_WAIT: Duration = Duration::from_secs(10);
 /// A session that may sleep does so this long after it started, after its last turn, and after
 /// a client last showed its tab.
 const REST_AFTER: Duration = Duration::from_secs(2 * 60);
@@ -1667,8 +1670,8 @@ pub struct Machine {
     /// Held from a read of the tabs until it is sent, so the hub never hears an older read after a
     /// newer one, as a session's bypass from before Shift+Tab took it away.
     tabs_sent: Mutex<()>,
-    /// The threads ending what closed tabs held, which `quit` waits for.
-    closing: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The threads ending what closed tabs held, by tab, which `quit` waits for.
+    closing: Mutex<Vec<(TabId, std::thread::JoinHandle<()>)>>,
     me: Weak<Machine>,
     gate: Mutex<Gate>,
     sync_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -4048,28 +4051,35 @@ impl Machine {
     /// seconds. `quit` waits for that thread.
     pub fn close_tab_soon(&self, tab: &str) -> bool {
         let (last, closed) = self.forget_tab(tab);
-        self.join_closing(false);
+        self.join_closing(Duration::ZERO);
         let machine = self.arc();
         match std::thread::Builder::new().name("close-tab".into()).spawn(move || machine.end_closed(closed)) {
-            Ok(ending) => self.closing.lock().unwrap().push(ending),
+            Ok(ending) => self.closing.lock().unwrap().push((tab.to_owned(), ending)),
             Err(e) => eprintln!("pinned: could not end what the closed tab {tab} held: {e}"),
         }
         last
     }
 
-    /// Waits for the threads `close_tab_soon` started, or with `wait` false collects only the
-    /// ones that ended, and logs one that panicked.
-    fn join_closing(&self, wait: bool) {
-        let ended: Vec<_> = {
-            let mut closing = self.closing.lock().unwrap();
-            let (ended, running) = std::mem::take(&mut *closing).into_iter().partition(|ending| wait || ending.is_finished());
-            *closing = running;
-            ended
-        };
-        for ending in ended {
-            if ending.join().is_err() {
-                eprintln!("pinned: the thread ending a closed tab panicked, so its delegates or worktrees may be left");
+    /// Joins the threads `close_tab_soon` started as they end, for up to `wait`, and logs one that
+    /// panicked. Answers the tabs whose close still runs.
+    fn join_closing(&self, wait: Duration) -> Vec<TabId> {
+        let until = Instant::now() + wait;
+        loop {
+            let (ended, running): (Vec<_>, Vec<TabId>) = {
+                let mut closing = self.closing.lock().unwrap();
+                let (ended, running): (Vec<_>, Vec<_>) = std::mem::take(&mut *closing).into_iter().partition(|(_, ending)| ending.is_finished());
+                *closing = running;
+                (ended, closing.iter().map(|(tab, _)| tab.clone()).collect())
+            };
+            for (tab, ending) in ended {
+                if ending.join().is_err() {
+                    eprintln!("pinned: the thread ending the closed tab {tab} panicked, so its delegates or worktrees may be left");
+                }
             }
+            if running.is_empty() || Instant::now() >= until {
+                return running;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -7729,7 +7739,10 @@ impl Machine {
         }
         // A closed tab is out of `tabs`: only its own thread cancels its delegates, which the next
         // launch would otherwise resume, and drops its worktrees.
-        self.join_closing(true);
+        let running = self.join_closing(CLOSES_WAIT);
+        if !running.is_empty() {
+            eprintln!("pinned: quitting while the closes of {} still run, so their delegates or worktrees may be left", running.join(", "));
+        }
         self.stamp_parent_sessions();
         self.delegates.stop_for_restart(self.launch.path_env.as_deref());
         self.delegates.kill_remembered();
@@ -13001,7 +13014,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_closed_tab_is_gone_at_once_and_its_worktree_goes_after() {
         let dir = temp("close-soon");
-        let (m, repo) = slow_git_repo(&dir);
+        let (m, repo) = slow_git_repo(&dir, 1);
         let made_tab = |m: &Machine| {
             let made = branches::new_worktree(&repo, None).unwrap();
             let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
@@ -13029,9 +13042,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A repository with one commit, and a machine whose git sleeps a second before each run.
+    /// A repository with one commit, and a machine whose git sleeps `secs` seconds before each run.
     #[cfg(unix)]
-    fn slow_git_repo(dir: &Path) -> (Arc<Machine>, PathBuf) {
+    fn slow_git_repo(dir: &Path, secs: u64) -> (Arc<Machine>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -13040,7 +13053,7 @@ pub(crate) mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let real_path = std::env::var("PATH").unwrap();
-        std::fs::write(bin.join("git"), format!("#!/bin/sh\nsleep 1\nPATH='{real_path}' exec git \"$@\"\n")).unwrap();
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\nsleep {secs}\nPATH='{real_path}' exec git \"$@\"\n")).unwrap();
         std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let m = Machine::new(Launch { path_env: Some(format!("{}:{real_path}", bin.display())), ..launch() }, None, Some("/repo".into()), |_| {});
         (m, repo)
@@ -13050,7 +13063,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_closed_tab_s_session_ends_before_its_delegates_worktrees_go() {
         let dir = temp("close-session-first");
-        let (m, repo) = slow_git_repo(&dir);
+        let (m, repo) = slow_git_repo(&dir, 1);
         let account = Account::builtin(Provider::Claude);
         let tab = m.add_tab(std::fs::canonicalize(&repo).unwrap(), account.clone(), vec![], vec![], false, None);
         m.spawn(&tab, sh("sleep 60"), pty::size(80, 24)).unwrap();
@@ -13083,7 +13096,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_closed_tab_s_session_is_gone_when_the_close_answers() {
         let dir = temp("close-ends-session");
-        let (m, repo) = slow_git_repo(&dir);
+        let (m, repo) = slow_git_repo(&dir, 1);
         let made = branches::new_worktree(&repo, None).unwrap();
         let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
         m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
@@ -13104,7 +13117,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn quit_waits_for_a_closed_tab_s_worktree_to_go() {
         let dir = temp("quit-after-close");
-        let (m, repo) = slow_git_repo(&dir);
+        let (m, repo) = slow_git_repo(&dir, 1);
         let made = branches::new_worktree(&repo, None).unwrap();
         let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
         m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
@@ -13112,6 +13125,27 @@ pub(crate) mod tests {
         assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
         m.quit();
         assert!(!made.exists(), "quit returned before the closed tab's worktree was removed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quit_goes_on_when_a_closed_tab_s_git_hangs() {
+        let dir = temp("quit-hung-close");
+        let (m, repo) = slow_git_repo(&dir, 60);
+        let made = branches::new_worktree(&repo, None).unwrap();
+        let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
+        assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
+
+        let (quit, quitted) = std::sync::mpsc::channel();
+        let quitting = m.clone();
+        std::thread::spawn(move || {
+            quitting.quit();
+            let _ = quit.send(());
+        });
+        assert_eq!(quitted.recv_timeout(CLOSES_WAIT + Duration::from_secs(5)), Ok(()), "quit waited on the hung close");
+        assert!(made.exists(), "the close finished, so the wait was never bounded");
         let _ = std::fs::remove_dir_all(dir);
     }
 
