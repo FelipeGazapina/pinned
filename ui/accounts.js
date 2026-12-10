@@ -61,7 +61,7 @@ async function loadAccountList() {
   const { machine } = accountsUi;
   const list = document.getElementById("account-list");
   if (!machine) return (list.innerHTML = `<p class="empty">No machine is online.</p>`);
-  list.innerHTML = `<p class="hint">Asking each account's CLI who is signed in…</p>`;
+  list.innerHTML = `<p class="hint">Loading the accounts…</p>`;
   try {
     await accountsOf(machine, true);
   } catch (e) {
@@ -71,6 +71,12 @@ async function loadAccountList() {
   const kept = accountsUi.tokenKept;
   if (kept && (machines.get(machine).accounts ?? []).some((a) => a.id === kept.id)) accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
   if (page === "accounts") drawAccountList();
+}
+
+/** An account's CLI on `machine` answered who is signed in otherwise than the list showed: list
+ * again, and redraw the page while it shows that machine. */
+function accountsChanged(machine) {
+  accountsOf(machine, true).then(() => accountsUi.machine === machine && page === "accounts" && drawAccountList(), console.warn);
 }
 
 function drawAccountList() {

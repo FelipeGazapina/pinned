@@ -19,6 +19,9 @@ pub const DEFAULT: &str = "claude";
 pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// How long the 20 s machine report trusts a status the CLI gave, before it asks again.
 pub const STATUS_FRESH: Duration = Duration::from_secs(300);
+/// How long the Accounts list trusts a status before it asks again, off the list. A sign-in made
+/// outside pinned shows soon after the page opens: the answer comes as `AccountsChanged`.
+pub(crate) const LIST_FRESH: Duration = Duration::from_secs(10);
 const FILE: &str = "accounts.json";
 /// The providers whose built-in account the user removed from this machine.
 const REMOVED_FILE: &str = "removed-accounts.json";
@@ -262,13 +265,15 @@ impl StatusCache {
 
     /// Keeps the answer of the refresh `ticket`, unless `id` was forgotten while it asked. A refresh
     /// the CLI gave no answer leaves what was kept as old as it was, so the next refresh asks again.
-    pub fn finish(&self, id: &str, ticket: u64, status: Option<Status>) {
+    /// Answers whether the answer differs from the one kept before it.
+    pub fn finish(&self, id: &str, ticket: u64, status: Option<Status>) -> bool {
         let mut known = self.known.lock().unwrap();
-        let Some(entry) = known.get_mut(id).filter(|entry| entry.asking == Some(ticket)) else { return };
+        let Some(entry) = known.get_mut(id).filter(|entry| entry.asking == Some(ticket)) else { return false };
         entry.asking = None;
-        if let Some(status) = status {
-            entry.seen = Some((Instant::now(), status));
-        }
+        let Some(status) = status else { return false };
+        let changed = entry.seen.as_ref().is_some_and(|(_, kept)| *kept != status);
+        entry.seen = Some((Instant::now(), status));
+        changed
     }
 
     /// Makes the status kept for `id` `by` older, as if it had been asked that much earlier.
@@ -931,17 +936,20 @@ echo "✓ Logged in as ana@acme.dev""#);
     }
 
     #[test]
-    fn a_refresh_keeps_only_an_answer() {
+    fn a_refresh_keeps_only_an_answer_and_says_whether_it_changed_what_was_kept() {
         let cache = StatusCache::default();
         let signed_in = Status { signed_in: true, ..Status::default() };
         let ticket = cache.claim("work", STATUS_FRESH).unwrap();
-        cache.finish("work", ticket, Some(Status::default()));
+        assert!(!cache.finish("work", ticket, Some(Status::default())), "a first answer changes nothing shown");
         cache.age("work", STATUS_FRESH);
         let ticket = cache.claim("work", STATUS_FRESH).expect("a status five minutes old is asked again");
-        cache.finish("work", ticket, None);
+        assert!(!cache.finish("work", ticket, None));
         assert_eq!(cache.get("work"), Some(Status::default()), "no answer keeps the one before");
         let ticket = cache.claim("work", STATUS_FRESH).expect("no answer is asked again at once");
-        cache.finish("work", ticket, Some(signed_in.clone()));
+        assert!(!cache.finish("work", ticket, Some(Status::default())), "the same answer");
+        cache.age("work", STATUS_FRESH);
+        let ticket = cache.claim("work", STATUS_FRESH).unwrap();
+        assert!(cache.finish("work", ticket, Some(signed_in.clone())), "another answer");
         assert_eq!((cache.get("work"), cache.claim("work", STATUS_FRESH)), (Some(signed_in), None));
     }
 
