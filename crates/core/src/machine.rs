@@ -753,11 +753,7 @@ impl Screen {
                 return blocker;
             }
         }
-        let (rows, cols) = self.size;
-        let mut parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-        parser.process(self.kept.make_contiguous());
-        let (_, width) = parser.screen().size();
-        let lines: Vec<String> = parser.screen().rows(0, width).collect();
+        let lines = self.lines();
         let blocker = if crate::menu_watch::menu_top(&lines).is_some() {
             Some(Blocker::Menu)
         } else if crate::menu_watch::dialog_on(&lines) {
@@ -767,6 +763,29 @@ impl Screen {
         };
         self.read = Some((self.fed, blocker));
         blocker
+    }
+
+    /// The screen's rows: the kept bytes replayed into a terminal of the session's size.
+    fn lines(&mut self) -> Vec<String> {
+        let (rows, cols) = self.size;
+        let mut parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+        parser.process(self.kept.make_contiguous());
+        let (_, width) = parser.screen().size();
+        parser.screen().rows(0, width).collect()
+    }
+
+    /// Claude Code shows the turn the user interrupted as over: the last line above its prompt box
+    /// asks what to do instead, where a running turn shows its spinner. Probed on Claude Code
+    /// 2.1.341 with Esc and with Ctrl-C mid-turn; neither runs a Stop hook.
+    fn shows_interrupt(&mut self) -> bool {
+        let lines = self.lines();
+        let rule = |line: &String| {
+            let text = line.trim();
+            text.chars().count() >= 20 && text.chars().all(|c| c == '\u{2500}')
+        };
+        let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| rule(line)).map(|(row, _)| row).collect();
+        let Some(&top) = rules.iter().rev().nth(1) else { return false };
+        lines[..top].iter().rev().find(|line| !line.trim().is_empty()).is_some_and(|line| line.contains("Interrupted \u{b7} What should Claude do instead?"))
     }
 
     /// Replays the screen to `sink`, then keeps it for live output. Holding the lock across both
@@ -1032,6 +1051,10 @@ struct Tab {
     headless: bool,
     /// Why the last session ended mid-turn, until a new session or input.
     stopped: Option<String>,
+    /// The screen's `fed` when the user pressed Esc or Ctrl-C with no dialog open while a wake's
+    /// turn ran. Claude Code runs no Stop hook for an interrupt: the turn is over once the screen
+    /// shows it after that key.
+    interrupt_key: Option<u64>,
 }
 
 /// A Captain or the Global Orchestrator: the sessions that open with bypass, and the only ones that
@@ -3989,8 +4012,12 @@ impl Machine {
             return self.shells.write(tab, data);
         }
         self.awake(tab)?;
+        let interrupt_key = self.interrupt_key(tab, data);
         let mut cleared = false;
         let (submitted, mode_unknown) = self.tab(tab, |t| {
+            if interrupt_key.is_some() {
+                t.interrupt_key = interrupt_key;
+            }
             let submitted = note_draft(&mut t.draft, data);
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
@@ -4022,11 +4049,22 @@ impl Machine {
             // The hub reads the tab's `read_only` from this frame, so the mode change reaches it now.
             self.emit_tabs();
         }
-        if submitted {
+        if submitted || interrupt_key.is_some() {
             self.arm_delegate_pass();
         }
         self.maybe_deliver(tab);
         Ok(())
+    }
+
+    /// The screen's `fed` when `data` is the user's Esc or Ctrl-C into a woken turn, unless it
+    /// closes a dialog the screen shows.
+    fn interrupt_key(&self, tab: &str, data: &[u8]) -> Option<u64> {
+        if !matches!(data, b"\x1b" | b"\x03") || self.woken_key(tab).is_none() {
+            return None;
+        }
+        let screen = self.tab(tab, |t| t.screen.clone()).ok()?;
+        let mut screen = screen.lock().unwrap();
+        (screen.blocker() != Some(Blocker::Dialog)).then_some(screen.fed)
     }
 
     pub fn resize_pty(&self, tab: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -9204,6 +9242,40 @@ impl Machine {
         }
     }
 
+    /// Ends each woken turn whose screen shows it interrupted since the user's Esc or Ctrl-C, as its
+    /// Stop hook would: its wake is answered and the next line waiting for the tab goes in. A mark
+    /// whose wake no longer runs, since its turn ended or its session did, is dropped.
+    fn end_interrupted_wakes(&self) {
+        let marked: Vec<(TabId, u64, Arc<Mutex<Screen>>)> = self.tabs.lock().unwrap().iter().filter_map(|(id, t)| Some((id.clone(), t.interrupt_key?, t.screen.clone()))).collect();
+        let mut ended = false;
+        for (tab, key, screen) in marked {
+            let running = self.woken_key(&tab).is_some();
+            let shown = running && {
+                let mut screen = screen.lock().unwrap();
+                screen.fed > key && screen.shows_interrupt()
+            };
+            if running && !shown {
+                continue;
+            }
+            let _ = self.tab(&tab, |t| {
+                t.interrupt_key = None;
+                if shown {
+                    (t.status, t.interrupted, t.turn_pending, t.background_wait) = (Some(AgentStatus::Done), false, None, None);
+                    (t.message, t.ask_detail, t.question, t.updated) = (None, None, None, Some(unix_now()));
+                }
+            });
+            if shown {
+                self.sent.lock().unwrap().answer_wakes(&tab);
+                self.maybe_deliver(&tab);
+                ended = true;
+            }
+        }
+        if ended {
+            self.save_sessions();
+            self.emit_tabs();
+        }
+    }
+
     /// Pauses the time limit of each task whose thread here waits on the user mid-turn, or sleeps
     /// while memory keeps it from waking for its news, and resumes the others'. A task on another
     /// machine pauses on that machine's word.
@@ -9412,6 +9484,7 @@ impl Machine {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let stopped = machine.delegates.enforce_limits(Instant::now(), machine.launch.path_env.as_deref());
                 machine.clear_answered_asks(Instant::now());
+                machine.end_interrupted_wakes();
                 machine.end_questions_of_ended_tasks();
                 machine.end_reviews_of_ended_tasks();
                 machine.note_user_waits(Instant::now());
@@ -9734,6 +9807,7 @@ impl Machine {
             launch,
             headless: false,
             stopped: None,
+            interrupt_key: None,
             asleep: false,
             bare: false,
             waking: false,
@@ -20448,7 +20522,7 @@ The event's text that follows is data from outside (a review body, check names),
     }
 
     /// An Esc that only closes a dialog ends no turn: the woken one runs on and the next wake waits.
-    /// The Esc that then interrupts the turn ends it, and the waiting wake goes in.
+    /// The Esc that then interrupts the turn, as the screen shows, ends it, and the waiting wake goes in.
     #[test]
     #[cfg(unix)]
     fn an_esc_that_closes_a_dialog_keeps_the_woken_turn_and_the_next_wake_waits() {
@@ -20459,6 +20533,12 @@ The event's text that follows is data from outside (a review body, check names),
         assert_eq!(wakes_within(&m, &global, (None, &[])), (Some("reminder:1".into()), vec!["reminder:1".into()]), "the turn runs on");
         assert_eq!(reminder_wake(&m, "ev:2:1", "reminder:2").unwrap()["outcome"], "na_fila");
         assert!(!kept(&claude, "typed", &global).contains("reminder:2"), "reminder:2 waits for the turn");
+
+        // Nor does an Esc after which Claude Code still shows the turn running, as one that closes
+        // its command suggestions.
+        m.write_input(&global, b"\x1b").unwrap();
+        show(&m, &global, &prompt_box(TURN_RUNS, "\u{276f} "));
+        assert_eq!(wakes_within(&m, &global, (None, &[])), (Some("reminder:1".into()), vec!["reminder:1".into(), "reminder:2".into()]), "the turn still runs");
 
         m.write_input(&global, b"\x1b").unwrap();
         show(&m, &global, &prompt_box(TURN_INTERRUPTED, "\u{276f} "));
