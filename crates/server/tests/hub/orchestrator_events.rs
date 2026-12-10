@@ -211,6 +211,20 @@ fn recording_node(dir: &Path, creds: Credentials) -> Node {
     Node { machine, link: Some(link) }
 }
 
+/// `recording_node`, whose claude also keeps what is typed into it, in `claude.<tab>.in`.
+fn recording_node_keeping_input(dir: &Path, creds: Credentials) -> Node {
+    let machine = launched(dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nstty raw -echo\nexec tee -a \"$0.$PINNED_TAB.in\"\n").unwrap();
+    machine.listen(|_| Err("not in this test".into())).unwrap();
+    let link = link::spawn(creds, machine.clone(), "0.0.0-test");
+    Node { machine, link: Some(link) }
+}
+
+/// What is typed into the session of `tab`.
+fn typed_into(dir: &Path, tab: &str) -> String {
+    std::fs::read_to_string(dir.join(format!("claude.{tab}.in"))).unwrap_or_default()
+}
+
 #[test]
 fn an_event_waits_for_the_host_and_is_typed_once_when_it_connects() {
     let hub = TestHub::start("orch_wake");
@@ -609,12 +623,17 @@ fn a_rerun_that_fails_again_wakes_the_orchestrator_again() {
     assert_eq!(vps.ask(failed("https://ci/run/2")), Ok(json!({ "key": again, "stored": false })), "the same run read again is stored once");
     assert_eq!(events_kept(&hub.runtime, &url, ann), 2, "one row per run");
 
-    let node = recording_node(&dir, creds.clone());
+    let node = recording_node_keeping_input(&dir, creds.clone());
     let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
     wait_for("the first failure delivered", || delivered().len() == 1);
     let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
     let line = "[pinned] PR #41 (https://github.com/o/r/pull/41): checks failed on abc1234: lint";
-    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == line).count();
+    // The first is its session's first prompt, an argument of the launch; the second is typed into the running session.
+    let typed = || {
+        let as_prompt = launches(&dir, &global.id).lines().filter(|l| *l == line).count();
+        let as_typed = typed_into(&dir, &global.id).matches(line).count();
+        as_prompt + as_typed
+    };
     wait_for("the Orchestrator started on the first failure", || typed() == 1);
     hub.runtime.block_on(pass(hub.hub())).unwrap();
     std::thread::sleep(Duration::from_millis(500));
