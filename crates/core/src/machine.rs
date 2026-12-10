@@ -25462,13 +25462,18 @@ Review each worker's diff before you accept its work.";
             assert_eq!(m.watch_pr(tab, Some(url), true), Ok(vec![url.to_owned()]));
         }
         let sent = || sent.lock().unwrap().clone();
+        // The tabs are read in no fixed order, so each read's sends are compared sorted.
+        let sorted = |mut sends: Vec<(String, String)>| {
+            sends.sort();
+            sends
+        };
         m.read_watches();
         assert_eq!(sent(), [], "running checks send nothing");
 
         read("COMPLETED", "FAILURE", json!([]), json!([]));
         m.read_watches();
-        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678";
-        assert_eq!(sent(), [(captain.clone(), failed.to_owned()), (worker.clone(), failed.to_owned())], "the Capitão and the worker each send it once, and the plain session does not");
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@";
+        assert_eq!(sorted(sent()), sorted(vec![(captain.clone(), failed.to_owned()), (worker.clone(), failed.to_owned())]), "the Capitão and the worker each send it once, and the plain session does not");
 
         m.read_watches();
         assert_eq!(sent().len(), 2, "the same failure read again sends nothing new");
@@ -25479,10 +25484,22 @@ Review each worker's diff before you accept its work.";
         assert_eq!(sent().len(), 2, "a comment sends nothing");
 
         let review = json!([{ "author": { "login": "monalisa" }, "body": "Rename the flag.", "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-10T09:05:00Z" }]);
-        read("COMPLETED", "FAILURE", comment, review);
+        read("COMPLETED", "FAILURE", comment.clone(), review.clone());
         m.read_watches();
         let reviewed = "review:https://github.com/o/r/pull/41:monalisa@2026-12-10T09:05:00Z";
-        assert_eq!(sent()[2..], [(captain.clone(), reviewed.to_owned()), (worker.clone(), reviewed.to_owned())], "a review sends one event each");
+        assert_eq!(sorted(sent()[2..4].to_vec()), sorted(vec![(captain.clone(), reviewed.to_owned()), (worker.clone(), reviewed.to_owned())]), "a review sends one event each");
+
+        // The re-run passes, then fails again on the same commit under a new link: that failure is sent again.
+        read("COMPLETED", "SUCCESS", comment.clone(), review.clone());
+        m.read_watches();
+        let again = json!({ "number": 41, "url": url, "state": "OPEN", "headRefOid": "abc1234def5678", "baseRefName": "main", "mergeable": "MERGEABLE",
+            "statusCheckRollup": [{ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/run/2" }], "comments": comment, "reviews": review });
+        std::fs::write(&pr, again.to_string()).unwrap();
+        m.read_watches();
+        let rerun = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/2";
+        assert_eq!(sorted(sent()[4..].to_vec()), sorted(vec![(captain.clone(), rerun.to_owned()), (worker.clone(), rerun.to_owned())]), "a re-run that fails again on the same commit is sent again, once each");
+        m.read_watches();
+        assert_eq!(sent().len(), 6, "the same failure read again sends nothing");
         assert!(m.pr_watches.tabs.lock().unwrap()[&plain].iter().any(|w| !w.pending.is_empty()), "the plain session's own wake still waits for it");
         let _ = std::fs::remove_dir_all(dir);
     }

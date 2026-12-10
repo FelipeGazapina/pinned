@@ -16,8 +16,8 @@ pub struct Snapshot {
     pub open: bool,
     pub head: String,
     pub base: String,
-    /// Each check by name, `None` while it runs, else whether it failed, with its link.
-    pub checks: Vec<(String, Option<bool>, Option<String>)>,
+    /// Each check by name, `None` while it runs, else whether it failed, with its link and its run.
+    pub checks: Vec<(String, Option<bool>, Option<String>, String)>,
     /// Comments and reviews, by who and when, with what they said.
     pub remarks: Vec<Remark>,
     pub conflicting: bool,
@@ -36,7 +36,8 @@ pub struct Remark {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
-    ChecksFailed(Vec<(String, Option<String>)>),
+    /// Each newly failed check by name, with its link and its run.
+    ChecksFailed(Vec<(String, Option<String>, String)>),
     ChecksPassed(usize),
     Remarks(Vec<Remark>),
     Conflicting,
@@ -58,7 +59,9 @@ pub fn snapshot(view: &Value) -> Snapshot {
             let conclusion = c["conclusion"].as_str().or(c["state"].as_str()).unwrap_or_default().to_ascii_uppercase();
             let done = c["status"].as_str().map_or(!matches!(conclusion.as_str(), "PENDING" | "EXPECTED" | ""), |st| st == "COMPLETED");
             let link = c["detailsUrl"].as_str().or(c["targetUrl"].as_str()).map(str::to_owned);
-            (name, done.then(|| FAILED.contains(&conclusion.as_str())), link)
+            // The run tells a re-run that fails again on the same commit from the failure before it.
+            let run = ["detailsUrl", "targetUrl", "completedAt", "startedAt", "createdAt"].iter().find_map(|key| c[*key].as_str().filter(|at| !at.is_empty())).unwrap_or_default().to_owned();
+            (name, done.then(|| FAILED.contains(&conclusion.as_str())), link, run)
         })
         .collect();
     let remark = |r: &Value, at: &str, review: Option<String>| {
@@ -85,7 +88,7 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
     let mut out = vec![];
     let same_head = before.head == now.head;
     let failed_before: BTreeSet<&str> = before.checks.iter().filter(|c| same_head && c.1 == Some(true)).map(|c| c.0.as_str()).collect();
-    let failed: Vec<(String, Option<String>)> = now.checks.iter().filter(|c| c.1 == Some(true) && !failed_before.contains(c.0.as_str())).map(|c| (c.0.clone(), c.2.clone())).collect();
+    let failed: Vec<(String, Option<String>, String)> = now.checks.iter().filter(|c| c.1 == Some(true) && !failed_before.contains(c.0.as_str())).map(|c| (c.0.clone(), c.2.clone(), c.3.clone())).collect();
     if !failed.is_empty() {
         out.push(Change::ChecksFailed(failed));
     }
@@ -110,7 +113,7 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
 /// conflict do not.
 pub fn orchestrator_news(now: &Snapshot, changes: &[Change]) -> Vec<PullRequestNews> {
     let happened = changes.iter().flat_map(|change| match change {
-        Change::ChecksFailed(failed) => vec![PullRequestHappened::ChecksFailed { head: now.head.clone(), checks: failed.iter().map(|(name, _)| name.clone()).collect() }],
+        Change::ChecksFailed(failed) => vec![PullRequestHappened::ChecksFailed { head: now.head.clone(), checks: failed.iter().map(|(name, _, _)| name.clone()).collect(), runs: failed.iter().map(|(_, _, run)| run.clone()).collect() }],
         Change::Remarks(remarks) => remarks
             .iter()
             .filter_map(|r| Some(PullRequestHappened::Reviewed { author: r.author.clone(), submitted_at: r.at.clone(), state: r.review.clone()?, body: r.said.clone() }))
@@ -140,7 +143,7 @@ pub fn message(now: &Snapshot, changes: &[Change]) -> String {
         match change {
             Change::ChecksFailed(failed) => {
                 lines.push(format!("- Checks failed{commit}:"));
-                listed(&mut lines, failed.iter().map(|(name, link)| format!("  - {}{}", crate::pinned_lines::flat(name, crate::pinned_lines::FIELD_CHARS), link.as_ref().map(|l| format!(" {}", crate::pinned_lines::flat(l, 500))).unwrap_or_default())).collect());
+                listed(&mut lines, failed.iter().map(|(name, link, _)| format!("  - {}{}", crate::pinned_lines::flat(name, crate::pinned_lines::FIELD_CHARS), link.as_ref().map(|l| format!(" {}", crate::pinned_lines::flat(l, 500))).unwrap_or_default())).collect());
             }
             Change::ChecksPassed(n) => lines.push(format!("- All {n} {} passed{commit}.", if *n == 1 { "check" } else { "checks" })),
             Change::Remarks(remarks) => {

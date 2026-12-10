@@ -3980,7 +3980,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -3991,6 +3991,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -20659,7 +20665,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -20670,6 +20676,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -40744,7 +40756,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -40755,6 +40767,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -53895,7 +53913,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -53906,6 +53924,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -101254,7 +101278,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -101265,6 +101289,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -107577,7 +107607,7 @@
           "PullRequestHappened": {
             "oneOf": [
               {
-                "description": "The checks named in `checks` failed on the commit `head`.",
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -107588,6 +107618,12 @@
                     "type": "string"
                   },
                   "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
                     "type": "array",
                     "items": {
                       "type": "string"

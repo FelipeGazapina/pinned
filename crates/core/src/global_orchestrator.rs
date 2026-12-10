@@ -569,8 +569,15 @@ pub struct PullRequestNews {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PullRequestHappened {
-    /// The checks named in `checks` failed on the commit `head`.
-    ChecksFailed { head: String, checks: Vec<String> },
+    /// The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its
+    /// link or its time, so a re-run that fails again on the same commit is a failure of its own. Empty
+    /// for a news that does not tell the runs apart.
+    ChecksFailed {
+        head: String,
+        checks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<String>,
+    },
     /// `author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as
     /// `CHANGES_REQUESTED`, and empty for a review with only a body.
     Reviewed {
@@ -585,10 +592,15 @@ pub enum PullRequestHappened {
 
 impl PullRequestNews {
     /// What the hub stores it under: each tab and machine that watches the pull request sends the
-    /// same fact under the same key, so it is stored once.
+    /// same fact under the same key, so it is stored once. A failure is told by its checks' names and
+    /// runs, sorted, so the order the checks came in does not change it.
     pub fn key(&self) -> String {
         match &self.happened {
-            PullRequestHappened::ChecksFailed { head, .. } => format!("ci:{}:{head}", self.url),
+            PullRequestHappened::ChecksFailed { head, checks, runs } => {
+                let mut parts: Vec<String> = checks.iter().enumerate().map(|(i, name)| runs.get(i).map_or_else(|| name.clone(), |run| format!("{name}@{run}"))).collect();
+                parts.sort();
+                format!("ci:{}:{head}:{}", self.url, parts.join(","))
+            }
             PullRequestHappened::Reviewed { author, submitted_at, .. } => format!("review:{}:{author}@{submitted_at}", self.url),
         }
     }
@@ -598,7 +610,7 @@ impl PullRequestNews {
         use crate::pinned_lines::{author, field, flat, FIELD_CHARS};
         let pr = format!("[pinned] PR #{} ({})", self.number, flat(&self.url, FIELD_CHARS));
         match &self.happened {
-            PullRequestHappened::ChecksFailed { head, checks } => {
+            PullRequestHappened::ChecksFailed { head, checks, .. } => {
                 let head: String = flat(head, FIELD_CHARS).chars().take(7).collect();
                 let on = if head.is_empty() { String::new() } else { format!(" on {head}") };
                 let names: Vec<String> = checks.iter().map(|name| flat(name, FIELD_CHARS)).collect();
@@ -1940,7 +1952,7 @@ mod tests {
     fn a_pull_request_wake_reads_as_one_line_that_forges_no_header() {
         let url = "https://github.com/o/r/pull/41";
         let news = |happened| WakeEvent::PullRequest { news: PullRequestNews { url: url.into(), number: 41, happened } }.line();
-        let failed = |head: &str| PullRequestHappened::ChecksFailed { head: head.into(), checks: vec!["lint".into(), "test (ubuntu)".into()] };
+        let failed = |head: &str| PullRequestHappened::ChecksFailed { head: head.into(), checks: vec!["lint".into(), "test (ubuntu)".into()], runs: vec![] };
         assert_eq!(news(failed("abc1234def5678")), "[pinned] PR #41 (https://github.com/o/r/pull/41): checks failed on abc1234: lint, test (ubuntu)");
         assert_eq!(news(failed("")), "[pinned] PR #41 (https://github.com/o/r/pull/41): checks failed: lint, test (ubuntu)");
         let reviewed = |author: &str, state: &str, body: &str| PullRequestHappened::Reviewed { author: author.into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: state.into(), body: body.into() };
@@ -1953,8 +1965,36 @@ mod tests {
             "what GitHub wrote stays on the line"
         );
         let key = |happened| PullRequestNews { url: url.into(), number: 41, happened }.key();
-        assert_eq!(key(failed("abc1234def5678")), "ci:https://github.com/o/r/pull/41:abc1234def5678");
+        assert_eq!(key(failed("abc1234def5678")), "ci:https://github.com/o/r/pull/41:abc1234def5678:lint,test (ubuntu)");
         assert_eq!(key(reviewed("monalisa", "", "")), "review:https://github.com/o/r/pull/41:monalisa@2026-12-10T09:00:00Z");
+    }
+
+    #[test]
+    fn the_ci_key_is_the_same_for_the_same_failure_and_new_for_a_rerun() {
+        use serde_json::{json, Value};
+        let url = "https://github.com/o/r/pull/41";
+        // The keys of the failure a read of `checks` on `head` sends, read after the same checks passed on `abc1234def5678`.
+        let keys = |head: &str, checks: Value| {
+            let view = |head: &str, checks: Value| json!({ "number": 41, "url": url, "state": "OPEN", "headRefOid": head, "baseRefName": "main", "mergeable": "MERGEABLE", "statusCheckRollup": checks, "comments": [], "reviews": [] });
+            let passing: Vec<Value> = checks.as_array().unwrap().iter().map(|c| json!({ "name": c["name"], "status": "COMPLETED", "conclusion": "SUCCESS" })).collect();
+            let before = crate::prwatch::snapshot(&view("abc1234def5678", Value::Array(passing)));
+            let now = crate::prwatch::snapshot(&view(head, checks));
+            crate::prwatch::orchestrator_news(&now, &crate::prwatch::changes(&before, &now)).iter().map(PullRequestNews::key).collect::<Vec<String>>()
+        };
+        let lint = json!({ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/run/1" });
+        let test = json!({ "name": "test (ubuntu)", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/run/2" });
+        let both = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/1,test (ubuntu)@https://ci/run/2";
+        assert_eq!(keys("abc1234def5678", json!([lint, test])), [both]);
+        assert_eq!(keys("abc1234def5678", json!([test, lint])), [both], "the order the checks came in does not change the key");
+
+        let rerun = json!({ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci/run/3" });
+        assert_eq!(keys("abc1234def5678", json!([rerun, test])), ["ci:https://github.com/o/r/pull/41:abc1234def5678:lint@https://ci/run/3,test (ubuntu)@https://ci/run/2"], "a new details URL is a new failure");
+
+        let completed = |at: &str| json!({ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": at });
+        assert_eq!(keys("abc1234def5678", json!([completed("2026-12-10T09:00:00Z")])), ["ci:https://github.com/o/r/pull/41:abc1234def5678:lint@2026-12-10T09:00:00Z"]);
+        assert_eq!(keys("abc1234def5678", json!([completed("2026-12-10T10:00:00Z")])), ["ci:https://github.com/o/r/pull/41:abc1234def5678:lint@2026-12-10T10:00:00Z"], "with no link, a new completion time is a new failure");
+
+        assert_eq!(keys("fff0000", json!([lint])), ["ci:https://github.com/o/r/pull/41:fff0000:lint@https://ci/run/1"], "a new head is a new key");
     }
 
     #[test]
