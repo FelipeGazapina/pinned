@@ -5879,11 +5879,19 @@ impl Machine {
     }
 
     /// Sends again each report kept while the hub could not be reached, under the request id it was
-    /// first sent with. Runs when the link says hello. A report the hub refuses is dropped, and a
-    /// report that is still unanswered stays kept for the next hello.
+    /// first sent with, from the tab of its project's Capitão open now: the hub takes a report only
+    /// from a Capitão it knows, and the tab that wrote it is gone after a restart, since a tab's id
+    /// names the boot. Runs when the link says hello. A report the hub refuses is dropped, and one
+    /// whose project has no Capitão open, or that is still unanswered, stays kept for the next hello.
     pub(crate) fn resend_unsent_reports(&self) {
         let pending = self.unsent.lock().unwrap().pending();
-        for kept in pending {
+        if pending.is_empty() {
+            return;
+        }
+        let captains: Vec<TabView> = self.tabs().into_iter().filter(|t| t.role == Some(Role::Orchestrator) && !t.orchestrator_global).collect();
+        for mut kept in pending {
+            let Some(captain) = captains.iter().filter(|t| t.cwd == kept.report.path).max_by_key(|t| tab_number(&t.id)) else { continue };
+            kept.report.tab = captain.id.clone();
             let relay = HubCall::Relay { request_id: kept.request_id.clone(), to: global::RelayTo::Orchestrator { report: kept.report } };
             let forget = match self.call_hub(relay) {
                 Ok(_) => true,
@@ -20249,37 +20257,62 @@ while True:
     }
 
     #[test]
-    fn a_report_the_hub_cannot_take_is_sent_again_with_its_id_when_the_link_returns() {
+    fn a_report_kept_across_a_restart_reaches_the_hub_from_the_projects_captain_and_waits_while_none_is_open() {
         let dir = temp("report-unsent");
         let config = dir.join("config");
         let project = dir.join("site");
-        // The first call finds the link down. Every later call reaches the hub, which answers as it does for a host.
-        let relayed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let seen = relayed.clone();
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.display().to_string();
+        let captain_session = json!([{ "cwd": path, "session": "s1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", path]] }]);
+        // The hub refuses a report from a tab that its machine's last tab list does not show as the
+        // project's Capitão, as `relay` does. While `down` the link is down.
+        let (tabs, down) = (Arc::new(Mutex::new(Vec::<TabView>::new())), Arc::new(AtomicBool::new(true)));
+        let relayed = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let (known, offline, seen) = (tabs.clone(), down.clone(), relayed.clone());
         let hub: Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync> = Arc::new(move |call| {
-            let HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } } = call else { panic!("the machine made an unexpected hub call") };
-            let mut seen = seen.lock().unwrap();
-            seen.push((request_id, report.text));
-            if seen.len() == 1 {
+            let HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } } = call else { return Err("not in this test".into()) };
+            if offline.load(Ordering::SeqCst) {
                 return Err(crate::link::OFFLINE.into());
             }
+            let captain = known.lock().unwrap().iter().any(|t| t.id == report.tab && t.role == Some(Role::Orchestrator) && t.cwd == report.path);
+            if !captain {
+                return Err(format!("tab {} on mac is not the Capitão of {}, so it can't report to the global orchestrator", report.tab, report.path));
+            }
+            seen.lock().unwrap().push((request_id, report.tab, report.text));
             Ok(json!({ "outcome": "na_fila", "tab": "", "position": 1 }))
         });
+        let start = |sessions: &Value| {
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("sessions.json"), sessions.to_string()).unwrap();
+            let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+            m.set_hub(hub.clone());
+            let restored = m.restore_tabs();
+            *tabs.lock().unwrap() = m.tabs();
+            (m, restored)
+        };
+        let kept = |m: &Machine| m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>();
 
-        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        m.set_hub(hub.clone());
-        assert_eq!(m.report_up("tab-1a-3", &project, "Done: PR #12 is open.".into(), vec![]), Err(crate::link::OFFLINE.to_owned()));
-        let (first_id, _) = relayed.lock().unwrap()[0].clone();
+        let (m, restored) = start(&captain_session);
+        let first = restored[0].clone();
+        assert_eq!(m.report_up(&first, &project, "Done: PR #12 is open.".into(), vec![]), Err(crate::link::OFFLINE.to_owned()));
+        let id = kept(&m).pop().expect("the report is kept");
         drop(m);
 
-        // The kept report is read back from the same folder by a machine started after the hub went down.
-        let m = Machine::new(launch(), Some(config), None, |_| {});
-        assert_eq!(m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>(), [first_id.as_str()]);
-        m.set_hub(hub);
+        // Started again with no Capitão of the project open: the hub would refuse it, so it stays kept.
+        down.store(false, Ordering::SeqCst);
+        let (m, _) = start(&json!([]));
         m.resend_unsent_reports();
-        let sent = relayed.lock().unwrap().clone();
-        assert_eq!(sent, [(first_id.clone(), "Done: PR #12 is open.".to_owned()), (first_id, "Done: PR #12 is open.".to_owned())], "the resend carries the same request id and text");
-        assert!(m.unsent.lock().unwrap().pending().is_empty(), "a report the hub took is no longer kept");
+        assert_eq!(relayed.lock().unwrap().clone(), [], "no Capitão to send it from");
+        assert_eq!(kept(&m), [id.as_str()], "kept while no Capitão of the project is open");
+        drop(m);
+
+        // Started again with the Capitão: its tab has a new id, and the report goes up from it under its first id.
+        let (m, restored) = start(&captain_session);
+        let captain = restored[0].clone();
+        assert_ne!(captain, first, "a tab's id names the boot");
+        m.resend_unsent_reports();
+        assert_eq!(relayed.lock().unwrap().clone(), [(id, captain, "Done: PR #12 is open.".to_owned())], "the hub takes it once, from the Capitão open now");
+        assert!(kept(&m).is_empty(), "a report the hub took is no longer kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 
