@@ -13,6 +13,7 @@ function makeHarness({ workspace = "personal", page = "" } = {}) {
   const bodyDataset = workspace === "team" ? { team: "on", ...(page ? { page } : {}) } : { ...(page ? { page } : {}) };
   const pendingRaf = [];
   const pendingTimers = [];
+  const windowListeners = new Map();
   const doc = {
     hidden: false,
     body: { dataset: bodyDataset },
@@ -36,6 +37,11 @@ function makeHarness({ workspace = "personal", page = "" } = {}) {
     clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
+    addEventListener: (type, fn) => {
+      const list = windowListeners.get(type) ?? [];
+      list.push(fn);
+      windowListeners.set(type, list);
+    },
     localStorage: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
@@ -66,8 +72,22 @@ function makeHarness({ workspace = "personal", page = "" } = {}) {
     if (nextPage) bodyDataset.page = nextPage;
     else delete bodyDataset.page;
   };
-  return { perf, env, doc, store, listeners, advance, flushFrames, setContext };
+  const fire = (type, event = {}) => {
+    for (const fn of listeners.get(type) ?? []) fn({ type, ...event });
+    for (const fn of windowListeners.get(type) ?? []) fn({ type, ...event });
+  };
+  const now = () => mono;
+  /** Time passing with the main thread free: the heartbeat ticks on time. */
+  const idle = (ms) => {
+    for (let left = ms; left > 0; left -= 250) {
+      advance(Math.min(250, left));
+      if (left >= 250) perf.heartbeatTick();
+    }
+  };
+  return { perf, env, doc, store, listeners, advance, idle, flushFrames, setContext, fire, now };
 }
+
+const kinds = (perf, kind) => perf.snapshot().incidents.filter((i) => i.kind === kind);
 
 test("interaction latency and main-thread stalls separate Personal and Teams workspaces and capture lag incidents", () => {
   const { perf, advance, setContext } = makeHarness();
@@ -231,9 +251,9 @@ test("render-storm cooldown deduplicates consecutive renders inside the same 150
 
 test("startRpc distinguishes concurrent calls for different targets from true duplicates", () => {
   const { perf, advance } = makeHarness();
-  const tab1 = perf.startRpc("local-async", "thread", "tab:1");
-  const tab2 = perf.startRpc("local-async", "thread", "tab:2");
-  const tab1Dup = perf.startRpc("local-async", "thread", "tab:1");
+  const tab1 = perf.startRpc("local-async", "thread", { cmd: "thread", tab: "1" });
+  const tab2 = perf.startRpc("local-async", "thread", { cmd: "thread", tab: "2" });
+  const tab1Dup = perf.startRpc("local-async", "thread", { cmd: "thread", tab: "1" });
   advance(15);
   tab1(true);
   tab2(true);
@@ -244,4 +264,164 @@ test("startRpc distinguishes concurrent calls for different targets from true du
   assert.equal(row.peakInFlight, 3);
   assert.equal(row.duplicates, 1);
   assert.equal(perf.snapshot().dupRpcTotal, 1);
+});
+
+test("a call that only waited behind a JS freeze is not IPC lag", () => {
+  const { perf, advance } = makeHarness();
+  const wake = perf.startRpc("local-sync", "wake");
+  advance(420);
+  perf.recordStall(411);
+  advance(30);
+  wake(true);
+  assert.equal(kinds(perf, "ipc-sync").length, 0, "450 ms minus the 411 ms freeze is 39 ms");
+  assert.equal(kinds(perf, "stall").length, 1, "the freeze itself is still filed");
+
+  const tabs = perf.startRpc("local-sync", "tabs");
+  advance(450);
+  tabs(true);
+  assert.equal(kinds(perf, "ipc-sync").length, 1, "a call that waited 450 ms with no freeze is lag");
+});
+
+test("a freeze the heartbeat has not seen yet still counts against the call", () => {
+  const { perf, advance, idle } = makeHarness();
+  perf.install();
+  advance(200);
+  const wake = perf.startRpc("local-sync", "wake");
+  advance(450);
+  wake(true);
+  assert.equal(kinds(perf, "ipc-sync").length, 0, "the heartbeat due 50 ms into the call is 400 ms late");
+
+  perf.heartbeatTick();
+  idle(1_000);
+  const tabs = perf.startRpc("local-sync", "tabs");
+  idle(450);
+  tabs(true);
+  assert.equal(kinds(perf, "ipc-sync").length, 1, "a call that waited while the heartbeat ticked on time is lag");
+  perf.destroy();
+});
+
+test("background calls, calls that wait on the person, network calls and a resume file lag by their own measure", () => {
+  const { perf, advance } = makeHarness();
+  const at = (transport, op, ms, call = null) => {
+    const done = perf.startRpc(transport, op, call);
+    advance(ms);
+    done(true);
+  };
+  at("hub", "telemetry", 14_000);
+  at("hub", "report_observability", 9_000);
+  at("remote", "mark_sessions", 9_000);
+  at("local-async", "favicon", 9_000);
+  at("hub", "mint_box_claude_token", 60_000);
+  at("local-async", "pr_status", 1_200);
+  at("local-async", "pull_request", 2_500);
+  at("local-async", "pull_requests", 2_900);
+  at("local-async", "pr_comment", 2_900);
+  at("hub", "github_repos", 2_900);
+  at("remote", "branches", 2_900);
+  at("local-async", "run", 15_500);
+  assert.equal(perf.snapshot().incidents.length, 0);
+
+  at("local-async", "pr_status", 3_500);
+  at("local-async", "pr_action", 9_000);
+  at("local-async", "branches", 1_500);
+  at("local-async", "run", 17_000);
+  at("local-sync", "close_tab", 9_000);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(perf.snapshot().incidents.map((i) => [i.label, i.severity]).reverse())),
+    [
+      ["local-async:pr_status", "warn"],
+      ["local-async:pr_action", "critical"],
+      ["local-async:branches", "warn"],
+      ["local-async:run", "critical"],
+      ["local-sync:close_tab", "critical"],
+    ],
+  );
+});
+
+test("a call that failed because nobody could answer is not lag", () => {
+  const { perf, advance } = makeHarness();
+  for (const error of ["lost the connection to the hub", "imac went offline", "the hub did not answer within 60 seconds"]) {
+    const done = perf.startRpc("remote", "thread");
+    advance(5_000);
+    done(false, error);
+    advance(2_000);
+  }
+  assert.equal(perf.snapshot().incidents.length, 0);
+
+  const failed = perf.startRpc("remote", "thread");
+  advance(5_000);
+  failed(false, "no such tab");
+  assert.equal(kinds(perf, "hub-rpc").length, 1);
+});
+
+test("nothing measured while the window was hidden is lag", () => {
+  const { perf, doc, advance, idle, fire } = makeHarness();
+  perf.install();
+  const hiddenAtEnd = perf.startRpc("hub", "tabs");
+  idle(5_000);
+  doc.hidden = true;
+  hiddenAtEnd(true);
+  perf.recordInteraction("click:button", 600);
+  perf.recordWsFrame(1_000, 200, 200, "machines");
+  doc.hidden = false;
+
+  const hiddenBetween = perf.startRpc("hub", "tabs", { tab: "2" });
+  idle(1_000);
+  doc.hidden = true;
+  fire("visibilitychange");
+  advance(10_000);
+  doc.hidden = false;
+  fire("visibilitychange");
+  idle(1_000);
+  hiddenBetween(true);
+  assert.equal(perf.snapshot().incidents.length, 0);
+
+  idle(2_000);
+  const visible = perf.startRpc("hub", "tabs");
+  idle(5_000);
+  visible(true);
+  assert.equal(kinds(perf, "hub-rpc").length, 1);
+  perf.destroy();
+});
+
+test("two calls in flight are a duplicate only when they act on the same tab, pull request and path", () => {
+  const { perf, advance } = makeHarness();
+  const calls = [
+    { cmd: "pr_status", tab: "1", pr: "https://github.com/o/r/pull/1" },
+    { cmd: "pr_status", tab: "1", pr: "https://github.com/o/r/pull/2" },
+    { cmd: "pr_status", tab: "2", pr: "https://github.com/o/r/pull/1" },
+    { cmd: "read_file", tab: "1", path: "a.rs" },
+    { cmd: "read_file", tab: "1", path: "b.rs" },
+  ].map((call) => perf.startRpc("local-async", call.cmd, call));
+  const again = perf.startRpc("local-async", "pr_status", { cmd: "pr_status", tab: "1", pr: "https://github.com/o/r/pull/1" });
+  advance(10);
+  for (const done of [...calls, again]) done(true);
+  assert.equal(perf.snapshot().dupRpcTotal, 1);
+});
+
+test("a click whose frame lands after the window lost focus to a native picker is no sample", () => {
+  const { perf, advance, flushFrames, fire, now } = makeHarness();
+  perf.install();
+  const target = { tagName: "BUTTON", dataset: { action: "pick-folder" } };
+  fire("click", { timeStamp: now(), target });
+  fire("blur");
+  flushFrames(900);
+  assert.equal(perf.snapshot().interactions.count, 0);
+  assert.equal(perf.snapshot().incidents.length, 0);
+
+  advance(2_000);
+  fire("click", { timeStamp: now(), target });
+  flushFrames(300);
+  assert.equal(perf.snapshot().interactions.count, 1);
+  assert.equal(kinds(perf, "interaction").length, 1, "a click that kept the window is still measured");
+  perf.destroy();
+});
+
+test("a slow event frame is filed under its event kind with the parse and dispatch split in its trail", () => {
+  const { perf } = makeHarness();
+  perf.recordWsFrame(48_000, 20, 150, "event:usage");
+  perf.recordWsFrame(900, 5, 140, "event:tabs");
+  const ws = kinds(perf, "ws-frame").reverse();
+  assert.deepEqual(JSON.parse(JSON.stringify(ws.map((i) => i.label))), ["ws:event:usage (48000B)", "ws:event:tabs (900B)"]);
+  assert.equal(ws[0].trail.at(-1).label, "event:usage 48000B · parse 20ms · dispatch 150ms");
 });

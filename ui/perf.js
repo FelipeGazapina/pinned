@@ -46,9 +46,39 @@ function createPerfMonitor(env = globalThis) {
     ipcAsyncCritMs: 3000,
     hubRpcLagMs: 1500,
     hubRpcCritMs: 4000,
+    networkRpcLagMs: 3000,
+    networkRpcCritMs: 8000,
+    resumeRpcMs: 16_000,
     wsFrameLagMs: 100,
     wsFrameCritMs: 300,
   };
+
+  /** Calls that make nobody wait on the app: background work, or a wait on the person (a sign-in). */
+  const UNWATCHED_OPS = new Set(["telemetry", "report_observability", "mark_sessions", "favicon", "mint_box_claude_token"]);
+  /** What a call fails with when nobody was there to answer it, which says nothing about lag. */
+  const NOBODY = /lost the connection to the hub|the connection to the hub dropped|\b(?:is|went) offline\b|\bdid not answer\b|\bstopped answering\b/i;
+  const MAX_FREEZES = 64;
+
+  /** The lag and critical cuts for one call, or null when its wait is never the app's lag. */
+  function rpcCuts(transport, op) {
+    if (UNWATCHED_OPS.has(op)) return null;
+    // A resume waits up to 15 s for its session on purpose.
+    if (op === "run") return { lagMs: THRESHOLDS.resumeRpcMs, critMs: THRESHOLDS.resumeRpcMs };
+    const relayed = transport !== "local-sync" && transport !== "local-async";
+    if (op === "pull_request" || op === "pull_requests" || op.startsWith("pr_") || op === "github_repos" || (op === "branches" && relayed)) {
+      return { lagMs: THRESHOLDS.networkRpcLagMs, critMs: THRESHOLDS.networkRpcCritMs };
+    }
+    if (transport === "local-sync") return { lagMs: THRESHOLDS.ipcSyncLagMs, critMs: THRESHOLDS.ipcSyncCritMs };
+    if (transport === "local-async") return { lagMs: THRESHOLDS.ipcAsyncLagMs, critMs: THRESHOLDS.ipcAsyncCritMs };
+    return { lagMs: THRESHOLDS.hubRpcLagMs, critMs: THRESHOLDS.hubRpcCritMs };
+  }
+
+  /** What a call acts on: two calls of one op in flight on the same target are a duplicate. */
+  function rpcTarget(call) {
+    if (!call || typeof call !== "object") return null;
+    const parts = ["machine", "tab", "pr", "path"].filter((k) => call[k] != null).map((k) => `${k}:${call[k]}`);
+    return parts.length ? parts.join("|") : null;
+  }
 
   const perfClock = () => (env.performance?.now ? env.performance.now() : Date.now());
   const wallNow = () => (env.Date ? env.Date.now() : Date.now());
@@ -212,6 +242,11 @@ function createPerfMonitor(env = globalThis) {
   let observer = null;
   let installed = false;
   let ignoreNextBeat = false;
+  /** Main-thread freezes as `{ end, ms }`, so a call that only waited behind one is not charged for it. */
+  let freezes = [];
+  /** When the window last came back from hidden, and how many times it lost focus. */
+  let shownAt = -Infinity;
+  let blurs = 0;
   const listeners = new Set();
   const samplers = new Set();
 
@@ -270,8 +305,25 @@ function createPerfMonitor(env = globalThis) {
     }, delay);
   }
 
-  function recordIncident({ severity, kind, label, ms, ctx = readContext(), meta = null, cooldownKey = null }) {
+  /** Whether the window was hidden at any point since `since`, when timers and frames are throttled. */
+  function hiddenSince(since) {
+    return !!env.document?.hidden || shownAt >= since;
+  }
+
+  /** How long the main thread was frozen between `start` and `end`, counting a freeze the heartbeat is
+   * already late for but has not ticked to record. */
+  function frozenBetween(start, end) {
+    const spans = freezes.map((f) => [f.end - f.ms, f.end]);
+    const late = end - lastTickMono - HEARTBEAT_MS;
+    if (heartbeatId !== null && late >= THRESHOLDS.stallMinMs) spans.push([end - late, end]);
+    let ms = 0;
+    for (const [from, to] of spans) ms += Math.max(0, Math.min(end, to) - Math.max(start, from));
+    return Math.min(ms, end - start);
+  }
+
+  function recordIncident({ severity, kind, label, ms, ctx = readContext(), meta = null, cooldownKey = null, since = null }) {
     const now = perfClock();
+    if (hiddenSince(since ?? now - ms)) return null;
     const cdKey = cooldownKey ?? `${kind}:${label}`;
     const last = cooldowns.get(cdKey) ?? -Infinity;
     if (now - last < COOLDOWN_MS && severity !== "critical") return null;
@@ -357,6 +409,7 @@ function createPerfMonitor(env = globalThis) {
       if (dur >= THRESHOLDS.stallCritMs) b.stallSevere++;
     }
 
+    pushRing(freezes, { end: perfClock(), ms: dur }, MAX_FREEZES);
     addTrail("stall", `${round0(dur)}ms freeze`, dur, ctx);
     if (dur >= THRESHOLDS.stallWarnMs) {
       recordIncident({
@@ -452,9 +505,10 @@ function createPerfMonitor(env = globalThis) {
     }
   }
 
-  function startRpc(transport, op, dedupKey = null) {
+  function startRpc(transport, op, call = null) {
     const key = `${transport}:${op}`;
-    const targetKey = dedupKey != null ? `${key}:${dedupKey}` : key;
+    const target = rpcTarget(call);
+    const targetKey = target != null ? `${key}:${target}` : key;
     const start = perfClock();
     const ctx = readContext();
     const activeCount = (inFlight.get(key) ?? 0) + 1;
@@ -482,7 +536,8 @@ function createPerfMonitor(env = globalThis) {
     return (ok = true, error = null) => {
       if (ended) return;
       ended = true;
-      const ms = Math.max(0, perfClock() - start);
+      const end = perfClock();
+      const ms = Math.max(0, end - start);
       const next = (inFlight.get(key) ?? 1) - 1;
       if (next <= 0) inFlight.delete(key);
       else inFlight.set(key, next);
@@ -498,8 +553,10 @@ function createPerfMonitor(env = globalThis) {
       pushRing(entry.samples, ms, MAX_OP_SAMPLES);
 
       const slowCut = transport === "local-sync" ? THRESHOLDS.ipcSyncWarnMs : transport === "local-async" ? THRESHOLDS.ipcAsyncLagMs : THRESHOLDS.hubRpcLagMs;
-      const lagCut = transport === "local-sync" ? THRESHOLDS.ipcSyncLagMs : transport === "local-async" ? THRESHOLDS.ipcAsyncLagMs : THRESHOLDS.hubRpcLagMs;
-      const critCut = transport === "local-sync" ? THRESHOLDS.ipcSyncCritMs : transport === "local-async" ? THRESHOLDS.ipcAsyncCritMs : THRESHOLDS.hubRpcCritMs;
+      const cuts = rpcCuts(transport, op);
+      const frozenMs = frozenBetween(start, end);
+      const waitedMs = ms - frozenMs;
+      const nobody = !ok && NOBODY.test(String(error?.message ?? error ?? ""));
 
       if (ms >= slowCut) entry.slow++;
       for (const b of [workspaces[ctx.workspace], pageBucket(ctx.page)]) {
@@ -512,14 +569,15 @@ function createPerfMonitor(env = globalThis) {
 
       if (ms >= slowCut || !ok || duplicate) addTrail("rpc", `${key}${ok ? "" : " err"}${duplicate ? " dup" : ""}`, ms, ctx);
 
-      if (ms >= lagCut) {
+      if (cuts && !nobody && waitedMs >= cuts.lagMs) {
         recordIncident({
-          severity: ms >= critCut ? "critical" : "warn",
+          severity: waitedMs >= cuts.critMs ? "critical" : "warn",
           kind: transport === "local-sync" ? "ipc-sync" : transport === "local-async" ? "ipc-async" : "hub-rpc",
           label: key,
-          ms,
+          ms: waitedMs,
           ctx,
-          meta: { ok, duplicate, peakInFlight: entry.peakInFlight },
+          meta: { ok, duplicate, peakInFlight: entry.peakInFlight, frozenMs: round1(frozenMs) },
+          since: start,
         });
       }
       const via = transport === "local-sync" || transport === "local-async" ? "local" : transport;
@@ -539,7 +597,7 @@ function createPerfMonitor(env = globalThis) {
     if (total >= THRESHOLDS.wsFrameLagMs) {
       wsStats.slow++;
       const ctx = readContext();
-      addTrail("ws", `${frameType} ${bytes}B`, total, ctx);
+      addTrail("ws", `${frameType} ${bytes}B · parse ${round0(parseMs || 0)}ms · dispatch ${round0(dispatchMs || 0)}ms`, total, ctx);
       recordIncident({
         severity: total >= THRESHOLDS.wsFrameCritMs ? "critical" : "warn",
         kind: "ws-frame",
@@ -594,6 +652,7 @@ function createPerfMonitor(env = globalThis) {
                 ms: paintMs,
                 ctx: nowCtx,
                 meta: { syncMs: round1(syncMs), rpcBurst: token.rpcBurst },
+                since: start,
               });
             }
             if (activeNav === token && token.settled) activeNav = null;
@@ -620,6 +679,7 @@ function createPerfMonitor(env = globalThis) {
             ms: settledMs,
             ctx: nowCtx,
             meta: { rpcBurst: token.rpcBurst },
+            since: start,
           });
         }
         if (activeNav === token) activeNav = null;
@@ -690,8 +750,11 @@ function createPerfMonitor(env = globalThis) {
     const ts = typeof e.timeStamp === "number" && e.timeStamp > 0 && now - e.timeStamp >= 0 && now - e.timeStamp < 5000 ? e.timeStamp : now;
     const ctx = readContext();
     const label = `${e.type}:${describeTarget(e.target)}`;
+    const blursBefore = blurs;
     raf(() => {
       timerSet(() => {
+        // A native picker the event opened took the window: its frame waited on the person.
+        if (blurs !== blursBefore) return;
         recordInteraction(label, perfClock() - ts, ctx);
       }, 0);
     });
@@ -881,6 +944,7 @@ function createPerfMonitor(env = globalThis) {
     navs.clear();
     trail = [];
     incidents = [];
+    freezes = [];
     cooldowns.clear();
     dirty = false;
     if (includeHistory) storageWrite(null);
@@ -898,12 +962,14 @@ function createPerfMonitor(env = globalThis) {
           stopHeartbeat();
           persist();
         } else {
+          shownAt = perfClock();
           startHeartbeat({ skipFirst: true });
         }
       });
     }
     if (env.addEventListener) {
       env.addEventListener("pagehide", () => persist());
+      env.addEventListener("blur", () => blurs++);
     }
     if (typeof env.PerformanceObserver === "function") {
       try {
