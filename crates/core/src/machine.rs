@@ -2262,7 +2262,7 @@ impl Machine {
                     self.room_user_post(&tab, &text)?;
                     json(())
                 } else {
-                    json(self.type_line(&tab, &text, true).map_err(NotTyped::for_person)?)
+                    json(self.person_prompt(&tab, &text).map_err(NotTyped::for_person)?)
                 }
             }
             Call::Workspace { tab } => {
@@ -7417,6 +7417,20 @@ impl Machine {
     /// Nothing is typed while the screen shows a menu or dialog, held prompts included.
     fn type_prompt(&self, tab: &str, text: &str) -> Result<(), NotTyped> {
         self.type_line(tab, text, false)
+    }
+
+    /// The person's prompt for `tab`. A stopped global orchestrator starts on it as its first prompt,
+    /// resuming its conversation, as a wake starts it (`hand_to_inner`). Any other tab takes it as typed.
+    /// The ledger lock is held through that start, as `deliver_global` holds it, so a prompt that comes
+    /// meanwhile finds the session starting and is held for it. A sleeping tab wakes as it always has.
+    fn person_prompt(&self, tab: &str, text: &str) -> Result<(), NotTyped> {
+        if self.tab(tab, |t| global::is_global(&t.env)).unwrap_or(false) {
+            let _sent = self.sent.lock().unwrap();
+            if self.tab(tab, |t| !t.runs() && !t.asleep).unwrap_or(false) {
+                return self.start_on(tab, text, false).map_err(NotTyped::Failed);
+            }
+        }
+        self.type_line(tab, text, true)
     }
 
     /// `type_prompt`, of the user's own `text` when `user`.
@@ -20185,6 +20199,47 @@ while True:
 
         let (m, dir, global) = woken("global-woke-asks");
         assert_eq!(turn(&m, &global, "PR #12 failed lint twice.\n\nShould I ask the Captain to fix it?"), (true, Some("Should I ask the Captain to fix it?".into())), "a woken turn that ended asking");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_prompt_to_a_stopped_global_orchestrator_resumes_it_on_that_prompt_and_a_repeat_while_it_runs_starts_nothing() {
+        let dir = temp("global-prompt-stopped");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let global = m.open_global_orchestrator().unwrap();
+        // Its session was closed after a conversation: the tab is stopped, with no process.
+        m.tab(&global, |t| t.claude_session = Some("s-global".into())).unwrap();
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let plain = m.open_tab(Some(site.display().to_string()), false).unwrap();
+        assert_eq!(m.call(Call::Prompt { tab: plain.clone(), text: "Where were we?".into() }), Err(format!("tab {plain} has no running session")), "another stopped tab still refuses a prompt");
+
+        assert_eq!(m.call(Call::Prompt { tab: global.clone(), text: "Where were we?".into() }), Ok(json!(null)));
+        let args = started(&claude, &global);
+        assert!(args.windows(3).any(|w| w[0] == "--resume" && w[1] == "s-global" && w[2] == "Where were we?"), "it resumes on the prompt as its first: {args:?}");
+        assert_eq!(args.iter().filter(|arg| arg.as_str() == "Where were we?").count(), 1, "and it is given once");
+
+        // The session runs now: the same prompt again goes to it, and starts no second session.
+        assert_eq!(m.call(Call::Prompt { tab: global.clone(), text: "Where were we?".into() }), Ok(json!(null)));
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "a second prompt starts no second session");
+        assert_eq!(m.tab(&global, |t| t.held.clone()).unwrap(), vec!["Where were we?".to_owned()], "it waits for the running session");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_prompt_to_a_global_orchestrator_that_is_starting_is_held_and_starts_no_second_session() {
+        let dir = temp("global-prompt-starting");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let global = m.open_global_orchestrator().unwrap();
+        // A start under way has given the session no process yet.
+        m.tab(&global, |t| t.starting = true).unwrap();
+        assert_eq!(m.call(Call::Prompt { tab: global.clone(), text: "Where were we?".into() }), Ok(json!(null)));
+        assert!(!PathBuf::from(format!("{}.{global}", claude.display())).exists(), "a prompt while it starts starts none");
+        assert_eq!(m.tab(&global, |t| t.held.clone()).unwrap(), vec!["Where were we?".to_owned()], "it is held for the session that starts");
         let _ = std::fs::remove_dir_all(dir);
     }
 

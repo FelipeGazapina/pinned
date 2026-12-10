@@ -1259,11 +1259,12 @@ async function send() {
   if (!tab) return toggleProjects();
   // Sending ends a dictation session and keeps everything said so far.
   if (typeof dictationOnSend === "function") dictationOnSend();
-  if (!tab.view.running) return startTab(tab);
-  if (tab.answering || composer.dataset.sending === "true") return;
   const t = threadOf(tab);
   const files = t.attachments ?? [];
   const text = [expandChips(tab, prompt.value).trim(), ...files.map((f) => f.text ?? escapePath(f.path))].filter(Boolean).join(" ");
+  // A stopped global Orchestrator takes the message as its first prompt; its core starts the session.
+  if (!tab.view.running && !(isGlobalOrchestratorTab(tab) && text)) return startTab(tab);
+  if (tab.answering || composer.dataset.sending === "true") return;
   if (tab.menu && menuKind(tab.menu) === "question" && !files.length) {
     const tabs = questionTabs(tab);
     return questionStep(tab, !tabs || tabs.at >= tabs.headers.length - 1 ? "submit" : "next");
@@ -1288,7 +1289,7 @@ async function send() {
   tab.prompts = (tab.prompts ?? 0) + 1;
   const draft = prompt.value;
   const chips = { ...chipsOf(tab) };
-  const compactFirst = !!compactOffer(tab) && !t.keepHistory && !/^\/compact\b/.test(text);
+  const compactFirst = tab.view.running && !!compactOffer(tab) && !t.keepHistory && !/^\/compact\b/.test(text);
   composer.dataset.sending = "true";
   if (!(await closeClaudeDialog(tab))) {
     delete composer.dataset.sending;
