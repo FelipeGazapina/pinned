@@ -914,15 +914,27 @@ function focusInput() {
 
 /** One terminal with elements and nothing to show, which measures for the ones that have none. */
 let ruler = null;
+/** The ruler's last measure, which lays the page out, and what it was taken under. The tab's area
+ * changes size with the page's layout attributes, the tab's own classes, the terminal's font and the
+ * screen's pixel ratio, which the key holds, and with the window or a web font that loads, which
+ * forget it (see the `terms` observer). */
+let rulerFit = null;
+function rulerKey(tab) {
+  const root = document.documentElement;
+  return JSON.stringify([{ ...document.body.dataset }, { ...root.dataset }, root.style.cssText, tab.el.className, typeof terminalLook === "function" ? terminalLook() : null, globalThis.devicePixelRatio]);
+}
 /** The size the tab's terminal would fit at if it had its elements, so its session runs at the
  * width the terminal view will show it in. */
 function measured(tab) {
+  const key = rulerKey(tab);
+  if (rulerFit?.key === key) return rulerFit.dims;
   ruler ??= newTerminal();
   if (ruler.term.element) tab.el.append(ruler.term.element);
   else ruler.term.open(tab.el);
   if (typeof terminalLook === "function") Object.assign(ruler.term.options, terminalLook());
   const dims = ruler.fit.proposeDimensions();
   ruler.term.element.remove();
+  rulerFit = dims && dims.cols >= MIN_TERM_COLS && dims.rows >= MIN_TERM_ROWS ? { key, dims } : null;
   return dims;
 }
 
@@ -1645,7 +1657,11 @@ if (TAURI) {
   })
   .catch(() => {});
 
-new ResizeObserver(() => refit(active)).observe(terms);
+new ResizeObserver(() => {
+  rulerFit = null;
+  refit(active);
+}).observe(terms);
+document.fonts.addEventListener("loadingdone", () => (rulerFit = null));
 // Another device may have sized a session while this window was away, so each tab's next fit sends its size.
 const forgetPtySizes = () => tabs.forEach((tab) => (tab.ptySize = null));
 addEventListener("focus", forgetPtySizes);
