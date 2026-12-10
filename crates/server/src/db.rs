@@ -2608,35 +2608,41 @@ impl Db {
         Ok(rows.iter().map(orchestrator_event).collect())
     }
 
-    /// Claims one event for `machine` for `lease_secs`, compare-and-set: Some for the one caller that won, None for every other.
-    /// An event already tried `max_tries` times is marked failed instead, and None comes back. While
-    /// another event of the account is claimed or delivered and not claimable, none is claimed: the
-    /// Orchestrator's tab names one wake at a time.
-    pub async fn claim_orchestrator_event(&self, account: Uuid, id: Uuid, machine: &str, lease_secs: i64, redeliver_secs: i64, max_tries: i32) -> Result<Option<OrchestratorEvent>, String> {
-        let client = self.client().await?;
-        let failed = client
-            .execute(
+    /// Marks failed an event a pass may claim that was already tried `max_tries` times, compare-and-set:
+    /// Some for the one caller that marked it, None for every other and for an event with tries left.
+    pub async fn fail_spent_orchestrator_event(&self, account: Uuid, id: Uuid, redeliver_secs: i64, max_tries: i32) -> Result<Option<OrchestratorEvent>, String> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
                 &format!(
-                    "update orchestrator_events set state = 'failed', done_at = now() where account = $1 and id = $2 and tries >= $3 and {}",
+                    "update orchestrator_events set state = 'failed', done_at = now() where account = $1 and id = $2 and tries >= $3 and {} returning {ORCHESTRATOR_EVENT_COLUMNS}",
                     orchestrator_event_claimable("$4")
                 ),
                 &[&account, &id, &max_tries, &redeliver_secs],
             )
             .await
             .map_err(err)?;
-        if failed == 1 {
-            return Ok(None);
-        }
-        let row = client
+        Ok(row.as_ref().map(orchestrator_event))
+    }
+
+    /// Claims one event for `machine` for `lease_secs`, compare-and-set: Some for the one caller that won, None for every other.
+    /// An event already tried `max_tries` times is not claimed: `fail_spent_orchestrator_event` marks
+    /// it failed. While another event of the account is claimed or delivered and not claimable, none
+    /// is claimed: the Orchestrator's tab names one wake at a time.
+    pub async fn claim_orchestrator_event(&self, account: Uuid, id: Uuid, machine: &str, lease_secs: i64, redeliver_secs: i64, max_tries: i32) -> Result<Option<OrchestratorEvent>, String> {
+        let row = self
+            .client()
+            .await?
             .query_opt(
                 &format!(
                     "update orchestrator_events set state = 'claimed', machine = $3, tries = tries + 1, lease_until = now() + make_interval(secs => $4::bigint)
-                     where account = $1 and id = $2 and {claimable}
+                     where account = $1 and id = $2 and tries < $6 and {claimable}
                      and not exists (select 1 from orchestrator_events o where o.account = $1 and o.id <> $2 and o.state in ('claimed', 'delivered') and not {claimable})
                      returning {ORCHESTRATOR_EVENT_COLUMNS}",
                     claimable = orchestrator_event_claimable("$5")
                 ),
-                &[&account, &id, &machine, &lease_secs, &redeliver_secs],
+                &[&account, &id, &machine, &lease_secs, &redeliver_secs, &max_tries],
             )
             .await
             .map_err(err)?;

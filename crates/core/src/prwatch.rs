@@ -196,6 +196,8 @@ pub struct Watches {
     pub started: AtomicBool,
     /// The hub refused a pull request's news as a call it does not know, which the log said once.
     pub hub_too_old: AtomicBool,
+    /// Each tab's news for the global Orchestrator that the hub has not taken yet, oldest first.
+    unsent: Mutex<HashMap<String, Vec<PullRequestNews>>>,
 }
 
 /// A wake taken off a watch: what claude is told, and what it was made from.
@@ -287,8 +289,25 @@ impl Watches {
         }
     }
 
+    /// Keeps the tab's `news` until the hub takes it, once per key.
+    pub fn keep_news(&self, tab: &str, news: Vec<PullRequestNews>) {
+        let mut unsent = self.unsent.lock().unwrap();
+        let kept = unsent.entry(tab.to_owned()).or_default();
+        for news in news {
+            if !kept.iter().any(|k| k.key() == news.key()) {
+                kept.push(news);
+            }
+        }
+    }
+
+    /// Takes the tab's news that the hub has not taken yet.
+    pub fn take_news(&self, tab: &str) -> Vec<PullRequestNews> {
+        self.unsent.lock().unwrap().remove(tab).unwrap_or_default()
+    }
+
     pub fn forget(&self, keep: &[String]) {
         self.tabs.lock().unwrap().retain(|tab, list| keep.contains(tab) && !list.is_empty());
+        self.unsent.lock().unwrap().retain(|tab, _| keep.contains(tab));
     }
 }
 

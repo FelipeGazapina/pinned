@@ -120,9 +120,12 @@ fn a_delivered_event_is_redelivered_after_the_wait_and_fails_after_max_tries() {
     assert_eq!(listed[0].state, "delivered");
     assert_eq!(listed[0].tab.as_deref(), Some("t1"));
 
-    // Its tries are spent: a claim now marks it failed instead of handing it out.
-    let spent = runtime.block_on(db.claim_orchestrator_event(ann, id, "box", 60, 0, listed[0].tries)).unwrap();
-    assert!(spent.is_none());
+    // Its tries are spent: a claim does not hand it out, and it is marked failed once.
+    assert!(runtime.block_on(db.claim_orchestrator_event(ann, id, "box", 60, 0, listed[0].tries)).unwrap().is_none());
+    assert_eq!(stored(&runtime, &url, id), Some(("delivered".to_owned(), 1)));
+    let spent = runtime.block_on(db.fail_spent_orchestrator_event(ann, id, 0, listed[0].tries)).unwrap();
+    assert_eq!(spent.map(|event| (event.key, event.tab)), Some(("reply:ISS-1".to_owned(), Some("t1".to_owned()))));
+    assert!(runtime.block_on(db.fail_spent_orchestrator_event(ann, id, 0, listed[0].tries)).unwrap().is_none());
     assert_eq!(stored(&runtime, &url, id), Some(("failed".to_owned(), 1)));
 }
 
@@ -163,6 +166,7 @@ fn a_live_claim_at_max_tries_is_not_failed_by_a_second_claim() {
     let last = runtime.block_on(db.claim_orchestrator_event(ann, id, "mac", 60, 3600, 1)).unwrap().unwrap();
     assert_eq!(last.tries, 1);
     assert!(runtime.block_on(db.claim_orchestrator_event(ann, id, "box", 60, 3600, 1)).unwrap().is_none());
+    assert!(runtime.block_on(db.fail_spent_orchestrator_event(ann, id, 3600, 1)).unwrap().is_none());
     assert_eq!(stored(&runtime, &url, id), Some(("claimed".to_owned(), 1)));
 }
 
@@ -489,6 +493,60 @@ fn a_captain_report_waits_for_an_offline_host_and_reaches_it_once_when_it_connec
     assert_eq!(events_kept(&hub.runtime, &url, ann), 1, "and stores nothing new");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(typed(), 1, "and types nothing again");
+}
+
+#[test]
+fn an_event_whose_deliveries_ran_out_is_failed_and_says_so_in_agent_activity() {
+    let hub = TestHub::start("orch_spent");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (mac, machine_token) = account::register_machine(&hub.url, &token, "mac", "linux").unwrap();
+    let host = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        cmd => RawReply::Err(format!("not in this test: {cmd}")),
+    });
+    client.wait_machines(&[("mac", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let report = serde_json::to_value(WakeEvent::Report { report: captain_report(&mac.id, "/w/site", "tab-1a-3") }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &report)).unwrap());
+    let news = json!({ "kind": "pull_request", "news": { "url": PR, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def5678", "checks": ["lint"] } } });
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "ci:41", "pull_request", &news)).unwrap());
+    // Both spent their five deliveries on a host that took neither, the news last on the Orchestrator `tab-go`.
+    let url = format!("{}/{}", postgres(), hub.database);
+    hub.runtime.block_on(async {
+        let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        db.execute("update orchestrator_events set tries = 5, machine = $2, tab = case when key = 'ci:41' then 'tab-go' end where account = $1", &[&ann, &mac.id]).await.unwrap();
+    });
+
+    hub.runtime.block_on(deliver(hub.hub().clone(), account));
+
+    assert_eq!(host.calls("orchestrator_wake"), 0, "a spent event is not offered again");
+    for key in ["report:1", "ci:41"] {
+        let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, key)).unwrap().unwrap();
+        assert_eq!(row.state, "failed", "{key}");
+    }
+    let rows = client.hub(json!({ "cmd": "agent_audit" })).unwrap();
+    let field = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_owned();
+    let mut shown: Vec<[String; 6]> = rows.as_array().unwrap().iter().map(|r| ["machine_name", "tab", "role", "action", "outcome", "detail"].map(|name| field(r, name))).collect();
+    shown.sort();
+    let ran_out = "the global Orchestrator never took it: its 5 deliveries ran out";
+    assert_eq!(
+        shown,
+        [
+            ["mac", "tab-1a-3", "captain", "report_to_orchestrator", "failed", ran_out].map(str::to_owned),
+            ["mac", "tab-go", "global_orchestrator", "wake_orchestrator", "failed", ran_out].map(str::to_owned),
+        ],
+        "each shows once under who it came from: {rows}"
+    );
+    let args: Vec<String> = rows.as_array().unwrap().iter().map(|r| field(r, "args")).collect();
+    assert!(args.iter().any(|a| a.contains("Done: PR #12 is open.")), "the report's text: {args:?}");
+    assert!(args.iter().any(|a| a.contains("checks failed")), "the news's line: {args:?}");
+
+    hub.runtime.block_on(deliver(hub.hub().clone(), hub.runtime.block_on(hub.hub().account(ann)).unwrap()));
+    assert_eq!(client.hub(json!({ "cmd": "agent_audit" })).unwrap().as_array().unwrap().len(), 2, "a failed event is shown once");
 }
 
 #[test]
