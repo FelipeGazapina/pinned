@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// How much of the end of an agent's transcript a card reads. A line longer than this leaves fewer steps.
@@ -156,14 +157,17 @@ struct Seen {
     tail: Tail,
 }
 
-/// What a scan read of each agent, so an agent whose files kept their sizes costs a stat.
+/// What a scan read of each agent, so an agent whose files kept their sizes costs a stat. Each
+/// session folder has its own lock, so a scan reading one never holds up a scan of another.
 #[derive(Default)]
-pub struct Cache(HashMap<PathBuf, Seen>);
+pub struct Cache(Mutex<HashMap<PathBuf, Arc<Mutex<HashMap<PathBuf, Seen>>>>>);
 
 /// Every agent in `dir`, a session's `subagents` folder, in the order they were spawned. `process`
 /// is when the tab's claude started, while it runs.
-pub fn scan(dir: &Path, cache: &mut Cache, process: Option<SystemTime>) -> Vec<Subagent> {
+pub fn scan(dir: &Path, cache: &Cache, process: Option<SystemTime>) -> Vec<Subagent> {
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let folder = cache.0.lock().unwrap().entry(dir.to_path_buf()).or_default().clone();
+    let mut cache = folder.lock().unwrap();
     let mut found = vec![];
     for entry in entries.flatten() {
         let meta_file = entry.path();
@@ -174,15 +178,15 @@ pub fn scan(dir: &Path, cache: &mut Cache, process: Option<SystemTime>) -> Vec<S
         let log_stat = std::fs::metadata(&log).ok();
         let sizes = (log_stat.as_ref().map_or(0, |s| s.len()), meta_stat.len());
         let written = log_stat.as_ref().unwrap_or(&meta_stat).modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let cached = cache.0.get(&meta_file);
+        let cached = cache.get(&meta_file);
         // A meta file being rewritten doesn't parse, so the agent shows as last read until the next scan.
         let meta = cached.is_none_or(|seen| seen.sizes != sizes).then(|| std::fs::read(&meta_file).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok())).flatten();
         if let Some(meta) = meta {
             let tail = log_stat.as_ref().and_then(|stat| read_tail(&log, stat.len()).ok()).unwrap_or(Tail { last: Last::Busy, updated: String::new(), steps: vec![] });
             let born = cached.map(|seen| seen.born).unwrap_or_else(|| log_stat.as_ref().unwrap_or(&meta_stat).created().unwrap_or(SystemTime::UNIX_EPOCH));
-            cache.0.insert(meta_file.clone(), Seen { sizes, born, meta, tail });
+            cache.insert(meta_file.clone(), Seen { sizes, born, meta, tail });
         }
-        let Some(seen) = cache.0.get(&meta_file) else { continue };
+        let Some(seen) = cache.get(&meta_file) else { continue };
         let agent = Subagent {
             id,
             tool: seen.meta.tool_use_id.clone(),
@@ -200,7 +204,7 @@ pub fn scan(dir: &Path, cache: &mut Cache, process: Option<SystemTime>) -> Vec<S
         };
         found.push((seen.born, meta_file, agent));
     }
-    cache.0.retain(|file, _| file.parent() != Some(dir) || found.iter().any(|(_, f, _)| f == file));
+    cache.retain(|file, _| found.iter().any(|(_, f, _)| f == file));
     found.sort_by(|a, b| (a.0, &a.2.id).cmp(&(b.0, &b.2.id)));
     found.into_iter().map(|(_, _, agent)| agent).collect()
 }
@@ -290,7 +294,7 @@ mod tests {
         write("agent-a2.meta.json", r#"{"agentType":"general-purpose","description":"Check the tests","toolUseId":"toolu_9","spawnDepth":2,"parentAgentId":"a1"}"#);
         write("agent-a2.jsonl", &String::from_utf8(lines(&[PROMPT, r#"{"type":"assistant","isSidechain":true,"uuid":"y","timestamp":"t6","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"TODO"}}]}}"#])).unwrap());
         write("notes.txt", "not an agent");
-        let mut cache = Cache::default();
+        let cache = Cache::default();
         let mapped = Subagent {
             id: "a1".into(),
             tool: "toolu_1".into(),
@@ -322,14 +326,45 @@ mod tests {
             steps: vec![grep.clone()],
             undelivered: false,
         };
-        assert_eq!(scan(dir.path(), &mut cache, Some(SystemTime::UNIX_EPOCH)), vec![mapped.clone(), checking.clone()]);
-        assert_eq!(scan(dir.path(), &mut cache, None)[1].state, State::Stopped, "an agent of a claude that is gone stopped");
+        assert_eq!(scan(dir.path(), &cache, Some(SystemTime::UNIX_EPOCH)), vec![mapped.clone(), checking.clone()]);
+        assert_eq!(scan(dir.path(), &cache, None)[1].state, State::Stopped, "an agent of a claude that is gone stopped");
 
         let mut log = std::fs::OpenOptions::new().append(true).open(dir.path().join("agent-a2.jsonl")).unwrap();
         std::io::Write::write_all(&mut log, &lines(&[r#"{"type":"user","isSidechain":true,"uuid":"z","timestamp":"t7","message":{"content":[{"type":"tool_result","tool_use_id":"g1","content":"No matches found"}]}}"#])).unwrap();
-        let grown = scan(dir.path(), &mut cache, Some(SystemTime::UNIX_EPOCH));
+        let grown = scan(dir.path(), &cache, Some(SystemTime::UNIX_EPOCH));
         let found = Item::Result { tool: "g1".into(), at: "t7".into(), error: false, text: "No matches found".into(), links: vec![] };
         assert_eq!(grown, vec![mapped, Subagent { updated: "t7".into(), steps: vec![grep, found], ..checking }]);
-        assert_eq!(scan(&dir.path().join("missing"), &mut cache, None), vec![]);
+        assert_eq!(scan(&dir.path().join("missing"), &cache, None), vec![]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_of_one_session_does_not_wait_for_a_scan_still_reading_another() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let (slow, quick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let meta = slow.path().join("agent-s1.meta.json");
+        let fifo = std::ffi::CString::new(meta.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::write(quick.path().join("agent-q1.meta.json"), r#"{"description":"Quick look"}"#).unwrap();
+        let names = |agents: Vec<Subagent>| agents.into_iter().map(|a| a.name).collect::<Vec<_>>();
+        let cache = Cache::default();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let reading = s.spawn(|| scan(slow.path(), &cache, None));
+            // Opening the pipe to write succeeds once the slow scan has it open to read, and that scan then waits for what is written.
+            let mut writer = loop {
+                match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&meta) {
+                    Ok(writer) => break writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => std::thread::yield_now(),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            s.spawn(|| done.send(names(scan(quick.path(), &cache, None))));
+            let quick_agents = finished.recv_timeout(Duration::from_secs(30));
+            std::io::Write::write_all(&mut writer, br#"{"description":"Slow look"}"#).unwrap();
+            drop(writer);
+            assert_eq!(quick_agents, Ok(vec!["Quick look".to_owned()]), "the quick scan waited for the slow one");
+            assert_eq!(names(reading.join().unwrap()), ["Slow look"]);
+        });
     }
 }

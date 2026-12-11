@@ -393,7 +393,7 @@ mod tests {
         child.call(&call("Bash", json!({ "command": "ls" })), "m");
         child.end("", "m", Tokens::default(), 0);
         assert_eq!(thread::subagent(log.file(), &agent.id).as_deref(), Some(child.file()));
-        let found = crate::subagents::scan(&log.file().with_extension("").join("subagents"), &mut Default::default(), None);
+        let found = crate::subagents::scan(&log.file().with_extension("").join("subagents"), &Default::default(), None);
         assert_eq!((found[0].name.as_str(), found[0].kind.as_str(), found[0].state), ("Reader", "research", crate::subagents::State::Done));
     }
 }
