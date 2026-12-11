@@ -1028,17 +1028,22 @@ function globalReportsHtml(user, t, tab, first, by, reports) {
   return `${lead}<section class="reports" aria-label="Reports from Captains"><div class="reports-head">${label}</div>${rows}</section>`;
 }
 
-/** One Captain's report: its project's tile, who sent it, its machine and the Captain's state now,
- * over what it says; Review when a thread of the project waits on the user, and Open thread. The
- * time shows on hover. A long report folds to a few lines under "Show more", which `key` in
- * `t.open` opens. `captain` is what `reportCaptainHtml` reads; a row drawn without it still draws. */
+/** One Captain's report as a card like a worker's: its project's tile, a title and a short summary
+ * of what it did, and under them who sent it, its machine and the Captain's state now. Review shows
+ * when a thread of the project waits on the user. Pressing the card opens the whole report in place
+ * of the summary, with Listen and Open thread, which `key` in `t.open` keeps open. The time shows on
+ * hover. `captain` is what `reportCaptainHtml` reads; a row drawn without it still draws. */
 function reportRowHtml(report, at, t, key, captain) {
   const none = report.text.trim() === "(no reply)";
-  const long = !none && isLongText(report.text);
-  const clamped = long && !t?.open.has(key);
-  const body = none ? "<p>Captain didn't write a reply. Open its thread.</p>" : markdown(report.text);
+  const digest = none ? { title: "Captain didn't write a reply", summary: "Open its thread." } : reportDigest(report.text);
+  const title = digest.title || `Captain ${report.project}`;
+  const open = !!t?.open.has(key);
   const opens = `data-report-machine="${esc(report.machineId)}" data-report-tab="${esc(report.tabId)}" data-report-project="${esc(report.project)}"`;
-  return `<div class="report-row">${captain?.mono ?? ""}<div class="main"><div class="head"><button type="button" class="who" ${opens} title="Open this thread">Captain ${esc(report.project)}</button><span class="where">${esc(report.machineName)}${esc(captain?.where ?? "")}</span>${captain?.chips ?? ""}${whenHtml(at, "when")}${typeof listenButtonHtml === "function" ? listenButtonHtml(`listen:${key}`, none ? "" : report.text) : ""}</div><div class="body md${clamped ? " clamped" : ""}">${body}</div>${long ? `<button type="button" class="show-full" data-toggle="${esc(key)}" aria-expanded="${!clamped}">${clamped ? "Show more" : "Show less"}</button>` : ""}</div>${captain?.review ?? ""}<button type="button" class="open-thread" ${opens}>Open thread</button></div>`;
+  const head = `<div class="report-head"><button type="button" class="report-toggle" data-toggle="${esc(key)}" aria-expanded="${open}" aria-label="${open ? "Collapse" : "Expand"} ${esc(title)}"></button>${captain?.mono ?? ""}<span class="report-text"><span class="report-title">${esc(title)}</span>${digest.summary && !open ? `<span class="report-summary">${esc(digest.summary)}</span>` : ""}<span class="report-meta"><button type="button" class="who" ${opens} title="Open this thread">Captain ${esc(report.project)}</button><span class="where">${esc(report.machineName)}${esc(captain?.where ?? "")}</span>${captain?.chips ?? ""}</span></span>${captain?.review ?? ""}${whenHtml(at, "when")}${icon("chevron-right", "chev")}</div>`;
+  if (!open) return `<div class="report-row">${head}</div>`;
+  const body = none ? "<p>Captain didn't write a reply. Open its thread.</p>" : markdown(report.text);
+  const listen = typeof listenButtonHtml === "function" ? listenButtonHtml(`listen:${key}`, none ? "" : report.text) : "";
+  return `<div class="report-row" data-open>${head}<div class="report-body"><div class="body md">${body}</div><div class="report-actions">${listen}<button type="button" class="open-thread" ${opens}>Open thread</button></div></div></div>`;
 }
 
 /** Whether a message is long enough to fold: past 600 characters or 8 lines. */
