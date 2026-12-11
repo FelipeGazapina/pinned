@@ -11,7 +11,7 @@ use pinned_core::account::Credentials;
 use pinned_core::accounts::{self, Provider};
 use pinned_core::agent::{session_env, Subject, CAPTAIN_CONNECTOR, DELEGATE_CONNECTOR, INTERACTIVE_CONNECTOR};
 use pinned_core::connectors::{unix_millis, BoxAccess, BoxEndRelease, BoxPermission, BoxSize, BoxStep, Connectors, FixedClaim, Placement, Run};
-use pinned_core::delegate::{BoxTarget, Delegator, DelegatorKind, Origin, RemoteEnd, Request, RunTarget, TaskOutcome, TaskRecord, TaskUsage};
+use pinned_core::delegate::{driver_provider, BoxTarget, Delegator, DelegatorKind, Origin, RemoteEnd, Request, RunTarget, TaskOutcome, TaskRecord, TaskUsage};
 use pinned_core::surface::ActorRole;
 use pinned_core::global_orchestrator::BusyPolicy;
 use serde::{Deserialize, Serialize};
@@ -1012,6 +1012,17 @@ fn token_kept(connectors: &Connectors, account: &str, project: Option<&str>) -> 
     })
 }
 
+/// Refuses a box worker on a provider a box can't run, named by `driverKind` or by a built-in
+/// account id, before any box is reserved: a box runs Claude Code only.
+fn provider_refusal(account: Option<&str>, driver_kind: Option<&str>) -> Result<(), String> {
+    let built_in = account.and_then(|id| Provider::ALL.into_iter().find(|provider| provider.spec().builtin == id));
+    let kind = driver_kind.map(driver_provider).transpose()?;
+    match built_in.into_iter().chain(kind).find_map(Provider::box_refusal) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// A project's short name: its repository's, else its folder's.
 fn project_short<'a>(folder: Option<&'a str>, repo: Option<&'a str>) -> Option<&'a str> {
     repo.and_then(machine::repo_name)
@@ -1517,9 +1528,7 @@ impl Boxes {
         self.agents_have_room(hub, account).await?;
         let asked = Subject::LinearIssue { issue: format!("workers of {} {}", origin.machine_name, origin.tab) };
         allowed(&connectors, connectors.box_access().worker, "Workers", DELEGATE_CONNECTOR, &asked).await?;
-        if request.target.driver_kind.as_deref().is_some_and(|kind| kind != "claude") {
-            return Err("a box runs Claude Code only: leave driverKind out".into());
-        }
+        provider_refusal(request.target.account.as_deref(), request.target.driver_kind.as_deref())?;
         let repo = boxed.repo.or(repo).as_deref().and_then(origin_repo).ok_or("a box clones a GitHub repository, and this thread's origin is none: pass target.box.repo as owner/repo")?;
         let claude = match request.target.account.take().filter(|name| !name.is_empty()) {
             Some(named) => {
@@ -3165,6 +3174,18 @@ mod tests {
         // A workflow run reserves no row either: the kind is fresh, so the hub creates its box and stores none.
         assert!(matches!(connectors.claim_fixed_row("proposed"), Ok(FixedClaim::Create)));
         assert_eq!(connectors.box_access().workflow, BoxPermission::Fresh);
+    }
+
+    #[test]
+    fn a_box_worker_on_a_provider_other_than_claude_is_refused_with_the_providers_name() {
+        let antigravity = "Antigravity can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Antigravity worker on one of your machines, or pick a Claude Code account for the box.";
+        assert_eq!(provider_refusal(Some("antigravity"), None), Err(antigravity.into()), "the built-in Antigravity account, before its missing Claude token");
+        assert_eq!(provider_refusal(Some("work"), Some("antigravity")), Err(antigravity.into()));
+        assert_eq!(provider_refusal(None, Some("codex")), Err("Codex can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Codex worker on one of your machines, or pick a Claude Code account for the box.".into()));
+        assert_eq!(provider_refusal(Some("cursor"), Some("cursor")), Err("Cursor can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Cursor worker on one of your machines, or pick a Claude Code account for the box.".into()));
+        assert_eq!(provider_refusal(Some("work"), Some("claude")), Ok(()));
+        assert_eq!(provider_refusal(Some("claude"), None), Ok(()));
+        assert_eq!(provider_refusal(None, Some("gemini")), Err("driverKind must be claude, codex, cursor or antigravity, not \"gemini\"".into()));
     }
 
     #[test]
