@@ -359,7 +359,7 @@ function clearPendingGuiDraw() {
   pendingGui = null;
 }
 
-function scheduleGuiDraw({ sidebar = false, thread = false } = {}) {
+function scheduleGuiDraw({ sidebar = false, thread = false, composer = false } = {}) {
   if (typeof requestAnimationFrame !== "function") {
     if (sidebar) renderSidebar({ repaintThread: !thread });
     if (thread && active) {
@@ -367,10 +367,11 @@ function scheduleGuiDraw({ sidebar = false, thread = false } = {}) {
       else if (threadOf(active).unsupported) renderUnsupported();
       else renderThread();
     }
+    if (composer && active) renderComposer(active);
     return;
   }
   if (!pendingGui) {
-    pendingGui = { sidebar: false, thread: false };
+    pendingGui = { sidebar: false, thread: false, composer: false };
     pendingGuiRaf = requestAnimationFrame(() => {
       const draw = pendingGui;
       pendingGuiRaf = 0;
@@ -382,10 +383,12 @@ function scheduleGuiDraw({ sidebar = false, thread = false } = {}) {
         else if (threadOf(active).unsupported) renderUnsupported();
         else renderThread();
       }
+      if (draw.composer && active) renderComposer(active);
     });
   }
   pendingGui.sidebar ||= sidebar;
   pendingGui.thread ||= thread;
+  pendingGui.composer ||= composer;
 }
 
 function renderGui() {

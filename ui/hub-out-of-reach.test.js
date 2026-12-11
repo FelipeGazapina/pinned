@@ -62,10 +62,48 @@ test("the footer counts this Mac online in the app even when the hub last saw ev
     vm.runInContext("showMachines(machinesFromHub, {})", Object.assign(context, { machinesFromHub: offline }));
     return here(context.machineCounts());
   };
-  const stubs = { hub: { transport: () => ({}) }, setTabs() {}, refreshTabs: async () => {}, retryUploadImages() {}, refreshSyncStopped() {}, render() {}, settingsOpen: () => false };
+  const stubs = { hub: { transport: () => ({}) }, applyTabs() {}, refreshTabs: async () => {}, retryUploadImages() {}, refreshSyncStopped() {}, render() {}, settingsOpen: () => false };
   assert.deepEqual(hubSays(signedIn(stubs).context), { machinesOnline: 1, machinesTotal: 2 });
   const web = signedIn({ ...stubs, TAURI: null, account: { machine_id: null, email: "owner@example.test" }, machines: new Map() }).context;
   assert.deepEqual(hubSays(web), { machinesOnline: 0, machinesTotal: 2 }, "the web page has no machine of its own to count");
+});
+
+test("a hub frame with two machines' tab lists draws the tabs once", () => {
+  const main = read("main.js");
+  const rendered = [];
+  const tabs = [];
+  const { context } = signedIn({
+    hub: { transport: () => ({}) },
+    tabs,
+    active: null,
+    closing: new Set(),
+    keyOf: (machine, id) => `${machine}:${id}`,
+    tabByKey: (key) => tabs.find((tab) => tab.key === key),
+    removeTab() {},
+    updateView(tab, view) {
+      tab.view = view;
+    },
+    addTab(machine, view) {
+      tabs.push({ key: `${machine}:${view.id}`, machine, view });
+    },
+    placeTabs() {},
+    refreshProjects() {},
+    activate() {},
+    retryUploadImages() {},
+    refreshSyncStopped() {},
+    render: () => rendered.push(tabs.map((tab) => tab.key).join(" ")),
+    settingsOpen: () => false,
+    setTimeout,
+    clearTimeout,
+  });
+  vm.runInContext(`${main.slice(main.indexOf("function setTabs"), main.indexOf("/** The machine's accounts"))}\n${fn(main, "showMachines")}`, context);
+  const machinesFromHub = [
+    { id: "m-mini", name: "mac-mini", os: "macos", online: true, version: "0.18.7" },
+    { id: "m-air", name: "macbook-air", os: "macos", online: true, version: "0.18.7" },
+  ];
+  const tabsByMachine = { "m-mini": [{ id: "t1", cwd: "/work/site" }], "m-air": [{ id: "t2", cwd: "/work/api" }] };
+  vm.runInContext("showMachines(machinesFromHub, tabsByMachine)", Object.assign(context, { machinesFromHub, tabsByMachine }));
+  assert.deepEqual(rendered, ["m-mini:t1 m-air:t2"]);
 });
 
 test("Settings, Machines shows this Mac's row from what the app knows while the hub never sent its view", () => {
