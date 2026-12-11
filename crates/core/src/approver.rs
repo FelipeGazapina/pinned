@@ -3,8 +3,11 @@
 //! pull request opened in a project of the global orchestrator's machine gets one too
 //! (`unjudged`): a read-only session with the account's "Approver" worker profile scores it, its
 //! report goes on the pull request, and the rule below, not the agent, decides whether GitHub
-//! auto-merge goes on or the pull request waits for the user. `Machine::approve_finished_pr` and
-//! `Machine::sweep_new_prs` run it; this module has no I/O but the record file.
+//! auto-merge goes on or the pull request waits for the user. Only a pull request a Captain or a
+//! worker opened with `gh pr create` (`Opened`), as the GitHub user this machine's `gh` is signed
+//! in as, can merge by itself (`origin_rule`); any other is only scored.
+//! `Machine::approve_finished_pr` and `Machine::sweep_new_prs` run it; this module has no I/O but
+//! its record files.
 
 use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::taste::{ModelRef, Taste, Tastes};
@@ -18,11 +21,16 @@ pub const NAME: &str = "Approver";
 /// The score a merge needs when the owner set no threshold.
 pub const DEFAULT_THRESHOLD: u8 = crate::work_board::MERGE_BAR;
 /// What `gh pr view --json` reads.
-pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,changedFiles,files,labels,statusCheckRollup,author,isCrossRepository";
+pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,changedFiles,files,labels,statusCheckRollup,author,isCrossRepository,createdAt";
 const REASONS: usize = 10;
 const REASON_CHARS: usize = 300;
 const RECORD_FILE: &str = "approvals.json";
 const RECORD_KEEP: usize = 500;
+const OPENED_FILE: &str = "opened.json";
+/// How long before its `gh pr create` call, and after its result returned, a pull request GitHub
+/// says opened still counts as the one that call opened: clocks differ.
+const OPEN_BEFORE: u64 = 60;
+const OPEN_AFTER: u64 = 120;
 
 /// How the Approver's report on a pull request starts, so a machine sees one another machine posted.
 pub const REPORT_MARK: &str = "**pinned Approver**";
@@ -208,6 +216,8 @@ pub struct Pr {
     pub author: String,
     /// Its branch is in another repository, as a fork's is.
     pub fork: bool,
+    /// Unix seconds GitHub says it opened.
+    pub created: Option<u64>,
 }
 
 impl Pr {
@@ -242,6 +252,7 @@ impl Pr {
             pending: checks.iter().filter(pending).map(name).collect(),
             author: view["author"]["login"].as_str().unwrap_or_default().to_owned(),
             fork: view["isCrossRepository"] == true,
+            created: view["createdAt"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).and_then(|at| u64::try_from(at.timestamp()).ok()),
         }
     }
 }
@@ -367,8 +378,11 @@ pub enum Hold {
     KindFiles { kind: Kind, file: String },
     /// It comes from a fork.
     Fork,
-    /// Its author may not push to the repository, or pinned could not tell: why, in words.
-    Outsider(String),
+    /// No Captain or worker opened it with `gh pr create`, or pinned could not tell: why, in words.
+    NotPinned(String),
+    /// Someone other than the GitHub user this machine's `gh` is signed in as opened it, or pinned
+    /// could not tell: why, in words.
+    NotOwner(String),
     /// Something that clears without anyone: checks still running or not started, GitHub still
     /// working out whether it merges cleanly, or pinned unable to read GitHub or run the Approver
     /// now. pinned looks again at the same head (`Approval::retry`).
@@ -394,7 +408,7 @@ impl Hold {
             Hold::KindNever(kind) => format!("a {} never merges by itself in this project", kind.noun()),
             Hold::KindFiles { kind, file } => format!("the Approver called it a {}, but it changes {file}, which is not one", kind.noun()),
             Hold::Fork => "it comes from a fork, and only a branch of this repository merges by itself".into(),
-            Hold::Outsider(why) => why.clone(),
+            Hold::NotPinned(why) | Hold::NotOwner(why) => why.clone(),
             Hold::OverKind { kind, size, severity, limit } => format!(
                 "a {} {} of {} risk is over this project's limit for a {}: up to {} with {} risk",
                 size.name(),
@@ -523,27 +537,29 @@ fn test_file(path: &str) -> bool {
         || (name.starts_with("test_") && name.ends_with(".py"))
 }
 
-/// Only someone who may push to the repository has a pull request merge by itself, and never from
-/// a fork: the Approver judges text its author wrote. `permission` is GitHub's answer for the
-/// author (admin, maintain, write, triage, read or none) or why pinned could not read it.
-pub fn author_rule(pr: &Pr, permission: Result<&str, &str>) -> Vec<Hold> {
+/// Only a pull request a Captain or a worker opened merges by itself, and only when the GitHub user
+/// this machine's `gh` is signed in as (`viewer`, or why pinned could not read it) opened it, never
+/// from a fork: the Approver judges text its author wrote. `claim` is the `gh pr create` call that
+/// opened it, which counts only when GitHub says the pull request opened around that call: one
+/// that failed on a pull request already open names an older one.
+pub fn origin_rule(pr: &Pr, claim: Option<&Opened>, viewer: Result<&str, &str>) -> Vec<Hold> {
     if pr.fork {
         return vec![Hold::Fork];
     }
-    let who = if pr.author.is_empty() { "its author" } else { pr.author.as_str() };
-    match permission {
-        Ok("admin" | "maintain" | "write") => vec![],
-        Ok(_) => vec![Hold::Outsider(format!("{who} cannot push to this repository, and only the pull request of someone who can merges by itself"))],
-        Err(why) => vec![Hold::Outsider(format!("pinned could not read whether {who} can push to this repository: {}", crate::pinned_lines::flat(why, 200)))],
+    let Some(claim) = claim else {
+        return vec![Hold::NotPinned("pinned did not open this pull request, and only one a Captain or a worker opened merges by itself".into())];
+    };
+    let (from, to) = (claim.called_at.saturating_sub(OPEN_BEFORE), claim.seen_at.max(claim.called_at).saturating_add(OPEN_AFTER));
+    if !pr.created.is_some_and(|at| (from..=to).contains(&at)) {
+        return vec![Hold::NotPinned("this pull request was not opened by pinned's create call, so it waits for your review".into())];
     }
-}
-
-/// `owner/name` of a pull request's GitHub URL.
-pub fn repo_of(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/")?;
-    let mut parts = rest.split('/');
-    let (owner, name) = (parts.next()?, parts.next()?);
-    (!owner.is_empty() && !name.is_empty() && parts.next() == Some("pull")).then(|| format!("{owner}/{name}"))
+    let who = if pr.author.is_empty() { "its author" } else { pr.author.as_str() };
+    match viewer.map(str::trim) {
+        Ok(me) if !me.is_empty() && !pr.author.is_empty() && pr.author.eq_ignore_ascii_case(me) => vec![],
+        Ok(me) if !me.is_empty() => vec![Hold::NotOwner(format!("{who} opened it, not {me}, and only pull requests opened by {me} merge by themselves"))],
+        Ok(_) => vec![Hold::NotOwner("pinned could not read which GitHub user this machine is signed in as".into())],
+        Err(why) => vec![Hold::NotOwner(format!("pinned could not read which GitHub user this machine is signed in as: {}", crate::pinned_lines::flat(why, 200)))],
+    }
 }
 
 /// What pinned did with a pull request, as the PR list shows it.
@@ -686,9 +702,11 @@ pub fn latest<'a>(records: &'a [Approval], url: &str, head: &str) -> Option<&'a 
     records.iter().rev().find(|a| a.url == url && a.head == head)
 }
 
-/// Whether `head` of the pull request at `url` has its last word: an approval that is not `retry`.
-pub fn settled(records: &[Approval], url: &str, head: &str) -> bool {
-    latest(records, url, head).is_some_and(|a| !a.retry)
+/// Whether `head` of the pull request at `url` has its last word for this run: a non-retry record
+/// settles a score-only run, while a by-rule run (`!score_only`) is not held back by an earlier
+/// score-only record (such as a sweep that ran before the worker finished).
+pub fn settled(records: &[Approval], url: &str, head: &str, score_only: bool) -> bool {
+    latest(records, url, head).is_some_and(|a| !a.retry && (score_only || a.score_only.is_none()))
 }
 
 /// Keeps `approval` in `dir`, dropping the oldest past `RECORD_KEEP`. Approvers that finish
@@ -729,6 +747,44 @@ fn change(dir: Option<&Path>, edit: impl FnOnce(&mut Vec<Approval>) -> bool) -> 
         return Ok(());
     }
     crate::fsx::replace(&file, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?, None, None)
+}
+
+/// A pull request a Captain or a worker opened: its Bash `gh pr create` call and the pull request
+/// URL its `tool_result` printed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub url: String,
+    /// Unix seconds of the Bash `gh pr create` call.
+    pub called_at: u64,
+    /// Unix seconds when its `tool_result` returned.
+    pub seen_at: u64,
+}
+
+/// Keeps `opened` in `dir`, dropping the oldest past `RECORD_KEEP`. The first claim on a pull
+/// request stays: a later `gh pr create` on it failed, as it was open already.
+pub fn record_opened(dir: Option<&Path>, opened: Opened) -> Result<(), String> {
+    static OPENED_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(dir) = dir else { return Ok(()) };
+    let _one = OPENED_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = dir.join(OPENED_FILE);
+    let mut all: Vec<Opened> = match std::fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{} could not be read, so it was left as it is: {e}", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(format!("{} could not be read: {e}", file.display())),
+    };
+    if all.iter().any(|kept| kept.url == opened.url) {
+        return Ok(());
+    }
+    all.push(opened);
+    let extra = all.len().saturating_sub(RECORD_KEEP);
+    all.drain(..extra);
+    crate::fsx::replace(&file, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?, None, None)
+}
+
+/// The claim kept in `dir` that a Captain or a worker opened the pull request at `url`.
+pub fn opened_of(dir: Option<&Path>, url: &str) -> Option<Opened> {
+    let bytes = std::fs::read(dir?.join(OPENED_FILE)).ok()?;
+    serde_json::from_slice::<Vec<Opened>>(&bytes).ok()?.into_iter().find(|kept| kept.url == url)
 }
 
 /// pinned's own Approver profile, for an account without one. Saved, it becomes the account's.
@@ -883,18 +939,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_branch_of_someone_who_can_push_merges_by_itself() {
-        let mine = Pr { author: "felipe".into(), ..Pr::default() };
-        for permission in ["admin", "maintain", "write"] {
-            assert_eq!(author_rule(&mine, Ok(permission)), [], "{permission}");
+    fn only_a_pull_request_pinned_opened_as_this_machines_github_user_merges_by_itself() {
+        let at = |rfc: &str| u64::try_from(chrono::DateTime::parse_from_rfc3339(rfc).unwrap().timestamp()).unwrap();
+        let claim = Opened { url: "https://github.com/acme/site/pull/12".into(), called_at: at("2026-12-07T10:00:00Z"), seen_at: at("2026-12-07T10:00:20Z") };
+        let mine = Pr { author: "Felipe".into(), created: Some(at("2026-12-07T10:00:10Z")), ..Pr::default() };
+        assert_eq!(origin_rule(&mine, Some(&claim), Ok("felipe\n")), [], "the same login in another case");
+        assert_eq!(origin_rule(&Pr { fork: true, ..mine.clone() }, Some(&claim), Ok("felipe")), [Hold::Fork], "a fork never merges by itself, whoever opened it");
+        assert_eq!(texts_of(origin_rule(&mine, None, Ok("felipe"))), ["pinned did not open this pull request, and only one a Captain or a worker opened merges by itself"]);
+        let not_created = "this pull request was not opened by pinned's create call, so it waits for your review";
+        for created in [Some(at("2026-12-07T09:58:59Z")), Some(at("2026-12-07T10:02:21Z")), None] {
+            assert_eq!(texts_of(origin_rule(&Pr { created, ..mine.clone() }, Some(&claim), Ok("felipe"))), [not_created], "{created:?}");
         }
-        assert_eq!(texts_of(author_rule(&Pr { author: "stranger".into(), ..Pr::default() }, Ok("read"))), ["stranger cannot push to this repository, and only the pull request of someone who can merges by itself"]);
-        assert_eq!(author_rule(&Pr { fork: true, ..mine.clone() }, Ok("admin")), [Hold::Fork], "a fork never merges by itself, whoever opened it");
-        assert_eq!(texts_of(author_rule(&mine, Err("HTTP 404: Not Found"))), ["pinned could not read whether felipe can push to this repository: HTTP 404: Not Found"]);
-        let read = Pr::read(&json!({ "author": { "login": "stranger" }, "isCrossRepository": true }));
-        assert_eq!((read.author.as_str(), read.fork), ("stranger", true));
-        assert_eq!(repo_of("https://github.com/acme/site/pull/12").as_deref(), Some("acme/site"));
-        assert_eq!(repo_of("https://gitlab.com/acme/site/pull/12"), None);
+        for created in [at("2026-12-07T09:59:00Z"), at("2026-12-07T10:02:20Z")] {
+            assert_eq!(origin_rule(&Pr { created: Some(created), ..mine.clone() }, Some(&claim), Ok("felipe")), [], "{created}");
+        }
+        assert_eq!(texts_of(origin_rule(&Pr { author: "collaborator".into(), ..mine.clone() }, Some(&claim), Ok("felipe"))), ["collaborator opened it, not felipe, and only pull requests opened by felipe merge by themselves"]);
+        assert_eq!(texts_of(origin_rule(&Pr { author: String::new(), ..mine.clone() }, Some(&claim), Ok("felipe"))), ["its author opened it, not felipe, and only pull requests opened by felipe merge by themselves"]);
+        assert_eq!(texts_of(origin_rule(&mine, Some(&claim), Ok(" "))), ["pinned could not read which GitHub user this machine is signed in as"]);
+        assert_eq!(texts_of(origin_rule(&mine, Some(&claim), Err("HTTP 401: Bad credentials"))), ["pinned could not read which GitHub user this machine is signed in as: HTTP 401: Bad credentials"]);
+        let read = Pr::read(&json!({ "author": { "login": "stranger" }, "isCrossRepository": true, "createdAt": "2026-12-07T10:00:10Z" }));
+        assert_eq!((read.author.as_str(), read.fork, read.created), ("stranger", true, Some(at("2026-12-07T10:00:10Z"))));
+        assert_eq!(Pr::read(&json!({ "createdAt": "yesterday" })).created, None);
+    }
+
+    #[test]
+    fn the_first_claim_on_a_pull_request_is_kept_and_the_oldest_go_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = |n: u64, at: u64| Opened { url: format!("https://github.com/acme/site/pull/{n}"), called_at: at, seen_at: at + 5 };
+        assert_eq!(opened_of(Some(dir.path()), &claim(1, 0).url), None);
+        record_opened(Some(dir.path()), claim(1, 100)).unwrap();
+        record_opened(Some(dir.path()), claim(1, 900)).unwrap();
+        assert_eq!(opened_of(Some(dir.path()), &claim(1, 0).url), Some(claim(1, 100)), "a later create call on it failed");
+        for n in 2..=RECORD_KEEP as u64 + 1 {
+            record_opened(Some(dir.path()), claim(n, n)).unwrap();
+        }
+        assert_eq!(opened_of(Some(dir.path()), &claim(1, 0).url), None, "the oldest dropped");
+        assert_eq!(opened_of(Some(dir.path()), &claim(2, 0).url), Some(claim(2, 2)));
+        record_opened(None, claim(3, 3)).unwrap();
+        assert_eq!(opened_of(None, &claim(2, 0).url), None);
     }
 
     fn texts_of(holds: Vec<Hold>) -> Vec<String> {
@@ -1130,18 +1212,22 @@ mod tests {
         let running = json!([{ "name": "test", "status": "IN_PROGRESS", "conclusion": "" }]);
         for waiting in [approval(view("MERGEABLE", running.clone()), &reply(95, "small", "low")), approval(view("UNKNOWN", json!([{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }])), &reply(95, "small", "low")), approval(view("MERGEABLE", json!([])), &reply(95, "small", "low"))] {
             assert_eq!((waiting.outcome, waiting.retry), (Outcome::Human, true), "{:?}", waiting.holds);
-            assert!(!settled(std::slice::from_ref(&waiting), "u", "9f2c"), "a hold for now is not the last word on the head");
+            assert!(!settled(std::slice::from_ref(&waiting), "u", "9f2c", false), "a hold for now is not the last word on the head");
         }
         let below = approval(view("MERGEABLE", running), &reply(80, "small", "low"));
         assert_eq!((below.outcome, below.retry), (Outcome::Human, false), "a low score holds whatever the checks do");
-        assert!(settled(&[below], "u", "9f2c"));
+        assert!(settled(&[below], "u", "9f2c", false));
         let failing = approval(view("MERGEABLE", json!([{ "name": "test", "status": "COMPLETED", "conclusion": "FAILURE" }])), &reply(95, "small", "low"));
         assert!(!failing.retry, "a failed check needs a push, which starts a new run");
         let unread: Result<Verdict, Hold> = Err(Hold::ForNow("no account".into()));
         let later = Approval::new(&pr(&["src/parser.rs"]), &unread, &[Hold::ForNow("no account on this machine can run the Approver now".into())], 1);
         assert!(later.retry && later.notice().contains("no account on this machine can run the Approver now. pinned looks again once that clears."), "{}", later.notice());
         let merged = Approval::new(&pr(&["src/parser.rs"]), &verdict(&reply(95, "small", "low")), &[], 1);
-        assert!(!merged.retry && settled(&[merged], "https://github.com/acme/site/pull/12", "9f2c"));
+        assert!(!merged.retry && settled(&[merged], "https://github.com/acme/site/pull/12", "9f2c", false));
+        let mut swept = Approval::new(&pr(&["src/parser.rs"]), &verdict(&reply(95, "small", "low")), &[Hold::ScoreOnly("not pinned".into())], 1);
+        swept.score_only = Some("not pinned".into());
+        assert!(settled(std::slice::from_ref(&swept), "https://github.com/acme/site/pull/12", "9f2c", true), "settled for another score-only sweep");
+        assert!(!settled(&[swept], "https://github.com/acme/site/pull/12", "9f2c", false), "a score-only record does not block a by-rule run");
     }
 
     #[test]
@@ -1234,7 +1320,7 @@ mod tests {
         drop_holds_for_now(Some(&dir), url).unwrap();
         let kept = records(Some(&dir));
         assert_eq!(kept, [word, other], "the hold for now of #12 is gone");
-        assert!(!settled(&kept, url, &held.head), "its head has no last word");
+        assert!(!settled(&kept, url, &held.head, false), "its head has no last word");
         assert_eq!(latest(&kept, url, &held.head), None, "the PR list shows nothing on it");
         let _ = std::fs::remove_dir_all(dir);
     }
