@@ -228,25 +228,41 @@ svg.pierre { color-scheme: var(--g-scheme); }
 .changes li .path .tail { flex: none; white-space: pre; }
 .changes li .add { margin-left: auto; }
 
-/* A few changed files: a card that lists each by its path, its counts beside it. */
-.changes.flat { margin: 0 0 14px; border: 1px solid var(--g-input); border-radius: 12px; background: transparent; overflow: hidden; line-height: 1.45; }
-.changes.flat .head { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-bottom: 1px solid var(--g-border); }
-.changes.flat .count { font-size: 12.5px; font-weight: 600; }
-.changes.flat .head :is(.add, .del) { font: 12px var(--g-mono); }
+/* A few changed files: a quiet single-line collapsible bar by default, expanding on click to list each file. */
+.changes.flat { margin: 2px 0 12px; border: 1px solid rgb(var(--g-ink-rgb) / 0.07); border-radius: 10px; background: rgb(var(--g-ink-rgb) / 0.015); overflow: hidden; line-height: 1.45; }
+.changes.flat .head { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 6px; border-bottom: 1px solid var(--g-border); }
+.changes.flat[data-expanded="false"] .head { border-bottom-color: transparent; }
+.changes.flat[data-expanded="false"] > ul { display: none; }
+.changes.flat .head-toggle { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 6px; border-radius: 7px; color: inherit; cursor: pointer; }
+.changes.flat .head-toggle:hover { background: rgb(var(--g-ink-rgb) / 0.035); }
+.changes.flat .head-toggle .chev { width: 13px; height: 13px; color: var(--g-muted); stroke-width: 2; transition: transform 0.14s ease; flex: none; }
+.changes.flat[data-expanded="true"] .head-toggle .chev { transform: rotate(90deg); }
+.changes.flat .count { font-size: 12.5px; font-weight: 500; color: rgb(var(--g-fg-rgb) / 0.9); }
+.changes.flat .head :is(.add, .del) { font: 11.5px var(--g-mono); }
 .changes.flat .spacer { flex: 1; }
-.changes.flat .open-diff { margin: 0; height: 24px; padding: 0 9px; border: 1px solid rgb(var(--g-ink-rgb) / 0.1); border-radius: 6px; background: transparent; color: var(--g-fg); font-size: 12px; font-weight: 400; }
-.changes.flat .open-diff:hover { background: var(--g-hover); }
-.changes.flat ul { padding: 0; }
-.changes.flat li { gap: 10px; height: 30px; padding: 0 12px; border-radius: 0; font: 12.5px var(--g-sans); }
-.changes.flat li .path { color: var(--g-fg); }
+.changes.flat .open-diff { margin: 0; height: 24px; padding: 0 9px; border: 1px solid rgb(var(--g-ink-rgb) / 0.08); border-radius: 6px; background: transparent; color: var(--g-side-muted); font-size: 11.5px; font-weight: 500; }
+.changes.flat .open-diff:hover { background: var(--g-hover); color: var(--g-fg); border-color: rgb(var(--g-ink-rgb) / 0.14); }
+.changes.flat ul { padding: 4px 0; }
+.changes.flat li { gap: 10px; height: 29px; padding: 0 12px; border-radius: 0; font: 12.5px var(--g-sans); }
+.changes.flat li .path { color: rgb(var(--g-fg-rgb) / 0.88); }
 .changes.flat.shown { border-radius: 10px; }
-.changes.flat.shown .head { border-bottom: 0; }
+.changes.flat.shown .head { border-bottom: 0; padding-left: 12px; }
 .changes.flat .in-panel { font-size: 12px; color: var(--g-side-muted); }
-.changes.flat li :is(.add, .del) { font: 12px var(--g-mono); }
+.changes.flat li :is(.add, .del) { font: 11.5px var(--g-mono); }
 .changes.flat :is(.add, .del) { font-variant-numeric: tabular-nums; }
 .changes.flat .add { color: var(--g-add); }
 .changes.flat .del { color: color-mix(in srgb, var(--g-del) 80%, white); }
 .changes.flat li .add { margin-left: 0; }
+
+/* Clean T3-like conversation breathing room, softer inline code, and no floating version watermark in GUI mode. */
+body[data-mode="gui"] #version { display: none; }
+.turn .user { padding-bottom: 18px; }
+.turn .bubble { padding: 10px 15px; border-radius: 18px; border: 1px solid rgb(var(--g-ink-rgb) / 0.055); }
+.assistant.md { line-height: 1.55; color: rgb(var(--g-fg-rgb) / 0.92); }
+.md code { padding: 1.5px 5px; border-radius: 5px; border-color: rgb(var(--g-ink-rgb) / 0.07); background: rgb(var(--g-ink-rgb) / 0.035); }
+.work { margin-bottom: 12px; }
+.work > summary { font-size: 12.5px; color: rgb(var(--g-muted-rgb) / 0.85); }
+.pr-line { margin: 2px 0 12px; font-size: 12.5px; }
 
 #thread .earlier { display: flex; align-items: center; gap: 12px; width: 100%; margin: 0 0 16px; color: var(--g-muted); font-size: 12px; }
 #thread .resume-banner { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--g-border); border-radius: 12px; background: var(--g-raised); }

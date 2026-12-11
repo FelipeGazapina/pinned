@@ -36,6 +36,13 @@ visibleInterval(() => {
       if (at && at.textContent !== text) at.textContent = text;
     }
   }
+  const detailsBtn = document.getElementById("toggle-details");
+  if (detailsBtn && active) {
+    const stats = headStatsLabel(active);
+    const tip = stats ? `Thread details (⇧⌘B) · ${stats}` : "Thread details (⇧⌘B)";
+    if (detailsBtn.title !== tip) detailsBtn.title = tip;
+  }
+  if (active && typeof detailsCard !== "undefined" && !detailsCard.hidden) renderDetails(active);
 }, 1000);
 
 /** The global orchestrator's header: its name, where it runs, and its Memory and Way of working.
@@ -44,13 +51,16 @@ const ORCHESTRATOR_GLYPH = `<svg viewBox="0 0 24 24" fill="none" stroke="current
 function orchestratorCrumbHtml(tab) {
   const name = projectName(tab);
   const host = globalHostMachine();
-  const where = host ? `Runs on ${machineName(host)} · ${machines.get(host)?.view.online ? "all projects" : "offline"}` : "";
-  return `<span class="orchestrator-mark">${ORCHESTRATOR_GLYPH}</span><button type="button" class="title" aria-haspopup="menu" aria-label="Thread actions for ${esc(name)}" data-tip="${esc(name)}"><h2 class="text">${esc(name)}</h2>${icon("chevron-down", "chev")}</button>${where ? `<span class="orchestrator-where">${esc(where)}</span>` : ""}${headStatsHtml(tab)}<span class="orchestrator-actions"><button type="button" data-orchestrator-memory>Memory</button><button type="button" data-orchestrator-taste>Way of working</button></span>`;
+  const hostOnline = host ? machines.get(host)?.view.online === true : false;
+  const where = host && (machines.size > 1 || !hostOnline) ? `Runs on ${machineName(host)} · ${hostOnline ? "all projects" : "offline"}` : "";
+  const railBtn = typeof captainsRailClosed === "function" && captainsRailClosed() ? `<button type="button" data-orchestrator-rail>Captains</button>` : "";
+  return `<span class="orchestrator-mark">${ORCHESTRATOR_GLYPH}</span><button type="button" class="title" aria-haspopup="menu" aria-label="Thread actions for ${esc(name)}" data-tip="${esc(name)}"><h2 class="text">${esc(name)}</h2>${icon("chevron-down", "chev")}</button>${where ? `<span class="orchestrator-where">${esc(where)}</span>` : ""}${headStatsHtml(tab)}<span class="orchestrator-actions">${railBtn}<button type="button" data-orchestrator-memory>Memory</button><button type="button" data-orchestrator-taste>Way of working</button></span>`;
 }
 
 crumbEl.addEventListener("click", (e) => {
   const parent = tabByKey(e.target.closest("[data-parent-thread]")?.dataset.parentThread);
   if (parent) activate(parent);
+  if (e.target.closest("[data-orchestrator-rail]") && typeof toggleCaptainsRail === "function") toggleCaptainsRail(false);
   if (e.target.closest("[data-orchestrator-memory]") && active) addSurface(active, { id: "memory", kind: "memory" });
   if (e.target.closest("[data-orchestrator-taste]")) {
     tasteUi.scope = { kind: "captains" };
