@@ -68,6 +68,8 @@ struct LiveApproval {
     score_only: Option<&'static str>,
 }
 
+/// Why the Approver of a pull request that no Captain or worker opened only scores it.
+const NOT_OPENED_BY_PINNED: &str = "no Captain or worker of pinned opened it, so pinned only scores it";
 /// Why the Approver only scores a pull request while the global orchestrator's auto-merge is off.
 const AUTO_MERGE_OFF: &str = "auto-merge is off, so pinned only scores it";
 /// How often the machine that hosts the global orchestrator looks for new pull requests to score.
@@ -1291,6 +1293,12 @@ impl Tab {
     /// comes with its env, which a copy of it would run with too.
     fn has_a_standing(&self) -> bool {
         matches!(role_of(&self.env), Some((Role::Orchestrator, _))) || global::is_global(&self.env) || taste::is_chat(&self.env) || self.env.iter().any(|(k, _)| k == CONNECTOR_ENV)
+    }
+
+    /// A Captain or a worker of this machine that may write: the pull requests it opens are
+    /// pinned's (`approver::origin_rule`).
+    fn opens_prs(&self) -> bool {
+        !global::is_global(&self.env) && !self.reads_only() && self.origin.is_none() && matches!(role_of(&self.env), Some((Role::Orchestrator | Role::Worker, _)))
     }
 
     /// The session's mode reads only: plan, or the mode a read-only worker runs in.
@@ -4251,7 +4259,7 @@ impl Machine {
     fn take_push(&self, author: &str) -> Option<LiveApproval> {
         let settings = self.global_settings();
         let seat = self.tab(author, |t| {
-            let finished = t.status == Some(AgentStatus::Done) && !global::is_global(&t.env) && !t.reads_only() && t.origin.is_none();
+            let finished = t.status == Some(AgentStatus::Done) && t.opens_prs();
             let seat = role_of(&t.env).filter(|(role, _)| matches!(role, Role::Orchestrator | Role::Worker));
             finished.then(|| {
                 t.tally.unjudged_push()?;
@@ -4322,7 +4330,7 @@ impl Machine {
         if !live.pr.open || live.pr.draft {
             return self.leave_quietly(&live.pr.url);
         }
-        if live.pr.head.is_empty() || approver::settled(&records, &live.pr.url, &live.pr.head) {
+        if live.pr.head.is_empty() || approver::settled(&records, &live.pr.url, &live.pr.head, live.score_only.is_some()) {
             return self.free_approval(&live.pr.url);
         }
         let diff = match gh(&["pr", "diff", "--", &live.pr.url]) {
@@ -4488,18 +4496,16 @@ impl Machine {
         };
         if by_rule && verdict.is_ok() {
             holds.extend(approver::kind_rule(&verdict, &now));
-            let permission = match approver::repo_of(&now.url) {
-                _ if now.fork => Ok(String::new()),
-                Some(repo) if !now.author.is_empty() => {
-                    let asked = format!("repos/{repo}/collaborators/{}/permission", now.author);
-                    workspace::run(&live.cwd, path, "gh", &["api", &asked, "--jq", ".permission"]).map(|out| out.trim().to_owned()).map_err(|e| match e {
-                        workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
-                        workspace::Failure::Said(said) => said,
-                    })
-                }
-                _ => Err("GitHub named no author".to_owned()),
+            let claim = approver::opened_of(self.orchestration_dir.as_deref(), &now.url);
+            // `origin_rule` holds a fork or a pull request pinned did not open before it asks who this machine is.
+            let viewer = match claim {
+                Some(_) if !now.fork => workspace::run(&live.cwd, path, "gh", &["api", "user", "--jq", ".login"]).map_err(|e| match e {
+                    workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                    workspace::Failure::Said(said) => said,
+                }),
+                _ => Ok(String::new()),
             };
-            holds.extend(approver::author_rule(&now, permission.as_deref().map_err(String::as_str)));
+            holds.extend(approver::origin_rule(&now, claim.as_ref(), viewer.as_deref().map_err(String::as_str)));
         }
         holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
         let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
@@ -4620,7 +4626,7 @@ impl Machine {
             let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
             let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
             let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
-            let score_only = approval.score_only.is_some().then_some(AUTO_MERGE_OFF);
+            let score_only = approval.score_only.as_deref().map(|why| if why == AUTO_MERGE_OFF { AUTO_MERGE_OFF } else { NOT_OPENED_BY_PINNED });
             let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only };
             self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
             held = true;
@@ -7248,7 +7254,9 @@ impl Machine {
     /// With Approve every pull request on, on the machine that hosts the global orchestrator:
     /// every `SWEEP_EVERY`, the open pull requests of each GitHub repository of a project here are
     /// listed, and the first one `approver::unjudged` names gets its Approver, while no other
-    /// Approver starts or runs here. It merges as one a Captain or a worker finished would.
+    /// Approver starts or runs here. It is only scored and reported, never merged. One a Captain or
+    /// a worker opened, or a Captain's or worker's tab links, is left to their push
+    /// (`approve_finished_pr`).
     fn sweep_new_prs(&self) {
         let settings = self.global_settings();
         if !settings.approve_every_pr || !settings.host {
@@ -7272,6 +7280,9 @@ impl Machine {
             let listed = workspace::run(&project, self.launch.path_env.as_deref(), "gh", &["pr", "list", "--state", "open", "--limit", "50", "--json", approver::SWEEP_FIELDS]);
             let Some(list) = listed.ok().and_then(|out| serde_json::from_str::<Value>(&out).ok()) else { continue };
             for (number, url) in approver::unjudged(&list, &records, now) {
+                if approver::opened_of(self.orchestration_dir.as_deref(), &url).is_some() || self.tabs.lock().unwrap().values().any(|t| t.opens_prs() && t.tally.pr.as_ref().is_some_and(|pr| pr.url == url)) {
+                    continue;
+                }
                 {
                     let mut approvals = self.approvals.lock().unwrap();
                     if approvals.contains_key(&url) {
@@ -7281,8 +7292,7 @@ impl Machine {
                 }
                 let author = self.find_tab(&role_env(Role::Orchestrator, &project)).unwrap_or_default();
                 let pr = approver::Pr { number, url, ..approver::Pr::default() };
-                let score_only = (!settings.auto_merge).then_some(AUTO_MERGE_OFF);
-                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only };
+                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only: Some(NOT_OPENED_BY_PINNED) };
                 return self.start_approval_in_background(live);
             }
         }
@@ -9894,18 +9904,25 @@ impl Machine {
         let turns = tally.turns;
         // Held from before the session is checked, so a save before its drop lands after this one.
         let mut costs = self.session_costs.lock().unwrap();
-        let record = self
+        let (record, opened) = self
             .tab(tab, |t| {
                 if t.claude_session.as_ref() != Some(&session) {
-                    return None;
+                    return (None, vec![]);
                 }
                 let record = session_costs::record(&session, &tally, t.title.clone(), &t.cwd, &t.account.id, unix_now());
+                let opened = if t.opens_prs() { tally.take_opened() } else { vec![] };
                 t.tally = tally;
-                record
+                (record, opened)
             })
             .ok()?;
         if let Some(record) = record {
             costs.save(record, unix_now());
+        }
+        drop(costs);
+        for claim in opened {
+            if let Err(error) = approver::record_opened(self.orchestration_dir.as_deref(), claim) {
+                eprintln!("pinned: a pull request a Captain or worker opened was not kept: {error}");
+            }
         }
         Some(turns)
     }
@@ -28490,6 +28507,14 @@ Review each worker's diff before you accept its work.";
         use super::*;
 
         const URL: &str = "https://github.com/acme/site/pull/12";
+        /// When every turn's lines are written, and when GitHub says PR #12 opened.
+        const OPENED_AT: &str = "2026-12-07T10:00:00Z";
+        /// A turn's Bash call that opens PR #12.
+        const OPENS: &str = "git add -A && git commit -m 'Fix the parser' && git push -u origin fix && gh pr create --fill";
+        /// A turn's Bash call that pushes to PR #12, opened before.
+        const PUSHES: &str = "git add -A && git commit -m 'Fix the parser' && git push";
+        /// A turn's Bash call that only reads PR #12.
+        const READS: &str = "gh pr view 12 --json state";
 
         /// A Captain on a machine whose `gh` is fake, with auto-merge `on`, its last turn pushing
         /// PR #12 that changes `files`. Returns the machine, its folder and the Captain's tab.
@@ -28528,12 +28553,12 @@ Review each worker's diff before you accept its work.";
             git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"api repos/acme/site/collaborators/\"*) cat \"$here/permission\" 2>/dev/null || echo write ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"api user\") echo felipe ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
             let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": head(&dir), "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
-                "author": { "login": "felipe" }, "isCrossRepository": false, "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+                "author": { "login": "felipe" }, "isCrossRepository": false, "createdAt": OPENED_AT, "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
             std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
@@ -28552,22 +28577,27 @@ Review each worker's diff before you accept its work.";
             crate::taste::AutoMergeLimits { bug: any, chore: any, docs: any, test: any, feature: any, refactor: any }
         }
 
-        /// `author`'s turn on `model` pushes to PR #12 and ends.
+        /// `author`'s turn on `model` opens PR #12 and ends.
         fn finish_turn(m: &Machine, author: &str, model: Option<&str>) {
-            end_turn(m, author, model, true);
+            end_turn(m, author, model, OPENS);
+        }
+
+        /// `author`'s turn on `model` pushes to PR #12 without `gh pr create`, and ends.
+        fn push_turn(m: &Machine, author: &str, model: Option<&str>) {
+            end_turn(m, author, model, PUSHES);
         }
 
         /// `author`'s turn on `model` ends, its transcript written as Claude Code writes it: the
-        /// prompt, a Bash call (`git push` when `pushes`, else a read of the pull request), the
-        /// `pr-link` line Claude Code writes while the branch has PR #12, and the turn's duration.
-        fn end_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
-            write_turn(m, author, model, pushes);
+        /// prompt, the Bash call `command`, the `pr-link` line Claude Code writes while the branch
+        /// has PR #12, and the turn's duration.
+        fn end_turn(m: &Machine, author: &str, model: Option<&str>, command: &str) {
+            write_turn(m, author, model, command);
             m.record_event(done(author, "Opened PR #12."));
         }
 
         /// `end_turn`'s lines in the transcript, before the turn's end is told.
-        fn write_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
-            write_turn_in(m, author, &format!("s-{author}"), model, pushes);
+        fn write_turn(m: &Machine, author: &str, model: Option<&str>, command: &str) {
+            write_turn_in(m, author, &format!("s-{author}"), model, command);
         }
 
         /// The transcript of the conversation `session`, which `author`'s tab holds.
@@ -28576,16 +28606,19 @@ Review each worker's diff before you accept its work.";
         }
 
         /// `write_turn` into the conversation `session`.
-        fn write_turn_in(m: &Machine, author: &str, session: &str, model: Option<&str>, pushes: bool) {
+        fn write_turn_in(m: &Machine, author: &str, session: &str, model: Option<&str>, command: &str) {
             use std::io::Write;
             let work = m.accounts.get("work").unwrap();
             let file = transcript(m, session);
             m.tab(author, |t| (t.account, t.claude_session, t.model) = (work, Some(session.to_owned()), model.map(str::to_owned))).unwrap();
-            let command = if pushes { "git add -A && git commit -m 'Fix the parser' && git push -u origin fix" } else { "gh pr view 12 --json state" };
-            let at = "2026-12-07T10:00:00Z";
+            let at = OPENED_AT;
+            static TOOL_ID: AtomicU64 = AtomicU64::new(1);
+            let tool = format!("t{}", TOOL_ID.fetch_add(1, Ordering::Relaxed));
+            let output = if command.contains("gh pr create") { format!("Creating pull request\n{URL}\n") } else { "ok".to_owned() };
             let lines = [
                 json!({ "type": "user", "timestamp": at, "isSidechain": false, "message": { "role": "user", "content": "Fix the parser." } }),
-                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": command } }] } }),
+                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "tool_use", "id": tool, "name": "Bash", "input": { "command": command } }] } }),
+                json!({ "type": "user", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "tool_result", "tool_use_id": tool, "content": output, "is_error": false }] } }),
                 json!({ "type": "pr-link", "prNumber": 12, "prUrl": URL, "prRepository": "acme/site", "timestamp": at }),
                 json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "text", "text": "Done." }] } }),
                 json!({ "type": "system", "subtype": "turn_duration", "durationMs": 60_000 }),
@@ -28745,10 +28778,17 @@ Review each worker's diff before you accept its work.";
             std::fs::write(dir.join("bin/pr.json"), on_github(view)).unwrap();
             git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
             let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            approver::record_opened(Some(&dir.join("config")), opened_claim()).unwrap();
             approver::record(Some(&dir.join("config")), Approval::new(&pr, &given, holds, unix_now())).unwrap();
             m.quit();
             drop(m);
             (restarted(&dir), dir)
+        }
+
+        /// The claim a Captain's `gh pr create` of PR #12 at `OPENED_AT` leaves.
+        fn opened_claim() -> approver::Opened {
+            let at = chrono::DateTime::parse_from_rfc3339(OPENED_AT).unwrap().timestamp() as u64;
+            approver::Opened { url: URL.into(), called_at: at, seen_at: at }
         }
 
         /// A machine started again over the folder `dir`, with its tabs restored.
@@ -28783,7 +28823,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_turn_that_did_not_push_starts_no_approver_though_its_transcript_links_the_pr() {
             let (m, dir, captain) = captain_before_pr(temp("approver-no-push"), true, &["src/parser.rs"]);
-            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), READS);
             wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()), "a turn that only read the pull request");
@@ -28793,7 +28833,7 @@ Review each worker's diff before you accept its work.";
             m.record_event(done(&approver, &verdict(85, "small", "low")));
             settled(&dir);
             push_commit(&dir);
-            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), READS);
             wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 3);
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(m.approver_of_url(URL), None, "a later turn that did not push leaves the new head alone too");
@@ -28803,7 +28843,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_push_starts_the_approver_though_another_reader_counted_its_turn_before_the_stats_of_its_end() {
             let (m, dir, captain) = captain_before_pr(temp("approver-late-stats"), true, &["src/parser.rs"]);
-            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), OPENS);
             assert_eq!(m.read_stats(&captain), Some(1), "the pass over working tabs read the turn's duration first");
             m.record_event(done(&captain, "Opened PR #12."));
             approver_tab(&m);
@@ -29060,7 +29100,7 @@ Review each worker's diff before you accept its work.";
         }
 
         #[test]
-        fn the_hosts_sweep_judges_a_new_pull_request_no_captain_opened_once_by_the_projects_rule() {
+        fn the_hosts_sweep_scores_a_new_pull_request_no_captain_opened_once_and_never_merges_it() {
             let (m, dir, _) = captain_before_pr(temp("approver-sweep"), true, &["src/parser.rs"]);
             git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
             let opened = chrono::DateTime::from_timestamp(unix_now() as i64 - 600, 0).unwrap().to_rfc3339();
@@ -29073,9 +29113,10 @@ Review each worker's diff before you accept its work.";
             let approver = approver_tab(&m);
             m.record_event(done(&approver, &verdict(97, "small", "low")));
             let kept = settled(&dir);
-            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Merge, vec![]), "the project lets it merge, as it would a worker's");
+            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Human, vec![NOT_OPENED_BY_PINNED.to_owned()]), "opened by the same GitHub user, but not by pinned");
+            assert_eq!(kept.score_only.as_deref(), Some(NOT_OPENED_BY_PINNED), "kept, so a hold for now restored after a restart still never merges");
             let log = gh_log(&dir);
-            assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && merged(&log), "{log}");
+            assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log), "{log}");
             wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
             m.last_sweep.store(0, Ordering::Relaxed);
             m.sweep_new_prs();
@@ -29109,7 +29150,7 @@ Review each worker's diff before you accept its work.";
             m.sweep_new_prs();
             wait_for("the sweep's hold kept", || approver::records(Some(&dir.join("config"))).len() == 2);
             let kept = approver::records(Some(&dir.join("config"))).pop().unwrap();
-            assert_eq!((kept.retry, kept.score_only.as_deref()), (true, Some(AUTO_MERGE_OFF)), "a restart restores why it only scores");
+            assert_eq!((kept.retry, kept.score_only.as_deref()), (true, Some(NOT_OPENED_BY_PINNED)), "a restart restores why it only scores");
             assert!(!merged(&gh_log(&dir)));
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -29136,14 +29177,15 @@ Review each worker's diff before you accept its work.";
         }
 
         #[test]
-        fn a_pull_request_from_a_fork_or_from_someone_who_cannot_push_waits_for_the_user() {
-            let (m, dir, captain) = captain_before_pr(temp("approver-outsider"), true, &["src/parser.rs"]);
-            std::fs::write(dir.join("bin/permission"), "read\n").unwrap();
+        fn a_pull_request_from_a_fork_or_opened_by_another_github_user_waits_for_the_user() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-other-user"), true, &["src/parser.rs"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace("\"login\":\"felipe\"", "\"login\":\"collaborator\"")).unwrap();
             finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
             m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
             let kept = settled(&dir);
-            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Human, vec!["felipe cannot push to this repository, and only the pull request of someone who can merges by itself".to_owned()]));
-            assert!(gh_log(&dir).contains("api repos/acme/site/collaborators/felipe/permission --jq .permission"));
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Human, vec!["collaborator opened it, not felipe, and only pull requests opened by felipe merge by themselves".to_owned()]));
+            assert!(gh_log(&dir).contains("api user --jq .login"));
             assert!(!merged(&gh_log(&dir)));
             let _ = std::fs::remove_dir_all(dir);
 
@@ -29154,8 +29196,132 @@ Review each worker's diff before you accept its work.";
             m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
             let kept = settled(&dir);
             assert_eq!(kept.holds, ["it comes from a fork, and only a branch of this repository merges by itself"]);
-            assert!(!gh_log(&dir).contains("collaborators"), "a fork needs no permission read");
+            assert!(!gh_log(&dir).contains("api user"), "a fork needs no read of who this machine is");
             assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_to_a_pull_request_pinned_did_not_open_is_scored_and_reported_but_never_merged() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-pushed-only"), true, &["src/parser.rs"]);
+            push_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(99), Outcome::Human, vec!["pinned did not open this pull request, and only one a Captain or a worker opened merges by itself".to_owned()]), "felipe opened it, but outside pinned");
+            let log = gh_log(&dir);
+            assert!(log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log) && !log.contains("api user"), "{log}");
+            assert_eq!(approver::opened_of(Some(&dir.join("config")), URL), None);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_create_call_that_named_an_older_pull_request_does_not_let_it_merge() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-create-failed"), true, &["src/parser.rs"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace(OPENED_AT, "2026-12-01T10:00:00Z")).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Human, vec!["this pull request was not opened by pinned's create call, so it waits for your review".to_owned()]));
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_captains_push_to_a_pull_request_a_closed_worker_opened_merges() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-worker-opened"), true, &["src/parser.rs"]);
+            // The worker's turn end prices its usage, which would download the rates.
+            std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
+            let worker = delegate_task(&m, &captain, work(None, None))["tabId"].as_str().unwrap().to_owned();
+            finish_turn(&m, &worker, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(85, "small", "low")));
+            settled(&dir);
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            assert!(!m.close_tab(&worker));
+            assert_eq!(approver::opened_of(Some(&dir.join("config")), URL), Some(opened_claim()), "kept past the worker's tab");
+            let pushed = push_commit(&dir);
+            push_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            wait_for("the second last word", || approver::records(Some(&dir.join("config"))).len() == 2);
+            let kept = approver::records(Some(&dir.join("config"))).pop().unwrap();
+            assert_eq!((kept.outcome, kept.holds.clone(), kept.head.clone()), (Outcome::Merge, vec![], pushed.clone()));
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {pushed} -- {URL}")), "{}", gh_log(&dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_pull_request_opened_with_auto_merge_off_merges_at_a_push_once_it_is_on() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-opened-off"), false, &["src/parser.rs"]);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            wait_for("the claim kept", || approver::opened_of(Some(&dir.join("config")), URL).is_some());
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()));
+            m.set_global_settings(global::Settings { auto_merge: true, approve_every_pr: true, ..global::Settings::default() }).unwrap();
+            m.set_local_taste(&TasteScope::Captains, TastePatch { auto_merge: Some(true), auto_merge_limits: Some(any_size()), ..TastePatch::default() }).unwrap();
+            push_commit(&dir);
+            push_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Merge, vec![]));
+            assert!(merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_sweep_leaves_a_pull_request_a_captain_or_worker_works_on_or_opened_to_its_push() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-sweep-skips"), true, &["src/parser.rs"]);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let opened = chrono::DateTime::from_timestamp(unix_now() as i64 - 600, 0).unwrap().to_rfc3339();
+            std::fs::write(dir.join("bin/list.json"), json!([{ "number": 12, "url": URL, "isDraft": false, "createdAt": opened, "comments": [] }]).to_string()).unwrap();
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), PUSHES);
+            m.read_stats(&captain);
+            m.set_global_settings(global::Settings { host: true, auto_merge: true, approve_every_pr: true, ..global::Settings::default() }).unwrap();
+            let sweep = |m: &Machine| {
+                m.last_sweep.store(0, Ordering::Relaxed);
+                m.sweep_new_prs();
+                std::thread::sleep(Duration::from_millis(300));
+                m.approver_of_url(URL)
+            };
+            assert_eq!(sweep(&m), None, "the Captain's tab links it");
+            m.close_tab(&captain);
+            approver::record_opened(Some(&dir.join("config")), opened_claim()).unwrap();
+            assert_eq!(sweep(&m), None, "pinned opened it");
+            std::fs::remove_file(dir.join("config/opened.json")).unwrap();
+            sweep(&m);
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_swept_hold_for_now_from_before_a_restart_still_only_scores() {
+            let (m, dir, _) = captain_before_pr(temp("approver-boot-swept"), true, &["src/parser.rs"]);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            let mut held = Approval::new(&pr, &approver::verdict(&verdict(99, "small", "low")), &[approver::Hold::ForNow("checks still running: test".into())], unix_now());
+            held.score_only = Some(NOT_OPENED_BY_PINNED.into());
+            approver::record(Some(&dir.join("config")), held).unwrap();
+            m.quit();
+            drop(m);
+            let after = restarted(&dir);
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone(), kept.score_only.as_deref()), (Outcome::Human, vec![NOT_OPENED_BY_PINNED.to_owned()], Some(NOT_OPENED_BY_PINNED)));
+            assert!(!merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            wait_for("the step over", || !after.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_sweep_that_scored_before_the_captains_turn_ended_does_not_block_merging_by_rule() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-sweep-race"), true, &["src/parser.rs"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            let mut swept = Approval::new(&pr, &approver::verdict(&verdict(99, "small", "low")), &[approver::Hold::ScoreOnly(NOT_OPENED_BY_PINNED.into())], unix_now());
+            swept.score_only = Some(NOT_OPENED_BY_PINNED.into());
+            approver::record(Some(&dir.join("config")), swept).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            wait_for("the by-rule last word", || approver::records(Some(&dir.join("config"))).len() == 2);
+            let kept = approver::records(Some(&dir.join("config"))).pop().unwrap();
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Merge, vec![]));
+            assert!(merged(&gh_log(&dir)));
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -29283,7 +29449,7 @@ Review each worker's diff before you accept its work.";
             wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
             std::thread::sleep(Duration::from_millis(300));
             let records = approver::records(Some(&dir.join("config")));
-            assert!(!approver::settled(&records, URL, &head(&dir)), "{records:?}");
+            assert!(!approver::settled(&records, URL, &head(&dir), false), "{records:?}");
             assert_eq!(listed(&dir, &head(&dir)), None, "no hold on the PR list: {records:?}");
             assert!(!records.iter().any(|kept| kept.retry), "no start looks at it again: {records:?}");
             let log = gh_log(&dir);
@@ -29296,7 +29462,7 @@ Review each worker's diff before you accept its work.";
         /// Captain's tab and its session.
         fn restarted_over_a_pushed_turn(name: &str) -> (Arc<Machine>, PathBuf, String, String) {
             let (m, dir, captain) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
-            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), OPENS);
             let session = format!("s-{captain}");
             m.quit();
             drop(m);
@@ -29309,7 +29475,7 @@ Review each worker's diff before you accept its work.";
         fn next_turn_pushes_nothing(m: &Machine, dir: &Path, captain: &str, session: &str) {
             wait_for("the old turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 1);
             let logged = gh_log(dir);
-            write_turn_in(m, captain, session, Some("claude-sonnet-5-5"), false);
+            write_turn_in(m, captain, session, Some("claude-sonnet-5-5"), READS);
             m.record_event(done(captain, "Looked at PR #12."));
             wait_for("the new turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 2);
             std::thread::sleep(Duration::from_millis(500));
@@ -29342,7 +29508,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_push_after_the_transcript_was_replaced_by_a_shorter_one_is_judged() {
             let (m, dir, captain) = captain_before_pr(temp("approver-shrunk"), true, &["src/parser.rs"]);
-            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), READS);
             finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
             let approver = approver_tab(&m);
             m.record_event(done(&approver, &verdict(85, "small", "low")));
@@ -29396,7 +29562,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_turn_end_another_reader_already_counted_does_not_wait_for_a_line_that_is_read() {
             let (m, dir, captain) = captain_before_pr(temp("approver-counted-stats"), true, &["src/parser.rs"]);
-            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), OPENS);
             assert_eq!(m.read_stats(&captain), Some(1));
             let told = Instant::now();
             m.record_event(done(&captain, "Opened PR #12."));
@@ -29408,7 +29574,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_hold_for_now_from_before_a_restart_starts_an_approver_on_another_model_than_its_authors() {
             let (m, dir, captain) = captain_before_pr(temp("approver-boot-model"), true, &["src/parser.rs"]);
-            write_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), READS);
             git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
             let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
             let hold = approver::Hold::ForNow("pinned could not read the diff, so the Approver did not score it: HTTP 502".into());

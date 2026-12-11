@@ -1,7 +1,7 @@
 use crate::usage::{self, MessageId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -57,6 +57,12 @@ pub struct Tally {
     pub prompt_title: Option<String>,
     /// The first prompt went by, so no later line is read for it.
     pub prompted: bool,
+    /// Pending Bash `gh pr create` calls in the turn under way, by `tool_use` id -> Unix seconds.
+    creating: HashMap<String, u64>,
+    /// `tool_use` ids of `gh pr create` calls already read, so a replayed assistant line is ignored.
+    seen_creates: HashSet<String>,
+    /// Pull requests opened since the last `take_opened`.
+    opened: Vec<crate::approver::Opened>,
 }
 
 /// What marks an assistant line as a push of the conversation's own work: a Bash call that runs
@@ -138,6 +144,19 @@ impl Tally {
             let Ok(line) = serde_json::from_slice::<Line>(raw) else { continue };
             if line.kind.as_deref() == Some("assistant") && pushes(raw) {
                 self.pushed_in = Some(self.turns);
+                if has(raw, b"gh pr create") {
+                    if let Some(at) = line.timestamp.as_deref().and_then(unix_of) {
+                        for id in create_tool_ids(raw) {
+                            if self.seen_creates.insert(id.clone()) {
+                                self.creating.insert(id, at);
+                            }
+                        }
+                    }
+                }
+            }
+            if line.kind.as_deref() == Some("user") && !self.creating.is_empty() && has(raw, br#""tool_result""#) {
+                let seen_at = line.timestamp.as_deref().and_then(unix_of);
+                self.opened.extend(created_prs(raw, &mut self.creating, seen_at));
             }
             match (line.kind.as_deref(), line.subtype.as_deref()) {
                 (Some("cost-state"), _) => {
@@ -146,6 +165,7 @@ impl Tally {
                     }
                 }
                 (Some("system"), Some("turn_duration")) => {
+                    self.creating.clear();
                     if let Some(ms) = line.duration {
                         self.active_ms += ms;
                         self.turns += 1;
@@ -190,6 +210,11 @@ impl Tally {
         true
     }
 
+    /// The pull requests the conversation opened since the last call.
+    pub fn take_opened(&mut self) -> Vec<crate::approver::Opened> {
+        std::mem::take(&mut self.opened)
+    }
+
     pub fn stats(&self) -> ThreadStats {
         ThreadStats {
             active_ms: (self.turns > 0).then_some(self.active_ms),
@@ -206,8 +231,62 @@ impl Tally {
 
 /// Whether the assistant line `raw` holds a Bash call with one of `PUSH_MARKS`.
 fn pushes(raw: &[u8]) -> bool {
-    let has = |mark: &[u8]| raw.windows(mark.len()).any(|w| w == mark);
-    has(br#""name":"Bash""#) && PUSH_MARKS.iter().any(|mark| has(mark))
+    has(raw, br#""name":"Bash""#) && PUSH_MARKS.iter().any(|mark| has(raw, mark))
+}
+
+fn has(raw: &[u8], mark: &[u8]) -> bool {
+    raw.windows(mark.len()).any(|w| w == mark)
+}
+
+/// The `tool_use` ids on assistant line `raw` whose Bash command runs `gh pr create`.
+fn create_tool_ids(raw: &[u8]) -> Vec<String> {
+    let Ok(line) = serde_json::from_slice::<Value>(raw) else { return vec![] };
+    let Some(blocks) = line["message"]["content"].as_array() else { return vec![] };
+    blocks
+        .iter()
+        .filter(|b| b["type"] == "tool_use" && b["name"] == "Bash" && b["input"]["command"].as_str().is_some_and(|cmd| cmd.contains("gh pr create")))
+        .filter_map(|b| b["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned))
+        .collect()
+}
+
+/// Pull requests created by matching `tool_result` blocks on user line `raw` to pending create calls.
+fn created_prs(raw: &[u8], creating: &mut HashMap<String, u64>, seen_at: Option<u64>) -> Vec<crate::approver::Opened> {
+    let Ok(line) = serde_json::from_slice::<Value>(raw) else { return vec![] };
+    let Some(blocks) = line["message"]["content"].as_array() else { return vec![] };
+    let mut out = vec![];
+    for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+        let Some(called_at) = block["tool_use_id"].as_str().and_then(|id| creating.remove(id)) else { continue };
+        if block["is_error"] == true {
+            continue;
+        }
+        let text = result_text(&block["content"]);
+        if text.to_ascii_lowercase().contains("already exists") {
+            continue;
+        }
+        if let Some(url) = last_pr_url(&text) {
+            out.push(crate::approver::Opened { url, called_at, seen_at: seen_at.unwrap_or(called_at) });
+        }
+    }
+    out
+}
+
+fn result_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    content.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// The last pull request URL (`https://<host>/<owner>/<repo>/pull/<number>`) in `text`.
+fn last_pr_url(text: &str) -> Option<String> {
+    text.split_whitespace().rev().find_map(|token| {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.' | ';'));
+        let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://"))?;
+        let mut parts = rest.split('/');
+        let (host, owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let ok = !host.is_empty() && !owner.is_empty() && !repo.is_empty() && kind == "pull" && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none();
+        ok.then(|| trimmed.to_owned())
+    })
 }
 
 /// The title of the prompt on a user line, as the thread shows that prompt: `None` when the line
@@ -331,6 +410,49 @@ mod tests {
         assert_eq!(second.unjudged_push(), Some(1), "a second push is a new turn to judge");
         assert_eq!(tally_of(&[said, pr, TURN_60S]).unjudged_push(), None, "text that names a push is no push");
         assert_eq!((Tally::default().unjudged_push(), Tally::default().claim_push()), (None, false));
+    }
+
+    /// A Bash call of `command` with id `id` at `at`, as an assistant line holds it.
+    fn bash(id: &str, command: &str, at: Option<&str>) -> String {
+        let mut line = serde_json::json!({ "type": "assistant", "isSidechain": false, "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } }] } });
+        if let Some(at) = at {
+            line["timestamp"] = at.into();
+        }
+        line.to_string()
+    }
+
+    fn tool_result(id: &str, content: &str, is_error: bool, at: &str) -> String {
+        serde_json::json!({ "type": "user", "isSidechain": false, "timestamp": at, "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error }] } }).to_string()
+    }
+
+    fn pr_link(number: u64, at: &str) -> String {
+        serde_json::json!({ "type": "pr-link", "prNumber": number, "prUrl": format!("https://github.com/o/app/pull/{number}"), "prRepository": "o/app", "timestamp": at }).to_string()
+    }
+
+    fn opened(number: u64, called_at: &str, seen_at: &str) -> crate::approver::Opened {
+        crate::approver::Opened { url: format!("https://github.com/o/app/pull/{number}"), called_at: unix_of(called_at).unwrap(), seen_at: unix_of(seen_at).unwrap() }
+    }
+
+    #[test]
+    fn a_gh_pr_create_call_claims_only_the_url_in_its_own_tool_result() {
+        let create = bash("c1", "git push -u origin fix && gh pr create --fill", Some("2026-11-09T12:00:00.000Z"));
+        let stale_link = pr_link(628, "2026-11-09T12:00:01.000Z");
+        let ok = tool_result("c1", "Creating pull request\nhttps://github.com/o/app/pull/662\n", false, "2026-11-09T12:00:05.000Z");
+        let mut t = tally_of(&[&create, &stale_link, &ok, TURN_60S]);
+        assert_eq!(t.take_opened(), [opened(662, "2026-11-09T12:00:00.000Z", "2026-11-09T12:00:05.000Z")], "a stale pr-link between call and result does not steal the claim");
+        assert_eq!(t.take_opened(), [], "taken once");
+
+        let before = tally_of(&[&pr_link(583, "2026-11-09T12:00:00.000Z"), &bash("c2", "gh pr create --fill", Some("2026-11-09T12:00:01.000Z")), &tool_result("c2", "https://github.com/o/app/pull/583", false, "2026-11-09T12:00:04.000Z"), TURN_60S]);
+        assert_eq!(before.opened, [opened(583, "2026-11-09T12:00:01.000Z", "2026-11-09T12:00:04.000Z")], "a pr-link before the assistant line still claims from tool_result");
+
+        assert_eq!(tally_of(&[&bash("p1", "git push", Some("2026-11-09T12:00:00.000Z")), &tool_result("p1", "https://github.com/o/app/pull/92", false, "2026-11-09T12:00:02.000Z"), &pr_link(92, "2026-11-09T12:00:03.000Z"), TURN_60S]).opened, [], "a push without gh pr create");
+        assert_eq!(tally_of(&[&create, &tool_result("c1", "a pull request for branch fix already exists:\nhttps://github.com/o/app/pull/92", true, "2026-11-09T12:00:02.000Z"), TURN_60S]).opened, [], "an error result");
+        assert_eq!(tally_of(&[&create, &tool_result("c1", "a pull request for branch fix already exists:\nhttps://github.com/o/app/pull/92", false, "2026-11-09T12:00:02.000Z"), TURN_60S]).opened, [], "already exists even with is_error false");
+        assert_eq!(tally_of(&[&bash("c3", "gh pr create --fill", None), &tool_result("c3", "https://github.com/o/app/pull/92", false, "2026-11-09T12:00:02.000Z")]).opened, [], "a call with no time");
+        assert_eq!(tally_of(&[&create, TURN_60S, &ok, TURN_90S]).opened, [], "a pending create clears at turn end");
+
+        let replayed = tally_of(&[&create, &ok, TURN_60S, &create, &tool_result("c1", "https://github.com/o/app/pull/999", false, "2026-11-09T13:00:00.000Z"), TURN_90S]);
+        assert_eq!(replayed.opened, [opened(662, "2026-11-09T12:00:00.000Z", "2026-11-09T12:00:05.000Z")], "a replayed assistant line with the same tool_use id is ignored");
     }
 
     #[test]
