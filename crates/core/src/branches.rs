@@ -37,7 +37,15 @@ pub struct Ref {
 
 pub fn of(cwd: &Path, path: Option<&str>) -> Result<Branches, String> {
     let git = |args: &[&str]| run(cwd, path, "git", args).map_err(said);
-    let listed = git(&["for-each-ref", "--sort=-committerdate", "--format=%(HEAD)%00%(refname)%00%(worktreepath)", "refs/heads", "refs/remotes"])?;
+    let count = |args: &[&str]| git(args).ok().and_then(|n| n.trim().parse::<u32>().ok());
+    let (listed, status, default, remote) = std::thread::scope(|scope| {
+        let listed = scope.spawn(|| git(&["for-each-ref", "--sort=-committerdate", "--format=%(HEAD)%00%(refname)%00%(worktreepath)", "refs/heads", "refs/remotes"]));
+        let status = scope.spawn(|| git(&["status", "--porcelain=v2", "--branch", "-z", "-uall"]));
+        let default = scope.spawn(|| git(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]).ok().and_then(|r| r.trim().split_once('/').map(|(_, b)| b.to_owned())));
+        let remote = git(&["remote", "get-url", "origin"]).is_ok();
+        (listed.join().unwrap(), status.join().unwrap(), default.join().unwrap(), remote)
+    });
+    let (listed, status) = (listed?, status?);
     let mut refs: Vec<Ref> = vec![];
     for line in listed.lines() {
         let mut parts = line.split('\0');
@@ -53,49 +61,49 @@ pub fn of(cwd: &Path, path: Option<&str>) -> Result<Branches, String> {
     refs.retain(|r| !r.remote || !r.name.split_once('/').is_some_and(|(_, n)| locals.iter().any(|l| l == n)));
     refs.sort_by_key(|r| (!r.current, r.remote));
 
-    let status = git(&["status", "--porcelain=v2", "--branch"])?;
-    let mut out = Branches { refs, dirty: false, upstream: None, ahead: 0, behind: 0, default: None, remote: false, detached: false, ahead_of_default: None, changed: vec![] };
-    for line in status.lines() {
-        if line == "# branch.head (detached)" {
+    let mut out = Branches { refs, dirty: false, upstream: None, ahead: 0, behind: 0, default, remote, detached: false, ahead_of_default: None, changed: vec![] };
+    let mut untracked = vec![];
+    let mut records = status.split('\0').filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        if record == "# branch.head (detached)" {
             out.detached = true;
         }
         // A branch with no commit yet has no ref to list.
-        if let Some(head) = line.strip_prefix("# branch.head ").filter(|h| *h != "(detached)" && !out.refs.iter().any(|r| r.current)) {
+        if let Some(head) = record.strip_prefix("# branch.head ").filter(|h| *h != "(detached)" && !out.refs.iter().any(|r| r.current)) {
             out.refs.insert(0, Ref { name: head.into(), current: true, remote: false, worktree: false });
-        } else if let Some(upstream) = line.strip_prefix("# branch.upstream ") {
+        } else if let Some(upstream) = record.strip_prefix("# branch.upstream ") {
             out.upstream = Some(upstream.into());
-        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+        } else if let Some(ab) = record.strip_prefix("# branch.ab ") {
             let mut counts = ab.split(' ').map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
             (out.ahead, out.behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
-        } else if !line.starts_with('#') {
+        } else if !record.starts_with('#') {
             out.dirty = true;
+            // The path follows a fixed count of fields; a rename or copy is followed by its old path.
+            match record.split_once(' ') {
+                Some(("1", rest)) => out.changed.extend(rest.splitn(8, ' ').nth(7).map(str::to_owned)),
+                Some(("2", rest)) => {
+                    out.changed.extend(rest.splitn(9, ' ').nth(8).map(str::to_owned));
+                    records.next();
+                }
+                Some(("u", rest)) => out.changed.extend(rest.splitn(10, ' ').nth(9).map(str::to_owned)),
+                Some(("?", path)) => untracked.push(path.to_owned()),
+                _ => {}
+            }
         }
     }
-    out.default = git(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]).ok().and_then(|r| r.trim().split_once('/').map(|(_, b)| b.to_owned()));
-    out.remote = git(&["remote", "get-url", "origin"]).is_ok();
-    // A branch with no upstream is ahead by the commits no remote branch has.
-    if out.upstream.is_none() {
-        out.ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
-    }
-    out.ahead_of_default = out.default.as_ref().and_then(|d| git(&["rev-list", "--count", &format!("origin/{d}..HEAD")]).ok()).and_then(|n| n.trim().parse().ok());
-    out.changed = changed(cwd, path)?;
+    // Porcelain v2 lists unmerged files after the other changes; git's own order is by path.
+    out.changed.sort_unstable();
+    out.changed.extend(untracked);
+    std::thread::scope(|scope| {
+        // A branch with no upstream is ahead by the commits no remote branch has.
+        let ahead = out.upstream.is_none().then(|| scope.spawn(|| count(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).unwrap_or(0)));
+        let ahead_of_default = out.default.as_ref().and_then(|d| count(&["rev-list", "--count", &format!("origin/{d}..HEAD")]));
+        if let Some(ahead) = ahead {
+            out.ahead = ahead.join().unwrap();
+        }
+        out.ahead_of_default = ahead_of_default;
+    });
     Ok(out)
-}
-
-/// The changed files of `cwd`'s working tree, renamed ones by their new name.
-fn changed(cwd: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
-    let listed = run(cwd, path, "git", &["status", "--porcelain=v1", "-z", "-uall"]).map_err(said)?;
-    let mut entries = listed.split('\0').filter(|e| !e.is_empty());
-    let mut files = vec![];
-    while let Some(entry) = entries.next() {
-        if entry.len() > 3 {
-            files.push(entry[3..].to_owned());
-        }
-        if entry.starts_with('R') || entry.starts_with('C') {
-            entries.next();
-        }
-    }
-    Ok(files)
 }
 
 /// Switches `cwd` to the local branch `branch`, made from the remote one of that name if there is
@@ -399,6 +407,62 @@ mod tests {
         for bad in ["--orphan", "a..b", ""] {
             assert!(checkout(&repo, bad, false, None, None).unwrap_err().contains("not a branch name"), "{bad:?}");
         }
+    }
+
+    /// A clone one commit ahead of and one behind its upstream, halfway through merging it with a
+    /// conflict, with a modified file, a rename and untracked files, one of them in a new folder.
+    fn diverged_with_changes(dir: &Path) -> PathBuf {
+        let origin = dir.join("origin");
+        let repo = dir.join("repo");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        for file in ["a.txt", "b.txt", "b-both.txt"] {
+            std::fs::write(origin.join(file), file).unwrap();
+        }
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "first"]);
+        git(dir, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+        std::fs::write(origin.join("b-both.txt"), "theirs").unwrap();
+        git(&origin, &["commit", "-q", "-am", "theirs"]);
+        std::fs::write(repo.join("b-both.txt"), "mine").unwrap();
+        git(&repo, &["commit", "-q", "-am", "mine"]);
+        git(&repo, &["fetch", "-q"]);
+        let merged = crate::process::command("git").args(["-c", "user.email=a@b", "-c", "user.name=a", "merge", "-q", "origin/main"]).current_dir(&repo).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(!merged.success(), "the merge conflicts");
+        std::fs::write(repo.join("a.txt"), "changed").unwrap();
+        git(&repo, &["mv", "b.txt", "c.txt"]);
+        std::fs::create_dir(repo.join("new")).unwrap();
+        std::fs::write(repo.join("new/x.txt"), "x").unwrap();
+        std::fs::write(repo.join("notes one.txt"), "n").unwrap();
+        repo
+    }
+
+    #[test]
+    fn a_diverged_repository_lists_its_changes_and_where_it_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = of(&diverged_with_changes(dir.path()), None).unwrap();
+        assert_eq!(b.changed, ["a.txt", "b-both.txt", "c.txt", "new/x.txt", "notes one.txt"]);
+        assert_eq!((b.ahead, b.behind, b.dirty), (1, 1, true));
+        assert_eq!((b.upstream.as_deref(), b.default.as_deref(), b.ahead_of_default, b.remote), (Some("origin/main"), Some("main"), Some(1), true));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_slow_git_is_asked_in_parallel() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = diverged_with_changes(dir.path());
+        let real = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("git")).find(|g| g.is_file())).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\nsleep 1\nexec '{}' \"$@\"\n", real.display())).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+
+        let started = std::time::Instant::now();
+        let b = of(&repo, Some(&path)).unwrap();
+        let took = started.elapsed();
+        assert_eq!((b.changed.len(), b.ahead, b.behind), (5, 1, 1));
+        assert!(took < std::time::Duration::from_secs(4), "six git runs of a second each took {took:?}");
     }
 
     #[test]

@@ -39,12 +39,17 @@ pub fn pull_request(cwd: &Path, pr: &str, path: Option<&str>) -> Result<Value, S
     check_pr(pr)?;
     let view = gh(cwd, path, &["pr", "view", "--json", PR_FIELDS, "--", pr])?;
     let mut view: Value = serde_json::from_str(&view).map_err(|e| format!("gh sent a bad answer: {e}"))?;
-    let mut diff = gh(cwd, path, &["pr", "diff", "--", pr])?;
+    let (diff, extras) = std::thread::scope(|scope| {
+        let diff = scope.spawn(|| gh(cwd, path, &["pr", "diff", "--", pr]));
+        let extras = crate::panel::pr_extras(cwd, pr, &view, path);
+        (diff.join().unwrap(), extras)
+    });
+    let mut diff = diff?;
     if clip(&mut diff) {
         view["truncated"] = true.into();
     }
     view["diff"] = diff.into();
-    if let Value::Object(extras) = crate::panel::pr_extras(cwd, pr, &view, path) {
+    if let Value::Object(extras) = extras {
         for (key, value) in extras {
             view[key] = value;
         }
@@ -758,6 +763,44 @@ mod tests {
             assert!(missing.contains("isn't installed"), "{missing}");
         }
         assert!(pr_status(dir.path(), "--web", None).unwrap_err().contains("is not a pull request"));
+    }
+
+    /// A gh that waits `wait` seconds and answers a pull request's view, diff, conversation (with no
+    /// answer to the full query, so the plain one is asked next), stack, and the pull requests under
+    /// and over it. It answers the folder and the PATH that finds it.
+    #[cfg(unix)]
+    fn slow_gh(wait: u32, diff: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let answers = r#"case "$*" in
+"pr view"*) echo '{"url":"https://github.com/o/r/pull/7","baseRefName":"main","headRefName":"feat"}' ;;
+*viewerPermission*) exit 1 ;;
+"api graphql"*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1"}]}}}}}' ;;
+"api repos/o/r/stacks"*) echo '[]' ;;
+*"--head main"*) echo '[{"number":6}]' ;;
+*"--base feat"*) echo '[{"number":8}]' ;;
+esac"#;
+        std::fs::write(&gh, format!("#!/bin/sh\nsleep {wait}\nif [ \"$1 $2\" = 'pr diff' ]; then {diff}; fi\n{answers}\n")).unwrap();
+        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_request_asks_gh_for_its_parts_at_once() {
+        let (dir, path) = slow_gh(1, "echo 'the diff'; exit 0");
+        let started = std::time::Instant::now();
+        let view = pull_request(dir.path(), "7", Some(&path)).unwrap();
+        let took = started.elapsed();
+        assert_eq!(
+            view.to_string(),
+            r#"{"url":"https://github.com/o/r/pull/7","baseRefName":"main","headRefName":"feat","diff":"the diff\n","threads":[{"id":"T1"}],"stack":{"below":[{"number":6}],"above":[{"number":8}]}}"#
+        );
+        assert!(took < Duration::from_secs(5), "seven gh runs of a second each took {took:?}");
+
+        let (dir, path) = slow_gh(0, "echo 'no diff' >&2; exit 1");
+        assert_eq!(pull_request(dir.path(), "7", Some(&path)), Err("gh: no diff".to_owned()));
     }
 
     #[test]
