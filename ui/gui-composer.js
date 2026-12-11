@@ -190,16 +190,13 @@ function promptText(tab, t) {
   return "Ask anything, @ files, $ skills, / commands";
 }
 
-function renderComposer(tab) {
-  if (composer.dataset.tab !== (tab?.key ?? "")) switchDraft(tab);
-  if (tab && tab.mode === undefined) tab.mode = terminalMode(tab);
-  if (tab && tab.traits === undefined) tab.traits = traitsOn(screenLines(tab));
+/** Send's icon, title and whether it can send, which follow what is typed. */
+function renderSend(tab) {
   const t = tab && threadOf(tab);
   const working = !!tab && phaseOf(tab) === "working";
   const empty = !prompt.value.trim() && !t?.attachments?.length;
   composer.dataset.working = working;
   composer.dataset.empty = empty;
-  document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
   const send = document.getElementById("send");
   const blocked = tab && sendBlocked(tab);
   const spinning = composer.dataset.sending === "true" || blocked === "Connecting" || blocked === "Preparing worktree";
@@ -213,6 +210,15 @@ function renderComposer(tab) {
   send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
   prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
+}
+
+function renderComposer(tab) {
+  if (composer.dataset.tab !== (tab?.key ?? "")) switchDraft(tab);
+  if (tab && tab.mode === undefined) tab.mode = terminalMode(tab);
+  if (tab && tab.traits === undefined) tab.traits = traitsOn(screenLines(tab));
+  const t = tab && threadOf(tab);
+  renderSend(tab);
+  document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
   renderApproval(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
   if (typeof renderWorkerBanner === "function") renderWorkerBanner();
@@ -1123,14 +1129,15 @@ tasksTab.addEventListener("click", (e) => {
  * A phone keeps the full box, as Phone-Thread draws it. */
 let composerPressed = false;
 function rest() {
-  const away = threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
+  // Read only when it decides: reading the scroll lays the page out, and typing never rests.
+  const away = () => threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
   const t = active && threadOf(active);
   const typing = document.activeElement === prompt || prompt.value.includes("\n");
   const phone = narrow(768);
   // A lane narrowed by the side panel rests as one row with the model, the mic and Send. A press in
   // the composer, or a menu open from it, holds the row or the full box, so what it points at stays put.
   const slim = composerPressed || !composerMenu.hidden ? composer.dataset.slim === "true" : !phone && composer.dataset.compact === "true" && !!t && !typing && approval.hidden && !t.attachments?.length && document.getElementById("chat").dataset.hero !== "true";
-  const resting = !phone && !slim && !!t && away && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length;
+  const resting = !phone && !slim && !!t && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length && away();
   const changed = composer.dataset.slim !== String(slim) || composer.dataset.resting !== String(resting);
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;
@@ -1181,13 +1188,27 @@ function autosize() {
   fitPrompt();
   if (active) renderComposer(active);
 }
+/** The parts of the composer that follow what is typed. A keystroke draws only these. */
+function renderTyped(tab) {
+  fitPrompt();
+  if (!tab) return;
+  renderSend(tab);
+  renderPills(tab);
+  renderCompactPill(tab);
+  rest();
+  renderMirror();
+  // "ultrathink" typed or deleted turns the effort label, on the desktop's button and the phone's chip.
+  if (effortLabel(tab) === drawnEffort) return;
+  renderControls(tab);
+  if (typeof renderComposerChip === "function") renderComposerChip(tab);
+}
 prompt.addEventListener("input", () => {
   if (active) {
     saveDraft(active, prompt.value);
     const t = threadOf(active);
     if (t.recall !== null && prompt.value !== recallable(active)[t.recall]) t.recall = null;
   }
-  autosize();
+  renderTyped(active);
   clearQueuedNote();
   showTrigger();
   tagDismissed = false;
@@ -1957,6 +1978,10 @@ function chipModel(tab) {
   return (parent && modelLabel(delegatedModels(parent).get(tab.view.id))) || own;
 }
 const tagHint = document.getElementById("tag-hint");
+/** The effort the controls name for a running thread, which "ultrathink" in the prompt turns. */
+const effortLabel = (tab) => (tab?.view.running && traitsLabel(tab)) || null;
+/** The effort label renderControls drew last, so a keystroke redraws the controls only when it turns. */
+let drawnEffort = null;
 function renderControls(tab) {
   tagHint.hidden = !tab || !isGlobalOrchestratorTab(tab);
   const t = tab && threadOf(tab);
@@ -1969,7 +1994,7 @@ function renderControls(tab) {
   const markEl = modelButton.querySelector(".i");
   if (!markEl.classList.contains(mark)) markEl.outerHTML = icon(mark);
   modelButton.title = `${name} · ${bindingLabel("modelPicker.toggle") ?? ""}`;
-  const label = tab?.view.running && traitsLabel(tab);
+  const label = (drawnEffort = effortLabel(tab));
   const traitsBlock = document.getElementById("traits-block");
   traitsBlock.hidden = !label || !traitEntries(tab).length;
   // A plain effort level reads "High effort" above phone width; the word is drawn by the stylesheet.
@@ -3794,6 +3819,20 @@ detailsButton.onclick = () => toggleDetails();
 onGuiKey("b", () => toggleDetails(), { shift: true });
 window.addEventListener("mousedown", (e) => !detailsCard.hidden && !e.target.closest("#details-card, #toggle-details, #head-more, #header-menu, #composer-menu, #panel-menu, #composer-dialog") && toggleDetails(false), true);
 window.addEventListener("keydown", (e) => e.key === "Escape" && !detailsCard.hidden && headerMenu.hidden && composerSheet.hidden && (toggleDetails(false), e.stopPropagation()), true);
+/** Session telemetry moved out of the chat header into Thread details: duration, cost, turns,
+ * tokens and context usage, all one click away via ⇧⌘B without crowding the thread title. */
+function detailsSessionHtml(tab) {
+  const stats = typeof headStatsLabel === "function" ? headStatsLabel(tab) : "";
+  const counts = typeof headCountsLabel === "function" ? headCountsLabel(tab) : "";
+  const ctx = typeof contextOf === "function" ? contextOf(tab) : null;
+  const line = (detail, glyph, label, dim = "") => `<div class="row static" data-detail="${detail}">${glyph}<span class="label">${esc(label)}</span>${dim ? `<span class="dim">${esc(dim)}</span>` : ""}</div>`;
+  const rows = [
+    stats ? line("stats", icon("clock"), stats, tab.view.work ? `${nWorkers(tab.view.work.workers)} incl.` : "") : "",
+    counts ? line("counts", icon("hash"), counts) : "",
+    ctx ? line("context", icon("gauge"), `Context ${formatPercent(ctx.percent)}`, `${formatTokens(ctx.tokens)} / ${formatTokens(ctx.max)}`) : "",
+  ].filter(Boolean);
+  return rows.length ? `<section aria-label="Session">${rows.join("")}</section>` : "";
+}
 /** Where the thread runs, which the sidebar row's hover card says with a mouse and this says on any
  * screen: its machine, an Upstash Box's age and cost, and its account with the provider behind it. */
 function detailsRunsOnHtml(tab) {
@@ -3824,7 +3863,7 @@ function renderDetails(tab) {
   const prs = [...new Map(t.items.filter((i) => i.kind === "pr").map((p) => [p.url, p])).values()];
   const row = (attrs, inner, chevron = false) => `<button type="button" class="row${/ class="more"/.test(attrs) ? " more" : ""}"${attrs.replace(' class="more"', "")}>${inner}${chevron ? icon("chevron-down", "chev") : ""}</button>`;
   const split = (main, more) => `<div class="split-row">${main}<span class="seam"></span>${more}</div>`;
-  const html = `${detailsRunsOnHtml(tab)}<section aria-label="Workspace">
+  const html = `${detailsSessionHtml(tab)}${detailsRunsOnHtml(tab)}<section aria-label="Workspace">
       ${row(` data-act="workspace"${open ? "" : " disabled"} title="${esc(tab.view.cwd)}"`, `${icon(tab.machine !== LOCAL ? "monitor" : where.icon)}<span class="label">${esc(tab.machine !== LOCAL ? `${machineName(tab.machine)} · ${where.label}` : where.label)}</span>`, open)}
       ${editor ? split(row(` data-act="open-in"`, `<span class="editor-mark">${editorIcon(editor.id) || icon("square-arrow-out-up-right")}</span><span class="label">Open in ${esc(editor.name)}</span>`), row(` data-act="editors" class="more" aria-label="Choose the editor"`, icon("chevron-down"))) : ""}
       ${known && !known.loading ? primary ? split(row(` data-act="run" title="Run ${esc(primary.name)}"`, `${scriptIcon(primary.icon)}<span class="label">${esc(primary.name)}</span>`), row(` data-act="scripts" class="more" aria-label="Script actions"`, icon("chevron-down")))

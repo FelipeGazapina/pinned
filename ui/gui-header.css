@@ -1,62 +1,77 @@
-/* The chat header and the terminal drawer above phone width: named actions, a Captain or Worker chip,
-   one layout group, and the steps it folds through as it narrows (data-fold and data-cut, gui-header.js). */
+/* The chat header and the terminal drawer above phone width: clean T3-inspired title bar with full
+   room for the thread title, ghost icon shortcuts for scripts & editor, one calm primary git/diff
+   pill, and full session telemetry tucked cleanly into Thread details (⇧⌘B). */
 @media (min-width: 769px) {
-  #chat-head { height: 49px; box-sizing: border-box; gap: 10px; padding: 0 14px 0 18px; border-bottom: 1px solid var(--g-border); font-size: 13px; }
-  #chat-head .crumb { gap: 10px; font-weight: 400; }
-  #chat-head .crumb .project { flex: none; gap: 10px; padding: 4px 0; color: var(--g-side-muted); font-weight: 400; }
-  #chat-head .crumb :is(.monogram, .favicon) { width: 18px; height: 18px; border-radius: 5px; }
-  #chat-head .crumb .sep { color: rgb(var(--g-muted-rgb) / 0.6); }
-  #chat-head .crumb .parent { padding: 4px 0; color: var(--g-side-muted); font-weight: 400; }
-  #chat-head .crumb .title { font-weight: 600; }
+  #chat-head { height: 48px; box-sizing: border-box; gap: 8px; padding: 0 12px 0 18px; border-bottom: 1px solid rgb(var(--g-ink-rgb) / 0.05); font-size: 13px; }
+  #chat-head .crumb { gap: 8px; font-weight: 400; }
+  #chat-head .crumb .project { flex: none; gap: 7px; padding: 4px 0; color: var(--g-muted); font-weight: 400; }
+  #chat-head .crumb :is(.monogram, .favicon) { width: 16px; height: 16px; border-radius: 4px; }
+  #chat-head .crumb .sep { color: rgb(var(--g-muted-rgb) / 0.45); }
+  #chat-head .crumb .parent { padding: 4px 0; color: var(--g-muted); font-weight: 400; }
+  #chat-head .crumb .title { font-weight: 500; }
   #chat-head .crumb .title > .text { padding: 4px 0; }
   /* The title's menu chevron takes room only while it shows. */
   #chat-head .crumb .title .chev { width: 0; margin-left: -4px; transition: none; }
   #chat-head .crumb .title:is(:hover, :focus-visible) .chev, #chat-head .crumb:is(.pulling, .armed) .title .chev { width: 14px; margin-left: 0; }
-  #chat-head .crumb .stats { margin-left: 0; color: var(--g-muted); }
+  /* Desktop moves full session telemetry (time, cost, turns, tokens) into Thread details (⇧⌘B) so the title never crushes. */
+  #chat-head .crumb .stats { display: none; }
 
-  #chat-head .role-chip { flex: none; padding: 0 6px; border-radius: 4px; background: rgb(var(--g-primary-rgb) / 0.2); color: var(--g-link); font-size: 11px; font-weight: 600; line-height: 18px; }
-  #chat-head .role-chip.worker { background: var(--g-input); color: var(--g-text); }
+  #chat-head .role-chip { flex: none; padding: 0 6px; border-radius: 5px; border: 1px solid rgb(var(--g-ink-rgb) / 0.08); background: rgb(var(--g-ink-rgb) / 0.03); color: var(--g-side-muted); font-size: 11px; font-weight: 500; line-height: 18px; }
+  #chat-head .role-chip.worker { background: transparent; color: var(--g-muted); }
 
-  /* Each action is one outlined box: its button, then its menu's chevron. */
-  #chat-head :is(#scripts-control, #open-in, #git-action, #open-diff) { display: flex; flex: none; align-items: center; height: 30px; box-sizing: border-box; overflow: hidden;
-    border: 1px solid rgb(var(--g-ink-rgb) / 0.1); border-radius: 8px; background: transparent; }
-  #chat-head :is(#scripts-control, #open-in, #git-action)[hidden], #chat-head #open-diff[hidden] { display: none; }
-  #chat-head :is(#scripts-control, #open-in, #git-action) > button { display: flex; align-items: center; gap: 6px; height: 28px; min-width: 0; padding: 0 10px; border: 0; border-radius: 0;
-    background: transparent; color: var(--g-fg); font-size: 12.5px; white-space: nowrap; }
-  #chat-head :is(#scripts-control, #open-in, #git-action) > button:hover:not(:disabled) { background: var(--g-hover); }
-  #chat-head :is(#scripts-control .pick, #open-in .pick, #git-action .more) { width: auto; padding: 0 10px 0 2px; color: var(--g-side-muted); }
-  #chat-head :is(#scripts-control .pick, #open-in .pick, #git-action .more) .i { width: 12px; height: 12px; opacity: 1; }
-  #chat-head :is(#scripts-control .main:not(:only-child), #open-in .main, #git-action .main:has(+ .more:not([hidden]))) { padding-right: 4px; }
-  #chat-head :is(#scripts-control, #open-in, #git-action) .main .i, #chat-head #open-in .main > svg { width: 13px; height: 13px; }
-  #chat-head #open-in .main > svg { display: none; }
-  #chat-head #git-action { background: rgb(var(--g-ink-rgb) / 0.06); }
-  #chat-head #git-action .main { max-width: 288px; font-weight: 600; }
+  /* Scripts and Open-in sit as whisper-quiet ghost icon triggers; their picker chevron reveals cleanly on hover. */
+  #chat-head :is(#scripts-control, #open-in) { display: flex; flex: none; align-items: center; height: 28px; box-sizing: border-box; overflow: hidden;
+    border: 0; border-radius: 7px; background: transparent; }
+  #chat-head :is(#scripts-control, #open-in)[hidden] { display: none; }
+  #chat-head :is(#scripts-control, #open-in) > button { display: flex; align-items: center; justify-content: center; gap: 4px; height: 28px; min-width: 0; padding: 0 7px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--g-muted); font-size: 12.5px; white-space: nowrap; transition: background-color 0.12s ease, color 0.12s ease; }
+  #chat-head :is(#scripts-control, #open-in) > button:hover:not(:disabled) { background: var(--g-hover); color: var(--g-fg); }
+  #chat-head :is(#scripts-control, #open-in) .main .label { display: none; }
+  #chat-head #open-in .main > svg { display: block; width: 15px; height: 15px; opacity: 0.72; transition: opacity 0.12s ease; }
+  html[data-appearance="light"] #chat-head #open-in .main[data-editor="cursor"] > svg { fill: currentColor; }
+  #chat-head #open-in:hover .main > svg { opacity: 1; }
+  #chat-head #scripts-control .main .i { width: 14px; height: 14px; }
+  #chat-head :is(#scripts-control, #open-in) .pick { width: 0; padding: 0; opacity: 0; overflow: hidden; color: var(--g-muted); transition: width 0.12s ease, opacity 0.12s ease; }
+  #chat-head :is(#scripts-control, #open-in):is(:hover, :focus-within) .pick { width: 18px; opacity: 1; }
+  #chat-head :is(#scripts-control, #open-in) .pick .i { width: 11px; height: 11px; }
+
+  /* One calm primary contextual pill: Git action or a worker's Open diff. */
+  #chat-head :is(#git-action, #open-diff) { display: flex; flex: none; align-items: center; height: 28px; box-sizing: border-box; overflow: hidden;
+    border: 1px solid rgb(var(--g-ink-rgb) / 0.09); border-radius: 8px; background: rgb(var(--g-ink-rgb) / 0.035); }
+  #chat-head #git-action[hidden], #chat-head #open-diff[hidden] { display: none; }
+  #chat-head #git-action > button { display: flex; align-items: center; gap: 6px; height: 26px; min-width: 0; padding: 0 9px; border: 0; border-radius: 0;
+    background: transparent; color: rgb(var(--g-fg-rgb) / 0.9); font-size: 12px; white-space: nowrap; }
+  #chat-head #git-action > button:hover:not(:disabled) { background: var(--g-hover); color: var(--g-fg); }
+  #chat-head #git-action .more { width: auto; padding: 0 8px 0 3px; color: var(--g-muted); }
+  #chat-head #git-action .more .i { width: 11px; height: 11px; opacity: 0.85; }
+  #chat-head #git-action .main:has(+ .more:not([hidden])) { padding-right: 4px; }
+  #chat-head #git-action .main .i { width: 13px; height: 13px; }
+  #chat-head #git-action .main { max-width: 240px; font-weight: 500; }
   #chat-head #git-action > button[aria-disabled] { color: var(--g-muted); }
-  #chat-head #open-diff { gap: 6px; padding: 0 10px; color: var(--g-fg); font-size: 12.5px; white-space: nowrap; }
+  #chat-head #open-diff { gap: 6px; padding: 0 10px; color: var(--g-fg); font-size: 12px; font-weight: 500; white-space: nowrap; }
   #chat-head #open-diff:hover { background: var(--g-hover); }
   #chat-head #open-diff :is(.add, .del) { font-size: 11px; }
   #chat-head #open-diff .add { color: var(--g-add); }
   #chat-head #open-diff .del { color: color-mix(in srgb, var(--g-del) 80%, white); }
 
-  #chat-head .controls { align-items: center; gap: 10px; }
-  #chat-head .controls::before { content: ""; width: 1px; height: 20px; background: rgb(var(--g-ink-rgb) / 0.1); }
+  #chat-head .controls { align-items: center; gap: 6px; }
+  #chat-head .controls::before { content: ""; width: 1px; height: 16px; margin-right: 2px; background: rgb(var(--g-ink-rgb) / 0.08); }
   body[data-panel="open"] #chat-head .controls::before { display: none; }
-  #chat-head .controls .layout { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: rgb(var(--g-ink-rgb) / 0.05); }
-  #chat-head .controls .layout .icon { width: 28px; height: 26px; border-radius: 6px; color: var(--g-side-muted); }
-  #chat-head .controls .layout .icon[aria-pressed="true"] { background: rgb(var(--g-ink-rgb) / 0.12); color: var(--g-fg); }
+  #chat-head .controls .layout { display: flex; gap: 2px; padding: 0; border-radius: 7px; background: transparent; }
+  #chat-head .controls .layout .icon { width: 28px; height: 28px; border-radius: 7px; color: var(--g-muted); }
+  #chat-head .controls .layout .icon[aria-pressed="true"] { background: rgb(var(--g-ink-rgb) / 0.1); color: var(--g-fg); }
   #chat-head .controls .icon .i { width: 15px; height: 15px; }
-  #chat-head #gui-minimize { width: 28px; height: 28px; border-radius: 6px; color: var(--g-side-muted); }
+  #chat-head #gui-minimize { width: 28px; height: 28px; border-radius: 7px; color: var(--g-muted); }
 
   #chat-head[data-fold="1"] #open-in .main .label { display: none; }
   #chat-head[data-fold="1"] #open-in .main > svg { display: block; }
   #chat-head:is([data-fold="2"], [data-fold="3"], [data-fold="4"], [data-fold="5"]) #open-in, #chat-head:is([data-fold="2"], [data-fold="3"]) #scripts-control .pick { display: none; }
-  #chat-head:is([data-fold="2"], [data-fold="3"]) #scripts-control .main { padding-right: 10px; }
+  #chat-head:is([data-fold="2"], [data-fold="3"]) #scripts-control .main { padding-right: 7px; }
   #chat-head[data-fold="3"] :is(#scripts-control, #git-action) .main .label { display: none; }
   #chat-head:is([data-fold="4"], [data-fold="5"]) :is(#scripts-control, #git-action) { display: none; }
   #chat-head:is([data-fold="4"], [data-fold="5"]) #head-more { display: grid; }
   #chat-head[data-fold="5"] .crumb :is(.role-chip, .stats) { display: none; }
   #chat-head[data-fold="5"] .crumb .project { flex: 0 1 auto; }
-  /* The stats overrun the crumb with no fold left to make room: the title goes to its narrowest, then they are cut short. */
   #chat-head[data-cut] .crumb button.title { flex-shrink: 100; }
   #chat-head[data-cut] .crumb .stats { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }

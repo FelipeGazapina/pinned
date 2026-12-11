@@ -1,14 +1,23 @@
-/* The Workers block in a thread that started workers: a header with its counts, then a row per worker
-   that opens to its recent steps and actions. */
-.workers { margin: 0 0 14px; border: 1px solid var(--g-input); border-radius: 12px; background: rgb(var(--g-ink-rgb) / 0.02); overflow: hidden;
+/* The Workers block in a thread that started workers: a quiet hairline disclosure row by default
+   that expands to its live worker rows, recent steps and actions on click (or automatically when a
+   worker needs attention or failed). */
+.workers { margin: 2px 0 12px; border: 1px solid rgb(var(--g-ink-rgb) / 0.07); border-radius: 10px; background: rgb(var(--g-ink-rgb) / 0.015); overflow: hidden;
   font-size: 13px; line-height: 1.45; }
-.workers-head { display: flex; align-items: center; gap: 8px; box-sizing: content-box; height: 36px; padding: 0 12px; border-bottom: 1px solid var(--g-border); white-space: nowrap; }
-.workers-head .lead { width: 14px; height: 14px; flex: none; color: var(--g-side-muted); stroke-width: 1.75; }
-.workers-title { font-size: 12.5px; font-weight: 600; color: var(--g-fg); }
+.workers-head { position: relative; display: flex; align-items: center; gap: 8px; box-sizing: content-box; height: 34px; padding: 0 12px; border-bottom: 1px solid var(--g-border); white-space: nowrap; }
+.workers[data-expanded="false"] .workers-head { border-bottom-color: transparent; }
+.workers[data-expanded="false"] .worker-rows { display: none; }
+.workers-toggle { position: absolute; inset: 0; width: 100%; border-radius: 0; background: transparent; cursor: pointer; }
+.workers-toggle:hover { background: rgb(var(--g-ink-rgb) / 0.025); }
+.workers-toggle:focus-visible { outline: 2px solid rgb(var(--g-primary-rgb) / 0.6); outline-offset: -2px; }
+.workers-head > :not(.workers-toggle) { position: relative; pointer-events: none; }
+.workers-head .lead { width: 14px; height: 14px; flex: none; color: var(--g-muted); stroke-width: 1.75; }
+.workers-title { font-size: 12.5px; font-weight: 500; color: rgb(var(--g-fg-rgb) / 0.9); }
 .workers-count { font-size: 12px; color: var(--g-muted); }
 .workers-head .spacer { flex: 1; }
 .workers-working { font-size: 12px; color: var(--g-blue); font-variant-numeric: tabular-nums; }
 .workers-needs { font-size: 12px; color: var(--g-warning-fg); }
+.workers-head .chev { width: 13px; height: 13px; flex: none; color: var(--g-muted); stroke-width: 2; transition: transform 0.14s ease; }
+.workers[data-expanded="true"] .workers-head .chev { transform: rotate(90deg); }
 .worker-rows { display: flex; flex-direction: column; }
 .worker-rows > * + * { border-top: 1px solid var(--g-border); }
 .workers-finished { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border-radius: 0; background: transparent; font-size: 12px; color: var(--g-muted); text-align: left; }

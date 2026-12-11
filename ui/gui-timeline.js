@@ -879,8 +879,10 @@ function changesHtml(change, open, shown = false) {
       <span class="in-panel">Shown in the panel</span></div></section>`;
   }
   if (n <= FLAT_FILES) {
+    const fold = `changes:${change.ended}`;
+    const expanded = open.has(fold);
     const rows = change.files.map((f) => `<li data-ended="${change.ended}" data-file="${esc(f.path)}" title="${esc(f.path)}">${fileIconHtml(f.path, "file-icon")}<span class="path">${middle(f.path, 40)}</span>${stat(f.added, f.removed)}</li>`);
-    return `<section class="changes flat" aria-label="Changed files"><div class="head"><span class="count">${n} changed file${n === 1 ? "" : "s"}</span>${stat(sum(change.files, "added"), sum(change.files, "removed"))}<span class="spacer"></span>
+    return `<section class="changes flat" data-expanded="${expanded}" aria-label="Changed files"><div class="head"><button type="button" class="head-toggle" data-toggle="${fold}" aria-expanded="${expanded}">${icon("chevron-right", "chev")}<span class="count">${n} changed file${n === 1 ? "" : "s"}</span>${stat(sum(change.files, "added"), sum(change.files, "removed"))}</button><span class="spacer"></span>
       <button type="button" class="open-diff" data-ended="${change.ended}" title="Open the full diff">Open diff</button></div><ul>${rows.join("")}</ul></section>`;
   }
   const fold = `changes:${change.ended}`;
@@ -993,19 +995,34 @@ const globalLane = (tab) => typeof isGlobalOrchestratorTab === "function" && isG
 /** A sent message's body, with its #project and @machine tags painted in the orchestrator's lane. */
 const laneTagsHtml = (tab, html) => (globalLane(tab) ? orchestratorTagsHtml(html) : html);
 
-/** A prompt that carries Captain reports: the sender's own words above, if any, then a card under
- * "N reports" with one row per report. While the settings group reports, a card of several folds
- * to its header, which opens it. */
+/** A prompt that carries Captain reports: the sender's own words above, if any, then a card.
+ * Single-Captain reports fold into one compact source row so the Orchestrator's own summary reads
+ * cleanly without duplicating the verbatim text; clicking expands the raw report. Multi-report turns
+ * fold under "N reports" while grouping is enabled. */
 function globalReportsHtml(user, t, tab, first, by, reports) {
   const mine = user.text.slice(0, reports[0].start).trim();
   const lead = mine ? userBubbleHtml({ ...user, text: mine }, t, tab, first, by) : "";
-  const rows = reports.map((report) => reportRowHtml(report, user.at, t, `full:${user.id}:${report.start}`, reportCaptainHtml(report))).join("");
+  const key = `reports:${user.id}`;
+  const open = t.open.has(key);
+  if (reports.length === 1) {
+    const report = reports[0];
+    const captain = reportCaptainHtml(report, user.id);
+    const fullKey = `full:${user.id}:${report.start}`;
+    const none = report.text.trim() === "(no reply)";
+    const long = !none && isLongText(report.text);
+    const clamped = long && !t?.open.has(fullKey);
+    const body = none ? "<p>Captain didn't write a reply. Open its thread.</p>" : markdown(report.text);
+    const opens = `data-report-machine="${esc(report.machineId)}" data-report-tab="${esc(report.tabId)}" data-report-project="${esc(report.project)}"`;
+    const expanded = open
+      ? `<div class="report-single-body"><div class="body md${clamped ? " clamped" : ""}">${body}</div><div class="report-single-foot">${long ? `<button type="button" class="show-full" data-toggle="${esc(fullKey)}" aria-expanded="${!clamped}">${clamped ? "Show more" : "Show less"}</button>` : ""}${typeof listenButtonHtml === "function" ? listenButtonHtml(`listen:${fullKey}`, none ? "" : report.text) : ""}</div></div>`
+      : "";
+    return `${lead}<section class="reports single" data-expanded="${open}" aria-label="Reports from Captains"><div class="reports-head"><button type="button" class="report-fold report-single-toggle" data-toggle="${esc(key)}" aria-expanded="${open}">${captain?.mono ?? ""}<span class="count">Captain ${esc(report.project)}</span><span class="names">reported${dateOf(user.at) ? ` · ${whenHtml(user.at, "when")}` : ""}</span>${captain?.latest ? (captain?.chips ?? "") : ""}${icon("chevron-down", "chev")}</button><span class="report-single-actions">${captain?.review ?? ""}<button type="button" class="open-thread" ${opens}>Open thread</button></span></div>${expanded}</section>`;
+  }
+  const rows = reports.map((report) => reportRowHtml(report, user.at, t, `full:${user.id}:${report.start}`, reportCaptainHtml(report, user.id))).join("");
   const fold = reportFoldLabel(reports);
   const cut = fold.indexOf(" · ");
   const label = `<span class="count">${esc(fold.slice(0, cut))}</span><span class="names">${esc(fold.slice(cut + 3))}${dateOf(user.at) ? ` · ${whenHtml(user.at, "when")}` : ""}</span>`;
   if (globalSettings.group_reports !== false && reports.length > 1) {
-    const key = `reports:${user.id}`;
-    const open = t.open.has(key);
     return `${lead}<section class="reports" aria-label="Reports from Captains"><button type="button" class="report-fold reports-head" data-toggle="${esc(key)}" aria-expanded="${open}">${label}${icon("chevron-down", "chev")}</button>${open ? rows : ""}</section>`;
   }
   return `${lead}<section class="reports" aria-label="Reports from Captains"><div class="reports-head">${label}</div>${rows}</section>`;
