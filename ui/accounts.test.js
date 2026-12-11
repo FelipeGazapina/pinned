@@ -360,3 +360,25 @@ test("on another machine the page names it, not this computer", () => {
   context.removing("go");
   assert.match(plain(context.accountCardHtml(go)), /Its API key is deleted from Mac mini\./);
 });
+
+test("while the list is on its way the page says it is loading, not that it asks every CLI", () => {
+  const { context, list } = page();
+  context.showAccountsPage();
+  assert.equal(list.innerHTML, `<p class="hint">Loading the accounts…</p>`);
+});
+
+test("a sign-in a machine's CLI reports later lists that machine again, and redraws the page only while it shows that machine", async () => {
+  let signedIn = false;
+  const { context, calls, list, local } = page((call) => (call.cmd === "list_accounts" ? [{ ...claude, signed_in: signedIn }] : null));
+  signedIn = true;
+  context.accountsChanged("mini");
+  await new Promise((done) => setTimeout(done));
+  assert.deepEqual(calls, [["mini", { cmd: "list_accounts" }]]);
+  assert.equal(list.innerHTML, "", "the page shows this computer, not the mini");
+  context.accountsChanged("local");
+  await new Promise((done) => setTimeout(done));
+  assert.deepEqual(calls.at(-1), ["local", { cmd: "list_accounts" }]);
+  assert.equal(local.accounts[0].signed_in, true);
+  assert.match(plain(list.innerHTML), /Signed in/);
+  assert.doesNotMatch(plain(list.innerHTML), /Not signed in/);
+});

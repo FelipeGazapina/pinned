@@ -2781,7 +2781,8 @@ impl Machine {
         users
     }
 
-    /// Who each account's CLI says is signed in, asked of every account at once.
+    /// Who each account's CLI last said is signed in. Only an account with no answer kept waits for
+    /// its CLI, all such accounts at once.
     pub fn list_accounts(&self) -> Vec<accounts::View> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = self.accounts.list().into_iter().map(|a| scope.spawn(move || self.view_account(a))).collect();
@@ -2789,8 +2790,12 @@ impl Machine {
         })
     }
 
+    /// The account with its kept status, which a change of sign-in forgets. A status ten seconds
+    /// old is shown while its CLI is asked again off this call, and a different answer is sent as
+    /// `AccountsChanged`.
     fn view_account(&self, account: Account) -> accounts::View {
-        let status = self.status(&account);
+        let status = self.reported_status(&account).unwrap_or_else(|| self.status(&account));
+        self.refresh_status(account.clone(), accounts::LIST_FRESH);
         let mut view = accounts::View::new(account, status);
         view.models = match view.account.provider {
             Provider::Claude if view.account.auth == Auth::OpenCodeGo => self.go_models(),
@@ -2874,9 +2879,12 @@ impl Machine {
         Ok(self.claude_models())
     }
 
-    /// Asks the account's CLI now, and keeps the answer for the report.
+    /// Asks the account's CLI now, and keeps the answer for the report. When the CLI gives none,
+    /// nothing is kept and the last answer kept is shown, else signed out.
     fn status(&self, account: &Account) -> accounts::Status {
-        let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
+        let Some(status) = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref()) else {
+            return self.statuses.get(&account.id).unwrap_or_default();
+        };
         self.statuses.put(&account.id, status.clone());
         status
     }
@@ -2921,7 +2929,9 @@ impl Machine {
 
     fn ask_status(&self, account: &Account, ticket: u64) {
         let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
-        self.statuses.finish(&account.id, ticket, status);
+        if self.statuses.finish(&account.id, ticket, status) {
+            self.emit(Event::AccountsChanged);
+        }
     }
 
     /// An account's sign-in changed or the account is gone: what was kept is wrong, so the next
@@ -4046,7 +4056,12 @@ impl Machine {
         }
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
+        // `exited` finds the tab gone, so the sign-in it ends is told here.
+        let signing_in = closed.as_ref().filter(|t| t.program == Program::SignIn).map(|t| t.account.id.clone());
         drop(closed);
+        if let Some(account) = signing_in {
+            self.sign_in_changed(&account);
+        }
         self.room_tab_closed(tab, task.as_deref());
         self.delegates.drop_kept_worktrees(tab, &owned, path.as_deref());
         if let Some(made) = made {
@@ -27108,14 +27123,21 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A claude that logs in while `$0.in` exists and writes a line to `$0.runs` for each status asked.
+    /// A claude that logs in while `$0.in` exists, fails to answer while `$0.broken` exists, and writes
+    /// a line to `$0.runs` for each status asked.
     #[cfg(unix)]
     fn counting_claude(dir: &Path) -> PathBuf {
         let claude = dir.join("claude");
-        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
+        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.broken\" ]; then echo 'API Error: 500' >&2; exit 1; elif [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         claude
+    }
+
+    /// Whether `Call::ListAccounts` shows account `id` signed in.
+    #[cfg(unix)]
+    fn listed_signed_in(m: &Machine, id: &str) -> Value {
+        m.call(Call::ListAccounts).unwrap().as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["signed_in"].clone()
     }
 
     #[cfg(unix)]
@@ -27205,6 +27227,88 @@ Review each worker's diff before you accept its work.";
         assert!(!signed_in(&m.report_state()), "the report still has the cached answer");
         assert!(signed_in(&m.state()), "the recheck before a refusal reads it live");
         assert!(signed_in(&m.report_state()), "and the live read is what the report has afterwards");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn listing_accounts_twice_runs_the_status_cli_once_and_a_sign_in_shows_on_the_next_list() {
+        let dir = temp("list-cached");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_runs(&claude), 1, "two lists asked the CLI once");
+
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.sign_in_changed("claude");
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the list right after a sign-in shows it");
+        assert!(status_runs(&claude) > 1, "the sign-in asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_a_sign_in_tab_shows_the_login_it_finished_on_the_next_list() {
+        let dir = temp("list-sign-in-closed");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        assert_eq!(listed_signed_in(&m, "work"), json!(false));
+        let tab = m.sign_in("work").unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.close_tab(&tab);
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list after the sign-in tab closed shows its login");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sign_in_made_outside_pinned_reaches_the_accounts_page_soon_after_it_lists() {
+        let dir = temp("list-outside");
+        let claude = counting_claude(&dir);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = events.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, move |event| {
+            heard.lock().unwrap().push(serde_json::to_string(&event).unwrap());
+        });
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", Duration::from_secs(30));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the list answers at once with what it kept");
+        wait_until("the accounts-changed event", || events.lock().unwrap().iter().any(|event| event == r#"{"kind":"accounts-changed"}"#));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list the event asks for shows the sign-in");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_status_check_that_gave_no_answer_is_not_kept_and_the_next_list_asks_again() {
+        let dir = temp("list-no-answer");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let broken = format!("{}.broken", claude.display());
+        std::fs::write(&broken, "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false), "no answer shows as signed out");
+        std::fs::remove_file(&broken).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the next list asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_listed_status_older_than_five_minutes_shows_at_once_and_the_next_list_has_the_cli_s_answer() {
+        let dir = temp("list-stale");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", accounts::STATUS_FRESH + Duration::from_secs(1));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the old answer, without waiting for the CLI");
+        wait_until("the refresh", || m.statuses.get("work").is_some_and(|s| s.signed_in));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true));
         let _ = std::fs::remove_dir_all(dir);
     }
 

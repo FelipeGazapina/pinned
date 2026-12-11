@@ -201,7 +201,8 @@ async function revealTab(machine, id) {
   return tab;
 }
 
-/** The machine's accounts, asked once and kept for the tab badges and pickers; `fresh` asks again. Each ask runs every account's CLI. */
+/** The machine's accounts, asked once and kept for the tab badges and pickers; `fresh` asks again.
+ * The machine answers with the sign-ins it kept, and sends `accounts-changed` when a CLI answers otherwise. */
 function accountsOf(machine, fresh = false) {
   const m = machines.get(machine);
   if (fresh || !m.accountsAsked) {
@@ -1355,6 +1356,7 @@ function onMachineEvent(machine, event) {
   if (event.kind === "thread") return onThreadEvent(machine, event);
   if (event.kind === "skills-changed") return skillsChanged(machine);
   if (event.kind === "tastes-changed") return tastesChanged();
+  if (event.kind === "accounts-changed") return accountsChanged(machine);
   if (event.kind === "update" && machine === LOCAL) return noteOwnUpdate(event.status);
   if (event.kind === "usage") {
     machines.get(machine).usage[event.account ?? DEFAULT_ACCOUNT] = event.usage;

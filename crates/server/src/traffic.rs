@@ -136,6 +136,7 @@ fn event_label(event: &MachineEvent, to_client: bool) -> &'static str {
         MachineEvent::Update { .. } => ("client_event_update", "machine_event_update"),
         MachineEvent::SkillsChanged { .. } => ("client_event_skills_changed", "machine_event_skills_changed"),
         MachineEvent::TastesChanged => ("client_event_tastes_changed", "machine_event_tastes_changed"),
+        MachineEvent::AccountsChanged => ("client_event_accounts_changed", "machine_event_accounts_changed"),
         MachineEvent::State { .. } => ("client_event_state", "machine_event_state"),
         MachineEvent::Background { .. } => ("client_event_background", "machine_event_background"),
         MachineEvent::OpenUrl { .. } => ("client_event_open_url", "machine_event_open_url"),
