@@ -1,14 +1,16 @@
 //! The machine side of the Reviewer: U4's signed-out store and U8's review run. U9's send-back
 //! is in `send_back.rs`.
 //!
-//! When a worker thread's turn would end its task and the project's review switch is on, a
-//! read-only reviewer thread under the worker reads the task's change against the rules. The task
+//! When a worker thread's turn would end its task and `method::review_rules` gives rules for its
+//! project, a read-only reviewer thread under the worker reads the task's change against them, on
+//! a model of another family than the worker's when one can run. The task
 //! waits for it, then ends with the worker's latest reply and the round on its record. A review
 //! that cannot finish never holds the task: it ends, and its notice says the review did not run.
 
 use super::{captain_scope, git_remote, repo_key, Machine, UNWATCHED};
 use crate::agent::{role_env, role_of, AgentEvent, AgentStatus, Role};
 use crate::pinned_lines;
+use crate::method;
 use crate::review_run::{self, Change};
 use crate::reviewer::{ReviewRound, ReviewState, ReviewerPatch, Rule};
 use crate::taste::{self, ModelRef, Tastes};
@@ -31,8 +33,8 @@ impl Machine {
     }
 
     /// U8's hook: the worker thread in `tab` running task `task` finished a turn that the task
-    /// would end with. True when a review now holds the task's end: the worker has no origin, the
-    /// project's switch is on with a rule, and the change is not empty. The worker's notice then
+    /// would end with. True when a review now holds the task's end: the worker has no origin,
+    /// `method::review_rules` gives its project rules, and the change is not empty. The worker's notice then
     /// waits for the review, as it does for a later turn end while the review runs. False lets the
     /// task end now, with `ended_by` saying so when a review was due but could not start.
     pub(super) fn review_turn_end(&self, task: &str, tab: &str) -> bool {
@@ -43,17 +45,16 @@ impl Machine {
         let Some(info) = self.delegates.get(task) else { return false };
         let tastes = self.tastes();
         let repo = git_remote(&info.cwd).and_then(|url| repo_key(&url));
-        let Some(rules) = review_run::rules_for(&tastes.reviewer, repo.as_deref()) else { return false };
+        let taste = tastes.resolve(&captain_scope(&history::project_of(&info.cwd)));
+        let Some(rules) = method::review_rules(&tastes.reviewer, &taste, repo.as_deref()) else { return false };
         let change = match self.read_change(&info.cwd, info.base.as_deref()) {
             Ok(change) if change.is_empty() => return false,
             Ok(change) => change,
             Err(()) => return self.review_did_not_run(task, "its change could not be read"),
         };
-        let taste = tastes.resolve(&captain_scope(&history::project_of(&info.cwd)));
-        let Some(wanted) = tastes.reviewer.model.clone().or_else(|| review_run::ladder_pick(&taste)) else { return false };
-        // The model set, else the ladder's other rungs from the top down.
-        let rungs = std::iter::once(wanted.clone()).chain(taste.ladder.iter().rev().filter(|rung| rung.model != wanted.model).cloned());
-        let Some((model, account)) = rungs.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
+        let models = method::review_models(tastes.reviewer.model.as_ref(), &taste, info.model.as_deref());
+        let Some(wanted) = models.first().cloned() else { return false };
+        let Some((model, account)) = models.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
             return self.review_did_not_run(task, &format!("no account here can run {}", wanted.model));
         };
         let note = (model.model != wanted.model).then(|| format!("{} cannot run on this machine's accounts; the review ran on {}", wanted.model, model.model));
@@ -197,6 +198,11 @@ mod tests {
         /// the account rules `rules`, and a worker thread on a task there. Returns the machine,
         /// its folder, the Captain, the task and the worker's tab.
         fn worker_task(name: &str, switch: Switch, rules: &[&str]) -> (Arc<Machine>, PathBuf, String, String, String) {
+            worker_task_on(name, switch, rules, None)
+        }
+
+        /// `worker_task` with the worker on `model`.
+        fn worker_task_on(name: &str, switch: Switch, rules: &[&str], model: Option<&str>) -> (Arc<Machine>, PathBuf, String, String, String) {
             let (m, dir, captain) = limited_captain(name, TastePatch::default());
             // The worker's turn end prices its usage, which would download the rates.
             std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
@@ -209,7 +215,7 @@ mod tests {
             // The built-in account's home is the real ~/.claude: a limit keeps the reviewer off it.
             m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             set_review(&m, switch, rules);
-            let started = delegate_task(&m, &captain, work(None, None));
+            let started = delegate_task(&m, &captain, work(model, None));
             let (task, worker) = (started["taskId"].as_str().unwrap().to_owned(), started["tabId"].as_str().unwrap().to_owned());
             (m, dir, captain, task, worker)
         }
@@ -262,10 +268,11 @@ mod tests {
             assert!(!held(&worker), "an empty change");
             assert_eq!(m.delegates.get(&task).unwrap().ended_by, None, "an empty change says nothing");
             change(&dir);
-            for switch in [Switch::Auto, Switch::Off] {
-                set_review(&m, switch, &["No unwrap."]);
-                assert!(!held(&worker), "{switch:?}");
-            }
+            set_review(&m, Switch::Off, &["No unwrap."]);
+            assert!(!held(&worker), "Off");
+            set_review(&m, Switch::Auto, &["No unwrap."]);
+            m.set_local_taste(&crate::taste::TasteScope::Captains, TastePatch { review_diffs: Some(false), second_opinion: Some(false), ..TastePatch::default() }).unwrap();
+            assert!(!held(&worker), "Auto with a taste that neither reviews diffs nor asks a second opinion");
             set_review(&m, Switch::On, &[]);
             assert!(!held(&worker), "no rules");
             set_review(&m, Switch::On, &["No unwrap."]);
@@ -321,10 +328,27 @@ mod tests {
             m.record_event(done(&reviewer, "```json\n{\"findings\":[]}\n```"));
             let line = notice(&m, &captain);
             let ended = status(&m, &captain, &task);
-            let note = "claude-nova-9-9 cannot run on this machine's accounts; the review ran on claude-opus-5-5";
-            assert_eq!(ended["reviews"], json!([{ "round": 1, "state": "passed", "findings": [], "model": "claude-opus-5-5", "note": note }]));
+            let note = "claude-nova-9-9 cannot run on this machine's accounts; the review ran on claude-sonnet-5-5";
+            assert_eq!(ended["reviews"], json!([{ "round": 1, "state": "passed", "findings": [], "model": "claude-sonnet-5-5", "note": note }]));
             let who = ended["model"].as_str().map_or("Claude Code".to_owned(), |model| format!("Claude Code · {model}"));
             assert_eq!(line, format!("[pinned] Delegated task {task} \"Parser\" ({who}) finished: result available. Its thread is {worker}. Call task_status with taskId \"{task}\"."));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn auto_reviews_against_the_method_rules_on_a_family_other_than_the_workers() {
+            let (m, dir, captain, task, worker) = worker_task_on("review-auto", Switch::Auto, &[], Some("claude-opus-5-5"));
+            change(&dir);
+            let reviewer = under_review(&m, &worker);
+            let args = dir.join(format!("claude.{reviewer}"));
+            wait_for("the reviewer's start", || args.exists());
+            let args = std::fs::read_to_string(args).unwrap();
+            let rules = ["M1: Scope and root cause.", "M2: Domain and boundaries.", "M3: Behavior tests.", "M4: No slop.", "M5: Plain prose."];
+            assert!(rules.iter().all(|rule| args.contains(rule)), "{args}");
+            m.record_event(done(&reviewer, "```json\n{\"findings\":[]}\n```"));
+            let _ = notice(&m, &captain);
+            let note = "glm-5.3 cannot run on this machine's accounts; the review ran on claude-sonnet-5-5";
+            assert_eq!(status(&m, &captain, &task)["reviews"], json!([{ "round": 1, "state": "passed", "findings": [], "model": "claude-sonnet-5-5", "note": note }]), "another family first, then not the worker's own model");
             let _ = std::fs::remove_dir_all(dir);
         }
 
