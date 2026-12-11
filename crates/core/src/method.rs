@@ -384,4 +384,27 @@ mod tests {
         assert_eq!(review_models(Some(&routed), &taste, None).iter().filter(|model| model.model == "claude-sonnet-5-5").count(), 2, "another provider is another candidate");
         assert_eq!(review_models(None, &Taste { ladder: vec![], ..Taste::default() }, Some("gpt-6")), vec![]);
     }
+
+    #[test]
+    fn the_orchestrator_prompt_names_every_built_in_profile_and_room_preset() {
+        let prompt = crate::agent::Role::Orchestrator.prompt();
+        for profile in profiles(&Taste::default()) {
+            assert!(prompt.contains(&profile.name), "the Captain's prompt never names {}", profile.name);
+        }
+        for preset in [RoomPreset::Architect, RoomPreset::Arena, RoomPreset::Interrogate] {
+            assert!(prompt.contains(preset.name()), "the Captain's prompt never names the {} preset", preset.name());
+        }
+        assert!(prompt.contains("pinned:pinned-method"));
+    }
+
+    #[test]
+    fn installing_pinneds_plugin_lands_every_working_method_skill() {
+        let dir = std::env::temp_dir().join(format!("pinned-method-skills-{}", std::process::id()));
+        crate::plugin::install(&dir).unwrap();
+        for skill in ["pinned-method", "arena", "interrogate", "deslop", "unslop"] {
+            let text = std::fs::read_to_string(dir.join("skills").join(skill).join("SKILL.md")).unwrap();
+            assert!(text.starts_with(&format!("---\nname: {skill}\n")), "{skill}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

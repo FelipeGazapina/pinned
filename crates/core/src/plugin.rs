@@ -12,6 +12,11 @@ const PROPOSTA: &str = include_str!("../../../plugin/skills/proposta-blueprint/S
 const PROPOSTA_TEMPLATE: &str = include_str!("../../../plugin/skills/proposta-blueprint/template.html");
 const PENDENCIAS: &str = include_str!("../../../plugin/skills/pendencias/SKILL.md");
 const PENDENCIAS_TEMPLATE: &str = include_str!("../../../plugin/skills/pendencias/template.html");
+const METHOD: &str = include_str!("../../../plugin/skills/pinned-method/SKILL.md");
+const ARENA: &str = include_str!("../../../plugin/skills/arena/SKILL.md");
+const INTERROGATE: &str = include_str!("../../../plugin/skills/interrogate/SKILL.md");
+const DESLOP: &str = include_str!("../../../plugin/skills/deslop/SKILL.md");
+const UNSLOP: &str = include_str!("../../../plugin/skills/unslop/SKILL.md");
 
 /// Where `install` puts the helper, relative to the plugin directory.
 fn helper_path(dir: &Path) -> PathBuf {
@@ -30,6 +35,11 @@ pub fn install(dir: &Path) -> std::io::Result<PathBuf> {
         ("skills/proposta-blueprint/template.html", PROPOSTA_TEMPLATE),
         ("skills/pendencias/SKILL.md", PENDENCIAS),
         ("skills/pendencias/template.html", PENDENCIAS_TEMPLATE),
+        ("skills/pinned-method/SKILL.md", METHOD),
+        ("skills/arena/SKILL.md", ARENA),
+        ("skills/interrogate/SKILL.md", INTERROGATE),
+        ("skills/deslop/SKILL.md", DESLOP),
+        ("skills/unslop/SKILL.md", UNSLOP),
     ] {
         let file = dir.join(name);
         std::fs::create_dir_all(file.parent().unwrap())?;
@@ -68,6 +78,23 @@ mod tests {
         assert!(pendencias_template.contains("answers/"));
         assert!(std::fs::read_to_string(dir.join(".claude-plugin/plugin.json")).unwrap().contains("\"name\": \"pinned\""));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_working_method_skills_are_plain_and_name_pinneds_own_tools() {
+        for (name, text) in [("pinned-method", METHOD), ("arena", ARENA), ("interrogate", INTERROGATE), ("deslop", DESLOP), ("unslop", UNSLOP)] {
+            assert!(!text.contains('\u{2014}') && !text.contains('\u{2013}'), "{name} has a long dash");
+        }
+        for tool in ["Explorer", "Architect", "Verifier", "delegate_task", "room_open", "plan_set", "plan_close", "memory_search", "task_status", "`architect`", "`arena`", "`interrogate`"] {
+            assert!(METHOD.contains(tool), "pinned-method lacks {tool}");
+        }
+        for heading in ["**Investigation.**", "**Feature.**", "**Bug fix.**", "**Refactoring.**", "**Multi-phase.**"] {
+            assert!(METHOD.contains(heading), "pinned-method lacks {heading}");
+        }
+        assert!(ARENA.contains("preset `arena`") && ARENA.contains("orchestrator_capabilities") && ARENA.contains("`Verifier`"));
+        for bucket in ["**Act On.**", "**Consider.**", "**Noted.**", "**Dismissed.**"] {
+            assert!(INTERROGATE.contains(bucket), "interrogate lacks {bucket}");
+        }
     }
 
     #[test]

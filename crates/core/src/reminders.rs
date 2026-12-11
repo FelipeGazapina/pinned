@@ -408,7 +408,7 @@ fn delegation_tools() -> Vec<Value> {
                             },
                         },
                     },
-                    "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "shared runs in this checkout. worktree makes a separate checkout and runs the child there." },
+                    "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "shared runs in this checkout. worktree makes a separate checkout and runs the child there. Left out, a Captain's or a worker's child that may change files gets a worktree where git can make one." },
                     "heavy": { "type": "boolean", "description": "Whether the account's placement policy picks the machine for this worker when target names none. Left out, a worker with isolation worktree is heavy and a shared one is not." },
                     "planStep": { "type": "string", "description": "A step id (s2) or a list id (l1) of this Captain's plan. The task drives that step or list: it reads Running while the task works and Done or Failed when it ends, and a plan_step report on it waits for the task. A newer delegate_task naming the step replaces the link. Naming a failed step opens a fix of one step named for the task, at most 3 fixes per step. Only a project's Captain may name one." },
                     "mode": { "type": "string", "enum": ["async", "wait"], "default": "async", "description": "async returns at once. The notice is typed automatically only when this session is idle; otherwise the user sends it from the task's card. End your turn and do not poll. wait blocks until the result is in this call." },
@@ -1293,7 +1293,7 @@ mod tests {
             props["clientRequestId"]["description"],
             "The same caller and clientRequestId returns the task already started. If that task has finished, the answer is its status, including summary and error. A new attempt uses a new id."
         );
-        assert_eq!(props["isolation"]["description"], "shared runs in this checkout. worktree makes a separate checkout and runs the child there.");
+        assert_eq!(props["isolation"]["description"], "shared runs in this checkout. worktree makes a separate checkout and runs the child there. Left out, a Captain's or a worker's child that may change files gets a worktree where git can make one.");
         assert_eq!(props["target"]["properties"]["options"]["oneOf"][0]["properties"]["effort"]["type"], "string");
         assert_eq!(props["target"]["properties"]["options"]["oneOf"][1]["type"], "array");
         assert_eq!(props["target"]["properties"]["driverKind"]["type"], "string");
