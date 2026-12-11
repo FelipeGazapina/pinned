@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.19.1 (2026-12-11)
+
+### Added
+
+- Switching to and navigating Team workspaces now works end to end on phones. A workspace switcher pill on the Threads header (and a switch button in the Team header) opens the Where you work bottom sheet, and entering a team switches the bottom tab bar to Calls (with live waiting count), Board, Team and More.
+- Built-in working method for Captains and workers (#814): five built-in plugin skills (`pinned-method`, `arena`, `interrogate`, `deslop`, `unslop`), three built-in read-only worker profiles (`Explorer`, `Architect`, `Verifier`), and `architect`, `arena` and `interrogate` room presets.
+- Worker diffs are reviewed by default on another model family, and `plan_close` refuses to close while review findings remain open. Settings › Way of working can toggle automatic diff review and auto-clean completed worktrees.
+
+### Changed
+
+- Redesigned the conversation and global Orchestrator UI to keep the thread clean like T3 Code without removing controls: desktop session telemetry moved into Thread Details (`⇧⌘B`), Scripts and Open in became ghost icon triggers, Workers and Changed files fold into single rows by default (auto-expanding when a worker needs you or fails), single-Captain Orchestrator reports fold into a single hairline strip with `Review` scoped to the latest report per project, the Captains rail sorts by urgency and can be collapsed, and the composer unified into a single card with a borderless footer.
+- Workers that may edit files now default to their own isolated git worktree, and a second writer is refused if it tries to share a branchable checkout another writer is editing.
+- Typing in the prompt redraws only the controls affected by the text instead of re-rendering the whole composer on every keystroke (#786).
+
+### Fixed
+
+- Single-Captain report rows on narrow phone viewports no longer overlap urgent chips with action buttons.
+- Fixed the Cursor editor icon contrast in light mode and opaque task drawer layering over the composer.
+
 ## 0.19.0 (2026-12-10)
 
 ### Added
