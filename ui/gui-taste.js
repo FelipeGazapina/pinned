@@ -335,11 +335,12 @@ function tastePaceHtml(t) {
   const autonomies = TASTE_AUTONOMIES.map((a) => `<button type="button" data-act="set" data-field="autonomy" data-value="${a.id}" aria-pressed="${a.id === t.autonomy}">${a.label}</button>`).join("");
   return `<section class="taste-section"><h2>Pace</h2>
     <div class="taste-field">${tasteLabelHtml("autonomy")}<div class="taste-seg" role="group" aria-label="Autonomy">${autonomies}</div></div>
-    ${tasteToggleHtml(t, "review_diffs", "Review each diff before accepting", "The Captain reads the worker's diff before merging it in.")}
+    ${tasteToggleHtml(t, "review_diffs", "Review each diff before accepting", "pinned reviews each worker's diff automatically on another model before accepting it. Off disables automatic diff review.")}
     ${tasteToggleHtml(t, "second_opinion", "Second opinion on risky changes", "Another model reviews the change before it goes ahead.")}
     ${t.manage_only != null ? tasteToggleHtml(t, "manage_only", "Manage only", "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.") + tasteManageOnlyNoteHtml() : ""}
     ${t.claude_memory != null ? tasteToggleHtml(t, "claude_memory", TASTE_FIELD_LABELS.claude_memory, tasteUi.scope.kind === "project" ? "The Captain loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start." : "The Orchestrator and every Captain load Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from each one's next start.") : ""}
     ${t.worker_claude_memory != null ? tasteToggleHtml(t, "worker_claude_memory", TASTE_FIELD_LABELS.worker_claude_memory, "Workers load Claude Code's own memory (MEMORY.md). Off saves tokens; pinned's project memory stays. Applies to workers started after the change.") : ""}
+    ${t.cleanup_worktrees != null ? tasteToggleHtml(t, "cleanup_worktrees", TASTE_FIELD_LABELS.cleanup_worktrees, "Deletes each task's worktree and build folders (target, node_modules, dist, build) once the task is completed. On by default.") : ""}
   </section>`;
 }
 

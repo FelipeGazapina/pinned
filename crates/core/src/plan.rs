@@ -422,6 +422,11 @@ pub fn linked_task_ids(plans: &CaptainPlans) -> Vec<String> {
     plans.plans.iter().flat_map(linked_tasks).collect()
 }
 
+/// Every task id linked to `plan_id` (its lists, steps, and fix steps).
+pub fn linked_tasks_of(plans: &CaptainPlans, plan_id: &str) -> Vec<String> {
+    plans.plans.iter().find(|p| p.id == plan_id).map(linked_tasks).unwrap_or_default()
+}
+
 /// Closes a plan. Returns the answer text.
 pub fn close(
     plans: &mut CaptainPlans,

@@ -1254,6 +1254,20 @@ test("a project tab says the memory switch is its Captain's, and resets its own"
   assert.deepEqual(p.calls, [["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "claude_memory" }]]);
 });
 
+test("Pace has a Clean up worktrees and builds switch that saves without changing the profile", async () => {
+  const cleaning = (over = {}) => tastesWith({ orchestrator: { ...balanced, cleanup_worktrees: true }, captains: { ...balanced, cleanup_worktrees: true }, ...over });
+  const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? cleaning() : cleaning({ captains: { ...balanced, cleanup_worktrees: true, ...args.patch } })) });
+  await p.show();
+  const section = paceSection(p.html());
+  assert.match(section, /role="switch" aria-checked="true" aria-label="Clean up worktrees and builds" data-act="toggle" data-field="cleanup_worktrees"/);
+  await p.click(/data-field="cleanup_worktrees"/);
+  assert.match(paceSection(p.html()), /aria-checked="false" aria-label="Clean up worktrees and builds"/);
+  assert.match(p.html(), /class="taste-card active" data-act="profile" data-profile="balanced"/);
+  p.calls.length = 0;
+  await p.click(/data-act="save"/);
+  assert.deepEqual(p.calls, [["set_taste", { scope: { kind: "captains" }, patch: { cleanup_worktrees: false } }]]);
+});
+
 test("a hub that predates the Claude Code memory switches draws none", async () => {
   const old = page({ answer: () => tastesWith({ projects: { [SITE]: { parallel: 4 } } }) });
   await old.show();

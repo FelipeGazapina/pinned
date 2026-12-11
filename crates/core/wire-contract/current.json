@@ -12106,6 +12106,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -12388,6 +12394,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -12615,6 +12622,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -12682,6 +12690,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -12959,6 +12968,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -13014,6 +13028,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -28388,6 +28403,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -28657,6 +28678,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -28878,6 +28900,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -28945,6 +28968,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -29208,6 +29232,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -40851,6 +40880,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -41164,6 +41199,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -41391,6 +41427,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -41458,6 +41495,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -41735,6 +41773,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -41790,6 +41833,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -53887,6 +53931,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -54187,6 +54237,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -54408,6 +54459,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -54475,6 +54527,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -54738,6 +54791,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -80414,6 +80472,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -80481,6 +80540,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -80758,6 +80818,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -80813,6 +80878,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -81277,6 +81343,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -81625,6 +81697,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -81692,6 +81765,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -81955,6 +82029,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -82436,6 +82515,12 @@
                 ]
               },
               "worker_claude_memory": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "cleanup_worktrees": {
                 "type": [
                   "boolean",
                   "null"

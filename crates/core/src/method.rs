@@ -29,15 +29,15 @@ pub fn rules() -> Vec<Rule> {
 
 /// The rules a task in `repo` is reviewed against. A project switched off gets none, and one
 /// switched on gets `review_run::rules_for`'s. One left on Auto, or not listed, is reviewed against
-/// the method's rules, the account's and the project's whenever the taste reviews diffs or asks a
-/// second opinion. A rule another one after it `replaces` drops out.
+/// the method's rules, the account's and the project's whenever the taste's `review_diffs` switch
+/// is on. A rule another one after it `replaces` drops out.
 pub fn review_rules(reviewer: &Reviewer, taste: &Taste, repo: Option<&str>) -> Option<Vec<Rule>> {
     let project = repo.and_then(|repo| reviewer.projects.get(repo));
     match project.map_or(Switch::Auto, |project| project.switch) {
         Switch::Off => None,
         Switch::On => review_run::rules_for(reviewer, repo),
         Switch::Auto => {
-            if repo.is_none() || !(taste.review_diffs || taste.second_opinion) {
+            if repo.is_none() || !taste.review_diffs {
                 return None;
             }
             let all: Vec<Rule> = rules().into_iter().chain(reviewer.rules.iter().cloned()).chain(project.into_iter().flat_map(|project| project.rules.iter().cloned())).collect();
@@ -300,8 +300,8 @@ mod tests {
 
         let unlisted = reviewer(None, vec![rule("A1", None)], vec![]);
         assert_eq!(ids(review_rules(&unlisted, &reviewing, Some(REPO))), with(&["A1"]), "a project not listed is on Auto");
-        assert_eq!(ids(review_rules(&unlisted, &second, Some(REPO))), with(&["A1"]), "a second opinion reviews too");
-        assert_eq!(ids(review_rules(&unlisted, &quiet, Some(REPO))), None, "neither reviews");
+        assert_eq!(ids(review_rules(&unlisted, &second, Some(REPO))), None, "turning review_diffs off disables automatic diff review even with second_opinion on");
+        assert_eq!(ids(review_rules(&unlisted, &quiet, Some(REPO))), None, "review_diffs off disables Auto");
         assert_eq!(ids(review_rules(&unlisted, &reviewing, None)), None, "no repo");
 
         let auto = reviewer(Some(Switch::Auto), vec![rule("A1", Some("M4")), rule("A2", None)], vec![rule("P1", Some("A2")), rule("P2", Some("M1"))]);

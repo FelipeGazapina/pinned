@@ -278,8 +278,8 @@ mod tests {
             set_review(&m, Switch::Off, &["No unwrap."]);
             assert!(!held(&worker), "Off");
             set_review(&m, Switch::Auto, &["No unwrap."]);
-            m.set_local_taste(&crate::taste::TasteScope::Captains, TastePatch { review_diffs: Some(false), second_opinion: Some(false), ..TastePatch::default() }).unwrap();
-            assert!(!held(&worker), "Auto with a taste that neither reviews diffs nor asks a second opinion");
+            m.set_local_taste(&crate::taste::TasteScope::Captains, TastePatch { review_diffs: Some(false), second_opinion: Some(true), ..TastePatch::default() }).unwrap();
+            assert!(!held(&worker), "Auto with review_diffs turned off in Way of working");
             set_review(&m, Switch::On, &[]);
             assert!(!held(&worker), "no rules");
             set_review(&m, Switch::On, &["No unwrap."]);

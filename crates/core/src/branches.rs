@@ -187,6 +187,53 @@ fn worktrees_of(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
     Ok(root.join(".claude/worktrees"))
 }
 
+/// Build folders that recreate themselves from source and lockfiles, removed before a completed
+/// task's worktree is deleted so large caches never linger on disk.
+const BUILD_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".venv",
+    "dist",
+    "build",
+    ".nuxt",
+    ".svelte-kit",
+    "__pycache__",
+];
+
+/// Whether `dir` is a temporary worktree `new_worktree` or `detached_worktree` made under
+/// `<repo>/.claude/worktrees/pinned-*`. Main checkouts and user-named worktrees return false.
+pub fn is_pinned_worktree(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
+    if !name.starts_with("pinned-") {
+        return false;
+    }
+    let Some(parent) = dir.parent() else { return false };
+    parent.ends_with(".claude/worktrees") && history::project_of(dir) != dir
+}
+
+fn remove_build_dirs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        if BUILD_DIRS.contains(&name) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            remove_build_dirs(&path);
+        }
+    }
+}
+
 /// Removes a worktree `new_worktree` or `detached_worktree` made, and its branch, while nothing
 /// was done in them: git keeps a worktree with changes and a branch with commits of its own.
 pub fn drop_worktree(dir: &Path, path: Option<&str>) {
@@ -195,6 +242,27 @@ pub fn drop_worktree(dir: &Path, path: Option<&str>) {
     if run(&root, path, "git", &["worktree", "remove", &dir.display().to_string()]).is_ok() && branch.starts_with("pinned/") {
         let _ = run(&root, path, "git", &["branch", "-d", &branch]);
     }
+}
+
+/// Deletes a completed task's temporary pinned worktree (`<repo>/.claude/worktrees/pinned-*`),
+/// its regenerable build folders (`target`, `node_modules`, `dist`, `build`, ...), and its
+/// `pinned/*` branch. Refuses anything that is not a pinned worktree. Returns true when removed.
+pub fn cleanup_worktree(dir: &Path, path: Option<&str>) -> bool {
+    if !is_pinned_worktree(dir) || !dir.exists() {
+        return false;
+    }
+    let branch = run(dir, path, "git", &["symbolic-ref", "--short", "-q", "HEAD"]).map(|b| b.trim().to_owned()).unwrap_or_default();
+    let root = history::project_of(dir);
+    remove_build_dirs(dir);
+    let removed = run(&root, path, "git", &["worktree", "remove", "--force", &dir.display().to_string()]).is_ok()
+        || (std::fs::remove_dir_all(dir).is_ok() && {
+            let _ = run(&root, path, "git", &["worktree", "prune"]);
+            true
+        });
+    if removed && branch.starts_with("pinned/") {
+        let _ = run(&root, path, "git", &["branch", "-D", &branch]);
+    }
+    removed
 }
 
 /// One step of the header's Git action, which the page runs in order to show where it is.
@@ -387,6 +455,39 @@ mod tests {
         std::fs::write(again.join("work.txt"), "x").unwrap();
         drop_worktree(&again, None);
         assert!(again.join("work.txt").exists(), "a worktree with changes went");
+    }
+
+    #[test]
+    fn cleanup_worktree_removes_dirty_pinned_worktrees_builds_and_branch_and_refuses_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+
+        let tree = new_worktree(&repo, None).unwrap();
+        let branch = of(&tree, None).unwrap().refs[0].name.clone();
+        assert!(is_pinned_worktree(&tree));
+        std::fs::create_dir_all(tree.join("target/debug")).unwrap();
+        std::fs::write(tree.join("target/debug/app"), "bin").unwrap();
+        std::fs::create_dir_all(tree.join("web/node_modules/pkg")).unwrap();
+        std::fs::write(tree.join("web/node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(tree.join("dirty.txt"), "change").unwrap();
+        git(&tree, &["add", "dirty.txt"]);
+        git(&tree, &["commit", "-q", "-m", "work"]);
+        std::fs::write(tree.join("untracked.txt"), "temp").unwrap();
+
+        assert!(cleanup_worktree(&tree, None));
+        assert!(!tree.exists(), "worktree and builds are deleted");
+        assert!(!of(&repo, None).unwrap().refs.iter().any(|r| r.name == branch), "pinned/* branch is deleted");
+
+        let named = named_worktree(&repo, "eng-7").unwrap();
+        assert!(!is_pinned_worktree(&named));
+        assert!(!cleanup_worktree(&named, None), "user-named worktree is untouched");
+        assert!(named.exists());
+        assert!(!is_pinned_worktree(&repo));
+        assert!(!cleanup_worktree(&repo, None), "main checkout is untouched");
+        assert!(repo.exists());
     }
 
     #[test]
