@@ -863,6 +863,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
                 "properties": {
                     "plan": { "type": "string", "description": "The plan's id, as in p1." },
                     "reason": { "type": "string", "description": "Why, up to 200 characters." },
+                    "dropped": { "type": "boolean", "description": "true when the user dropped the request. A plan whose latest task's review left findings open closes only then, or once a fix passes its review." },
                 },
                 "required": ["plan", "reason"],
             },

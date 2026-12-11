@@ -205,6 +205,9 @@ pub struct NewStep {
 pub struct CloseCall {
     pub plan: String,
     pub reason: String,
+    /// The user dropped the request, so review findings left open do not hold the close.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
 }
 
 /// What a linked task looks like now. Built by the caller from the task registry; this module never looks one up.
@@ -223,6 +226,8 @@ pub struct TaskFacts {
     pub ended_at: Option<u64>,
     /// The worker's thread title, else its model. Text from outside: clipped when a step shows it.
     pub by: Option<String>,
+    /// The findings its last review round left open.
+    pub open_findings: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,6 +742,19 @@ fn close_on(
                 "cannot close {} yet: cancel {task} first, or wait for it. Nothing changed.",
                 plan.id
             ));
+        }
+    }
+    if !call.dropped {
+        let latest = plan.lists.iter().flat_map(|l| l.task.as_deref().into_iter().chain(l.steps.iter().filter_map(latest_task)));
+        for task in latest {
+            let open = facts.iter().find(|f| f.id == task).map_or(0, |f| f.open_findings);
+            if open > 0 {
+                return Err(format!(
+                    "cannot close {} yet: the review of {task} left {open} finding{} open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.",
+                    plan.id,
+                    if open == 1 { "" } else { "s" }
+                ));
+            }
         }
     }
     let plan_id = plan.id.clone();
@@ -1626,6 +1644,12 @@ fn word(s: &StepView) -> String {
     }
 }
 
+/// The task that last worked on `step`: the newest task its latest fix links, else its own.
+fn latest_task(step: &Step) -> Option<&str> {
+    let fixed = step.fixes.last().and_then(|fix| fix.steps.iter().rev().find_map(latest_task));
+    fixed.or(step.task.as_deref())
+}
+
 fn linked_tasks(plan: &Plan) -> Vec<String> {
     fn walk(steps: &[Step], out: &mut Vec<String>) {
         for s in steps {
@@ -1885,6 +1909,7 @@ mod tests {
             CloseCall {
                 plan: plan_id.into(),
                 reason: reason.into(),
+                dropped: false,
             },
             facts,
             now,
@@ -1977,6 +2002,7 @@ mod tests {
             cost: None,
             ended_at: None,
             by: None,
+            open_findings: 0,
         }
     }
 
@@ -2543,6 +2569,63 @@ mod tests {
             State::Pending,
             "a closed plan keeps its steps"
         );
+    }
+
+    fn with_findings(id: &str, open: usize) -> TaskFacts {
+        TaskFacts {
+            open_findings: open,
+            ..ended(id, Work::ResultAvailable, 4)
+        }
+    }
+
+    fn close_dropped(plans: &mut CaptainPlans, facts: &[TaskFacts]) -> Result<String, String> {
+        close(
+            plans,
+            CloseCall {
+                plan: "p1".into(),
+                reason: "The user dropped it.".into(),
+                dropped: true,
+            },
+            facts,
+            5,
+        )
+    }
+
+    #[test]
+    fn close_is_refused_while_the_latest_task_s_review_left_findings_open() {
+        let mut p = linked("t1");
+        let before = bytes(&p);
+        assert_eq!(
+            close_on(&mut p, "p1", "Done", &[with_findings("t1", 2)], 5),
+            Err("cannot close p1 yet: the review of t1 left 2 findings open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.".to_string())
+        );
+        assert_eq!(bytes(&p), before);
+
+        let mut list_task = three_steps();
+        list_task.plans[0].lists[0].task = Some("t2".into());
+        assert_eq!(
+            close_on(&mut list_task, "p1", "Done", &[with_findings("t2", 1)], 5),
+            Err("cannot close p1 yet: the review of t2 left 1 finding open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.".to_string())
+        );
+    }
+
+    #[test]
+    fn close_is_accepted_once_a_later_fix_passes_its_review() {
+        let mut fixed = failed_s1();
+        fixed.plans[0].lists[0].steps[0].task = Some("t1".into());
+        fix_on(&mut fixed, "s1", &["Patch"], &[], 3).unwrap();
+        fixed.plans[0].lists[0].steps[0].fixes[0].steps[0].task = Some("t3".into());
+        let facts = [with_findings("t1", 2), with_findings("t3", 0)];
+        let answer = close_on(&mut fixed, "p1", "Fixed", &facts, 5).unwrap();
+        assert!(answer.starts_with("Closed p1.\n"), "{answer}");
+    }
+
+    #[test]
+    fn close_with_dropped_is_accepted_over_open_findings() {
+        let mut p = linked("t1");
+        let answer = close_dropped(&mut p, &[with_findings("t1", 3)]).unwrap();
+        assert!(answer.starts_with("Closed p1.\n"), "{answer}");
+        assert_eq!(plan_of(&p, "p1").closed.as_deref(), Some("The user dropped it."));
     }
 
     // ---- bounds ----

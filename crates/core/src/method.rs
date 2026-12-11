@@ -7,6 +7,7 @@ use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::review_run;
 use crate::reviewer::{Reviewer, Rule, Switch};
 use crate::taste::{ModelRef, Taste};
+use serde::{Deserialize, Serialize};
 
 /// The method's review rules, by id.
 pub const RULES: [(&str, &str); 5] = [
@@ -139,6 +140,83 @@ pub fn settle_isolation(request: &mut Request, caller_has_role: bool, heavy_as_a
     request.isolation = Isolation::Worktree;
 }
 
+/// A `room_open` shape the method knows: `architect` sketches competing designs, `arena` builds
+/// competing candidates and judges them, `interrogate` reviews a change from several sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPreset {
+    Architect,
+    Arena,
+    Interrogate,
+}
+
+/// How a preset seats a room. A seat runs read-only when the preset does or when it writes the
+/// synthesis. A seat that may write defaults to `writer_isolation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomPresetSpec {
+    pub default_rounds: u32,
+    pub read_only: bool,
+    pub writer_isolation: Isolation,
+    pub require_synthesis: bool,
+    pub diversify_models: bool,
+}
+
+impl RoomPreset {
+    /// The name `room_open` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            RoomPreset::Architect => "architect",
+            RoomPreset::Arena => "arena",
+            RoomPreset::Interrogate => "interrogate",
+        }
+    }
+
+    pub fn spec(self) -> RoomPresetSpec {
+        match self {
+            RoomPreset::Architect => RoomPresetSpec { default_rounds: 2, read_only: true, writer_isolation: Isolation::Shared, require_synthesis: true, diversify_models: true },
+            RoomPreset::Arena => RoomPresetSpec { default_rounds: 1, read_only: false, writer_isolation: Isolation::Worktree, require_synthesis: true, diversify_models: true },
+            RoomPreset::Interrogate => RoomPresetSpec { default_rounds: 2, read_only: true, writer_isolation: Isolation::Shared, require_synthesis: true, diversify_models: true },
+        }
+    }
+}
+
+/// One model for each of `seat_count` seats from `available`, spreading the seats over as many
+/// families as there are, in `available`'s order. The synthesis seat goes first, on a family
+/// other than the captain's when there is one. None for every seat when nothing is available.
+pub fn diversify_seat_models(seat_count: usize, available: &[ModelRef], captain_model: Option<&str>, synthesis_index: Option<usize>) -> Vec<Option<ModelRef>> {
+    let mut families: Vec<(&str, Vec<&ModelRef>)> = vec![];
+    for model in available {
+        let name = family(&model.model);
+        match families.iter_mut().find(|(seen, _)| seen.eq_ignore_ascii_case(name)) {
+            Some((_, models)) if !models.iter().any(|kept| kept.model == model.model) => models.push(model),
+            Some(_) => {}
+            None => families.push((name, vec![model])),
+        }
+    }
+    if families.is_empty() {
+        return vec![None; seat_count];
+    }
+    let mut uses = vec![0usize; families.len()];
+    let take = |uses: &mut Vec<usize>, at: usize| {
+        let models = &families[at].1;
+        let model = models[uses[at] % models.len()].clone();
+        uses[at] += 1;
+        model
+    };
+    let mut picked: Vec<Option<ModelRef>> = vec![None; seat_count];
+    let synthesis = synthesis_index.filter(|at| *at < seat_count);
+    if let Some(at) = synthesis {
+        let captain = captain_model.map(family);
+        let other = families.iter().position(|(name, _)| captain.is_none_or(|captain| !name.eq_ignore_ascii_case(captain)));
+        picked[at] = Some(take(&mut uses, other.unwrap_or(0)));
+    }
+    for seat in (0..seat_count).filter(|seat| Some(*seat) != synthesis) {
+        let least = (0..families.len()).min_by_key(|at| uses[*at]).unwrap_or(0);
+        picked[seat] = Some(take(&mut uses, least));
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +319,34 @@ mod tests {
         let as_asked = policy.is_heavy(&request);
         settle_isolation(&mut request, true, as_asked);
         assert_eq!((request.isolation, policy.is_heavy(&request)), (Isolation::Worktree, false), "a worktree pinned chose does not make the worker heavy");
+    }
+
+    #[test]
+    fn each_preset_reads_or_writes_as_its_spec_says() {
+        assert_eq!(RoomPreset::Architect.spec(), RoomPresetSpec { default_rounds: 2, read_only: true, writer_isolation: Isolation::Shared, require_synthesis: true, diversify_models: true });
+        assert_eq!(RoomPreset::Arena.spec(), RoomPresetSpec { default_rounds: 1, read_only: false, writer_isolation: Isolation::Worktree, require_synthesis: true, diversify_models: true });
+        assert_eq!(RoomPreset::Interrogate.spec(), RoomPresetSpec { default_rounds: 2, read_only: true, writer_isolation: Isolation::Shared, require_synthesis: true, diversify_models: true });
+        let read: Vec<RoomPreset> = ["architect", "arena", "interrogate"].iter().map(|name| serde_json::from_value(serde_json::json!(name)).unwrap()).collect();
+        assert_eq!(read, [RoomPreset::Architect, RoomPreset::Arena, RoomPreset::Interrogate]);
+        assert_eq!(read.iter().map(|preset| preset.name()).collect::<Vec<_>>(), ["architect", "arena", "interrogate"]);
+        assert!(serde_json::from_value::<RoomPreset>(serde_json::json!("swarm")).is_err());
+    }
+
+    #[test]
+    fn diversify_seat_models_spreads_seats_over_families_and_keeps_the_synthesis_off_the_captains() {
+        let available = [named("claude-opus-5-5"), named("claude-sonnet-5-5"), named("gpt-6-luna"), named("glm-5.3"), named("claude-opus-5-5")];
+        let seats = |count: usize, captain: Option<&str>, synthesis: Option<usize>| -> Vec<Option<String>> {
+            diversify_seat_models(count, &available, captain, synthesis).into_iter().map(|model| model.map(|model| model.model)).collect()
+        };
+        let some = |list: &[&str]| list.iter().map(|model| Some((*model).to_owned())).collect::<Vec<_>>();
+        assert_eq!(seats(3, None, None), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3"]), "three seats, three families");
+        assert_eq!(seats(5, None, None), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3", "claude-sonnet-5-5", "gpt-6-luna"]), "then each family's next model");
+        assert_eq!(seats(3, Some("claude-opus-5-5"), Some(2)), some(&["claude-opus-5-5", "glm-5.3", "gpt-6-luna"]), "the synthesis on another family than the captain's");
+        assert_eq!(seats(2, Some("gpt-6"), Some(0)), some(&["claude-opus-5-5", "gpt-6-luna"]));
+        let one_family = [named("claude-opus-5-5")];
+        assert_eq!(diversify_seat_models(2, &one_family, Some("claude-sonnet-5-5"), Some(1)), vec![Some(named("claude-opus-5-5")), Some(named("claude-opus-5-5"))], "the captain's family when it is the only one");
+        assert_eq!(diversify_seat_models(2, &[], None, Some(1)), vec![None, None]);
+        assert_eq!(seats(2, None, Some(7)), some(&["claude-opus-5-5", "gpt-6-luna"]), "a synthesis past the seats is none");
     }
 
     #[test]

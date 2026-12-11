@@ -4,7 +4,10 @@
 
 use super::Machine;
 use crate::agent::{role_of, Role, PROJECT_ENV};
+use crate::delegate::Isolation;
 use crate::history;
+use crate::method;
+use crate::taste::ModelRef;
 use crate::team_tools::{RoomClose, RoomDone, RoomOpen, RoomPost, RoomRead, RoomSeatSpec};
 use crate::wire::ThreadPage;
 use crate::{room, thread};
@@ -19,12 +22,15 @@ struct Place {
 }
 
 impl Machine {
-    pub(super) fn room_open(&self, tab: Option<&str>, call: RoomOpen) -> Result<String, String> {
+    pub(super) fn room_open(&self, tab: Option<&str>, mut call: RoomOpen) -> Result<String, String> {
         let tab = tab.filter(|id| !id.is_empty()).ok_or("only a project's Captain opens a room")?;
         let project = self.captain_project(tab)?;
         let names = self.seat_names(tab, &call.seats)?;
         let brief = room::check_brief(&call.brief)?;
-        let isolations = call.seats.iter().map(|seat| isolation_of(seat.isolation.as_deref())).collect::<Result<Vec<_>, _>>()?;
+        let mut seatings = self.prepare_room_preset(tab, &project, &mut call)?;
+        for (seating, seat) in seatings.iter_mut().zip(&call.seats) {
+            seating.isolation = isolation_of(seat.isolation.as_deref())?;
+        }
         let limits = self.caller_limits(tab)?;
         let need = names.len();
         if need > limits.parallel as usize {
@@ -44,8 +50,8 @@ impl Machine {
         };
         self.rooms.lock().unwrap().set_tab(&id, &room_tab);
         let mut started: Vec<(String, String, String)> = vec![];
-        for ((seat, name), isolation) in call.seats.iter().zip(&names).zip(&isolations) {
-            match self.start_seat(tab, &id, &brief, name, &names, seat, isolation) {
+        for ((seat, name), seating) in call.seats.iter().zip(&names).zip(&seatings) {
+            match self.start_seat(tab, &id, &brief, name, &names, seat, seating) {
                 Ok((task, seat_tab)) => {
                     if let Err(error) = self.rooms.lock().unwrap().bind_seat(&id, name, &task, &seat_tab) {
                         started.push((name.clone(), seat_tab, task));
@@ -413,10 +419,58 @@ impl Machine {
         Ok(tab)
     }
 
-    fn start_seat(&self, captain: &str, id: &str, brief: &str, name: &str, names: &[String], seat: &RoomSeatSpec, isolation: &str) -> Result<(String, String), String> {
+    /// What `call.preset` fills in: the rounds, the synthesis seat, each seat's isolation and a
+    /// model of a different family for each seat that names none, run on an account here that can.
+    /// Returns how each seat runs. A call with no preset runs every seat as it asks.
+    fn prepare_room_preset(&self, captain: &str, project: &Path, call: &mut RoomOpen) -> Result<Vec<Seating>, String> {
+        let Some(preset) = call.preset else { return Ok(vec![Seating::default(); call.seats.len()]) };
+        let spec = preset.spec();
+        call.rounds.get_or_insert(spec.default_rounds);
+        if spec.require_synthesis && call.synthesis.is_none() {
+            call.synthesis = call.seats.last().map(|seat| seat.name.clone());
+        }
+        let synthesis = call.synthesis.as_deref().and_then(|name| call.seats.iter().position(|seat| seat.name.trim() == name.trim()));
+        let read_only = |at: usize| spec.read_only || Some(at) == synthesis;
+        let writers_shared = (0..call.seats.len()).filter(|at| !read_only(*at) && call.seats[*at].isolation.as_deref().map(str::trim) == Some("shared")).count();
+        if spec.writer_isolation == Isolation::Worktree && writers_shared >= 2 {
+            return Err(format!("the {} preset gives each building seat its own worktree, and {writers_shared} seats ask to share this checkout. Leave isolation out for them. Nothing opened.", preset.name()));
+        }
+        for (at, seat) in call.seats.iter_mut().enumerate() {
+            let isolation = if read_only(at) { Isolation::Shared } else { spec.writer_isolation };
+            seat.isolation.get_or_insert_with(|| if isolation == Isolation::Worktree { "worktree" } else { "shared" }.to_owned());
+        }
+        let mut seatings: Vec<Seating> = (0..call.seats.len()).map(|at| Seating { read_only: read_only(at), ..Seating::default() }).collect();
+        if !spec.diversify_models {
+            return Ok(seatings);
+        }
+        let taste = self.tastes().resolve(&super::captain_scope(&history::project_of(project)));
+        let mut runnable: Vec<(ModelRef, String)> = vec![];
+        for model in taste.ladder.iter().rev().chain(&taste.hard_model) {
+            if runnable.iter().any(|(kept, _)| kept.model == model.model) {
+                continue;
+            }
+            if let Some(account) = self.reviewer_account(model) {
+                runnable.push((model.clone(), account.id));
+            }
+        }
+        let available: Vec<ModelRef> = runnable.iter().map(|(model, _)| model.clone()).collect();
+        let captain_model = self.tab(captain, |t| t.model.clone()).ok().flatten();
+        let picked = method::diversify_seat_models(call.seats.len(), &available, captain_model.as_deref(), synthesis);
+        for ((seat, seating), model) in call.seats.iter_mut().zip(&mut seatings).zip(picked) {
+            let Some(model) = model.filter(|_| seat.model.as_deref().is_none_or(|named| named.trim().is_empty())) else { continue };
+            seating.account = runnable.iter().find(|(kept, _)| kept.model == model.model).map(|(_, account)| account.clone());
+            seat.model = Some(model.model);
+        }
+        Ok(seatings)
+    }
+
+    fn start_seat(&self, captain: &str, id: &str, brief: &str, name: &str, names: &[String], seat: &RoomSeatSpec, seating: &Seating) -> Result<(String, String), String> {
         let others: Vec<String> = names.iter().filter(|other| other.as_str() != name).cloned().collect();
         let rounds = self.rooms.lock().unwrap().get(id).and_then(|saved| saved.rounds.clone());
         let mut target = json!({ "machine": crate::placement::HERE });
+        if let Some(account) = &seating.account {
+            target["providerInstanceId"] = json!(account);
+        }
         if let Some(model) = seat.model.as_ref().filter(|model| !model.is_empty()) {
             target["model"] = json!(model);
         }
@@ -426,7 +480,7 @@ impl Machine {
         let mut args = json!({
             "task": room::seat_brief(id, name, &others, brief, rounds.as_ref().map(|rounds| rounds.total), rounds.as_ref().and_then(|rounds| rounds.synthesis.as_deref())),
             "title": name,
-            "isolation": isolation,
+            "isolation": seating.isolation,
             "mode": "async",
             "clientRequestId": room::request_id(id, name),
             "target": target,
@@ -436,6 +490,9 @@ impl Machine {
         }
         if let Some(profile) = &seat.profile {
             args["profile"] = json!(profile);
+        }
+        if seating.read_only {
+            args["interactionMode"] = json!("plan");
         }
         let request = crate::delegate::parse_request(&args)?;
         let body = self.start_delegate(Some(captain.to_owned()), None, Some("room_open".into()), request)?;
@@ -522,6 +579,15 @@ impl Machine {
             }
         }
     }
+}
+
+/// How one seat of a room runs: its isolation, and read-only and on which account when its
+/// preset says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Seating {
+    isolation: &'static str,
+    read_only: bool,
+    account: Option<String>,
 }
 
 fn isolation_of(raw: Option<&str>) -> Result<&'static str, String> {
@@ -689,6 +755,89 @@ mod tests {
     fn open_room(m: &Machine, captain: &str, brief: &str) -> Value {
         let tool = crate::team_tools::request("room_open", &json!({ "brief": brief, "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
         serde_json::from_str(&m.team_tool(Some(captain), None, tool).unwrap()).unwrap()
+    }
+
+    /// A Captain of `app` in `dir` whose ladder is Claude's, with up to 3 workers at once, and the
+    /// built-in account kept off by a limit: its home would be the real ~/.claude.
+    #[cfg(unix)]
+    fn preset_captain(dir: &Path) -> (std::sync::Arc<Machine>, String) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let m = machine_on(dir);
+        let ladder = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"].map(|model| ModelRef { provider: None, model: model.into() }).to_vec();
+        m.set_local_taste(&TasteScope::Captains, TastePatch { parallel: Some(3), ladder: Some(ladder), ..TastePatch::default() }).unwrap();
+        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::unix_now() + 7 * 86_400), None);
+        let (captain, _) = captain_on(&m, dir, "app");
+        let work = m.accounts.get("work").unwrap();
+        m.tab(&captain, |t| t.account = work).unwrap();
+        (m, captain)
+    }
+
+    #[cfg(unix)]
+    fn open_preset(m: &Machine, captain: &str, args: Value) -> Result<Value, String> {
+        let tool = crate::team_tools::request("room_open", &args)?;
+        m.team_tool(Some(captain), None, tool).map(|body| serde_json::from_str(&body).unwrap())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_architect_room_seats_read_only_designers_on_different_models_and_ends_on_a_synthesis() {
+        let dir = std::env::temp_dir().join(format!("pinned-room-architect-{}", std::process::id()));
+        let (m, captain) = preset_captain(&dir);
+        let seats = json!([{ "name": "Ana" }, { "name": "Beto", "model": "claude-haiku-5-5" }, { "name": "Cleo" }]);
+        let body = open_preset(&m, &captain, json!({ "brief": "Design the cache.", "seats": seats, "preset": "architect" })).unwrap();
+        let rounds = m.rooms.lock().unwrap().get(body["id"].as_str().unwrap()).unwrap().rounds.clone().unwrap();
+        assert_eq!((rounds.total, rounds.synthesis.as_deref()), (2, Some("Cleo")), "two rounds, and the last seat writes the synthesis");
+        let read_only = crate::delegate::claude_read_only_args();
+        let mut models = vec![];
+        for name in ["Ana", "Beto", "Cleo"] {
+            let (task, tab) = seat_of(&body, name);
+            let task = m.delegates.get(&task).unwrap();
+            assert_eq!((task.access, task.account.as_str()), (crate::delegate::Access::ReadOnly, "work"), "{name}");
+            let args = super::super::tests::started(&dir.join("claude"), &tab);
+            assert!(args.windows(read_only.len()).any(|flags| flags == read_only), "{name}: {args:?}");
+            models.push(task.model.unwrap_or_default());
+        }
+        assert_eq!(models, ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"], "the synthesis takes the first pick, a seat's own model stays");
+        m.quit();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_arena_room_builds_each_candidate_in_its_own_worktree_and_judges_them_read_only() {
+        let dir = std::env::temp_dir().join(format!("pinned-room-arena-{}", std::process::id()));
+        let (m, captain) = preset_captain(&dir);
+        let app = dunce::canonicalize(dir.join("app")).unwrap();
+        for args in [&["init", "-q"][..], &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]] {
+            super::super::tests::git(&app, args);
+        }
+        let seats = json!([{ "name": "Ana" }, { "name": "Beto" }, { "name": "Judge" }]);
+        let body = open_preset(&m, &captain, json!({ "brief": "Build the cache.", "seats": seats, "preset": "arena" })).unwrap();
+        let rounds = m.rooms.lock().unwrap().get(body["id"].as_str().unwrap()).unwrap().rounds.clone().unwrap();
+        assert_eq!((rounds.total, rounds.synthesis.as_deref()), (1, Some("Judge")));
+        let task = |name: &str| m.delegates.get(&seat_of(&body, name).0).unwrap();
+        let (ana, beto, judge) = (task("Ana"), task("Beto"), task("Judge"));
+        for builder in [&ana, &beto] {
+            assert!(builder.cwd.starts_with(app.join(".claude/worktrees")) && builder.access != crate::delegate::Access::ReadOnly, "{}: {} {:?}", builder.title, builder.cwd.display(), builder.access);
+        }
+        assert_ne!(ana.cwd, beto.cwd, "each candidate has its own checkout");
+        assert_eq!((judge.cwd.as_path(), judge.access), (app.as_path(), crate::delegate::Access::ReadOnly), "the judge reads the Captain's folder");
+        m.quit();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_arena_room_whose_builders_ask_to_share_a_checkout_opens_nothing() {
+        let dir = std::env::temp_dir().join(format!("pinned-room-arena-shared-{}", std::process::id()));
+        let (m, captain) = preset_captain(&dir);
+        let seats = json!([{ "name": "Ana", "isolation": "shared" }, { "name": "Beto", "isolation": "shared" }, { "name": "Judge" }]);
+        let refused = open_preset(&m, &captain, json!({ "brief": "Build the cache.", "seats": seats, "preset": "arena" })).unwrap_err();
+        assert_eq!(refused, "the arena preset gives each building seat its own worktree, and 2 seats ask to share this checkout. Leave isolation out for them. Nothing opened.");
+        assert!(m.rooms.lock().unwrap().get("room-1").is_none() && m.delegates.records().is_empty());
+        m.quit();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
