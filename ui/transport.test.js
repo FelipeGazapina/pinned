@@ -23,22 +23,24 @@ test("update_self and list_projects are waiting calls and tabs is not", async ()
   assert.equal(await transport.call({ cmd: "tabs" }), "machine_call");
 });
 
-test("localTransport passes per-tab dedup keys to pinnedPerf.startRpc", async () => {
+test("localTransport hands pinnedPerf each call so a duplicate is the same op on the same target", async () => {
   const seen = [];
   globalThis.pinnedPerf = {
-    startRpc(transport, op, dedupKey) {
-      seen.push([transport, op, dedupKey]);
+    startRpc(transport, op, call) {
+      seen.push([transport, op, call]);
       return () => {};
     },
   };
   const transport = globalThis.localTransport;
-  await transport.call({ cmd: "thread", tab: "1" });
-  await transport.call({ cmd: "thread", tab: "2" });
+  await transport.call({ cmd: "pr_status", tab: "1", pr: "https://github.com/o/r/pull/7" });
+  await transport.call({ cmd: "read_file", tab: "1", path: "src/main.rs", root: true });
   await transport.call({ cmd: "list_projects" });
+  await transport.close("3");
   assert.deepEqual(seen, [
-    ["local-async", "thread", "tab:1"],
-    ["local-async", "thread", "tab:2"],
-    ["local-async", "list_projects", null],
+    ["local-async", "pr_status", { cmd: "pr_status", tab: "1", pr: "https://github.com/o/r/pull/7" }],
+    ["local-async", "read_file", { cmd: "read_file", tab: "1", path: "src/main.rs", root: true }],
+    ["local-async", "list_projects", { cmd: "list_projects" }],
+    ["local-sync", "close_tab", { tab: "3" }],
   ]);
   delete globalThis.pinnedPerf;
 });

@@ -52,7 +52,8 @@ function createTelemetry({ perf, build, home, now = () => Date.now() }) {
   /** A clock put right can make a row older than the hub's 32 bits hold, and it would refuse the batch. */
   const MAX_AGO_MS = 2 ** 32 - 1;
   const UNSUPPORTED = /unknown variant|can't answer/i;
-  const NOBODY = /not connected to the hub|lost the connection to the hub|the connection to the hub dropped|this connection closed|the hub, which is off|\b(?:is|went) offline\b|\bdid not answer\b|\bstopped answering\b/i;
+  /** A call nobody answered in time did not reach anyone either, though its connection held. */
+  const UNANSWERED = /\bdid not answer\b/i;
 
   let link = null;
   let answer = null;
@@ -74,7 +75,7 @@ function createTelemetry({ perf, build, home, now = () => Date.now() }) {
     if (ok) return "ok";
     const text = String(error ?? "");
     if (UNSUPPORTED.test(text)) return "unsupported";
-    if (NOBODY.test(text) || hubUnreachable(text)) return "unreachable";
+    if (LOST_CONNECTION.test(text) || UNANSWERED.test(text) || hubUnreachable(text)) return "unreachable";
     return "refused";
   }
 
