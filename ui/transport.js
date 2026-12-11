@@ -20,8 +20,16 @@ function save(key, value) {
   } catch {}
 }
 
-/** The calls `Call::may_wait` lets run out of order, which machine_call would run on the app's main thread. */
-const WAITING_CALLS = new Set(["run", "pull_request", "pr_status", "favicon", "regenerate_title", "pr_action", "thread", "workspace", "project_history", "diff", "ports", "editors", "open_in", "commands", "files", "skills", "read_skill", "save_skill", "branches", "checkout", "token_usage", "pull_requests", "page_meta", "refs", "read_file", "write_file", "search", "pr_edit", "pr_comment", "pr_review", "pr_rerun", "pr_guide", "pr_change", "pr_candidates", "pr_stack", "device_hub", "subagent", "rewind", "fork", "save_file", "pr_list", "checkout_pr", "set_workspace", "git", "create_project", "publish_project", "pull_request_stack", "usage_limits", "busy_shells", "search_threads", "pull_request_filter_options", "pull_request_files", "file_url", "watch_pr", "device", "device_agents", "list_projects", "list_accounts", "add_account", "set_account_key", "remove_account", "sign_in", "switch_account", "update_self"]);
+/** The calls `Call::may_wait` lets the hub run off a machine's ordered call queue. */
+const MAY_WAIT = new Set(["run", "state", "run_now", "pull_request", "pr_status", "favicon", "regenerate_title", "stop_turn", "pr_list", "pr_action", "thread", "read_session", "repo_look", "workspace", "project_history", "diff", "ports", "editors", "open_in", "commands", "files", "skills", "read_skill", "save_skill", "branches", "checkout", "list_projects", "list_accounts", "account_ids", "add_account", "set_account_key", "remove_account", "sign_in", "switch_account", "set_model", "token_usage", "usage_limits", "pull_requests", "pull_request_stack", "pull_request_filter_options", "pull_request_files", "page_meta", "refs", "checkout_pr", "git", "set_workspace", "read_file", "read_upload", "read_image", "file_url", "watch_pr", "write_file", "search", "pr_edit", "pr_comment", "pr_review", "pr_rerun", "pr_guide", "pr_change", "pr_candidates", "pr_stack", "device_hub", "device", "device_agents", "subagent", "rewind", "fork", "save_file", "create_project", "publish_project", "busy_shells", "search_threads", "memory_search", "memory_save", "memory_forget", "memory_set_weight", "memory_status", "update_self", "mcp_servers", "mcp_importable", "escalation_request", "escalation_decision", "tabs", "sync_stopped", "sync_limit", "global_orchestrator_settings", "auto_archive_settings", "compaction_settings", "session_costs", "usage_prices", "git_remote", "browse", "clone"]);
+/**
+ * The calls of `MAY_WAIT` the app keeps in order with keystrokes: Stop types its keys over two
+ * seconds, a model change restarts the session typed keys go to, and Run now opens one tab for a
+ * run only when its calls come one at a time.
+ */
+const KEPT_WITH_KEYS = new Set(["stop_turn", "set_model", "run_now"]);
+/** The calls machine_call_slow runs off the app's main thread, where machine_call runs keystrokes in order. */
+const WAITING_CALLS = new Set([...MAY_WAIT].filter((cmd) => !KEPT_WITH_KEYS.has(cmd)));
 
 function rpcDedupKey(call) {
   if (!call || typeof call !== "object") return null;
