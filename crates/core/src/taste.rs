@@ -197,9 +197,10 @@ pub struct Taste {
     /// accepted or its plan is closed. On by default. Only the user sets it.
     #[serde(default = "default_true")]
     pub cleanup_worktrees: bool,
-    /// Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its
-    /// workers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by
-    /// default. The global orchestrator's Auto-merge must be on too. Only the user sets it.
+    /// Whether the Approver may turn GitHub auto-merge on for this project's pull requests within
+    /// `auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,
+    /// never one opened outside pinned (`approver::origin_rule`). Off by default. The global
+    /// orchestrator's Auto-merge must be on too. Only the user sets it.
     pub auto_merge: bool,
     /// The biggest change, and the worst it may break, that merges by itself, per type of pull
     /// request. Only the user sets it.

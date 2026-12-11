@@ -71,8 +71,9 @@ pub struct Settings {
     /// Every pull request opened in a project of the machine that hosts the global orchestrator, a
     /// person's or another agent's included, that is not a draft, opened within the last day and
     /// has no Approver report or last word yet gets one Approver run (`approver::unjudged`), as
-    /// every pull request a Captain or a worker finishes does. Auto-merge and the project's own
-    /// rule decide whether either merges (`approver::project_rule`).
+    /// every pull request a Captain or a worker finishes does. A swept pull request is only scored
+    /// and never merges by itself; one a Captain or a worker finished merges by Auto-merge and the
+    /// project's own rule (`approver::project_rule`, `approver::origin_rule`).
     #[serde(default = "yes")]
     pub approve_every_pr: bool,
     /// The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).

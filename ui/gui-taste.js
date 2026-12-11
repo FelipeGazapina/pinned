@@ -371,7 +371,7 @@ function tasteAutoMergeHtml(t) {
     return `<li><label class="taste-label taste-inline"><span>${TASTE_MERGE_KINDS[kind]}</span><select data-merge-limit="${kind}">${options}</select></label></li>`;
   };
   return `<section class="taste-section taste-auto-merge"><div class="taste-heading"><h2>Merge by itself</h2><p>What the Approver may merge without you, after it passes.</p></div>
-    ${tasteToggleHtml(t, "auto_merge", TASTE_FIELD_LABELS.auto_merge, "A pull request the Approver passes merges when its type, size and risk are within the limits below, opened in pinned or not. Off by default.")}
+    ${tasteToggleHtml(t, "auto_merge", TASTE_FIELD_LABELS.auto_merge, "A pull request the Approver passes merges when its type, size and risk are within the limits below. Only one a Captain or a worker opened in pinned with your GitHub account can merge; pull requests opened outside pinned are only scored. Off by default.")}
     <div class="taste-field">${tasteLabelHtml("auto_merge_limits")}<ul class="taste-merge-limits">${Object.keys(TASTE_MERGE_KINDS).map(limit).join("")}</ul></div>
   </section>`;
 }
