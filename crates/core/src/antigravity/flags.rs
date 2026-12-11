@@ -60,6 +60,8 @@ pub struct Flags {
     /// What each `--settings` holds.
     pub settings: Vec<Value>,
     pub plugins: Vec<PathBuf>,
+    /// The folders besides its own that the pictures a prompt names may come from.
+    pub dirs: Vec<PathBuf>,
     pub mode: Option<Mode>,
     pub bypass: bool,
     pub resume: Option<String>,
@@ -82,7 +84,7 @@ pub struct Flags {
 }
 
 /// The flags that take every value up to the next flag.
-const LISTS: [&str; 4] = ["--mcp-config", "--allowedTools", "--disallowedTools", "--tools"];
+const LISTS: [&str; 5] = ["--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--add-dir"];
 const SWITCHES: [&str; 6] = ["--dangerously-skip-permissions", "-p", "--print", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
 
 impl Flags {
@@ -126,6 +128,7 @@ impl Flags {
             "--mcp-config" => self.mcp.extend(values.iter().map(|value| json(name, value)).collect::<Result<Vec<_>, _>>()?),
             "--allowedTools" => self.allowed.extend(values.iter().flat_map(|v| rules(v))),
             "--disallowedTools" => self.disallowed.extend(values.iter().flat_map(|v| rules(v))),
+            "--add-dir" => self.dirs.extend(values.into_iter().map(PathBuf::from)),
             _ if values == ["default"] => {}
             _ => self.tools = Some(values.iter().flat_map(|v| rules(v)).collect()),
         }
@@ -198,7 +201,7 @@ mod tests {
         let file = dir.path().join("a.json").display().to_string();
         std::fs::write(&file, r#"{"mcpServers":{"a":{"command":"a"}}}"#).unwrap();
         let flags = parse(&[
-            "--mcp-config", &file, r#"{"mcpServers":{}}"#, "--settings", r#"{"disableAllHooks":true}"#, "--settings", &file, "--plugin-dir", "/p1", "--plugin-dir", "/p2", "--dangerously-skip-permissions",
+            "--mcp-config", &file, r#"{"mcpServers":{}}"#, "--settings", r#"{"disableAllHooks":true}"#, "--settings", &file, "--plugin-dir", "/p1", "--plugin-dir", "/p2", "--add-dir", "/u", "/v", "--dangerously-skip-permissions",
             "--permission-mode", "plan", "--model", "gemini-4-carbon", "--effort", "high", "--name", "Fix it", "--worktree=eng-7", "--append-system-prompt", "--be brief", "Do the thing",
         ]);
         assert_eq!(
@@ -207,6 +210,7 @@ mod tests {
                 mcp: vec![json!({ "mcpServers": { "a": { "command": "a" } } }), json!({ "mcpServers": {} })],
                 settings: vec![json!({ "disableAllHooks": true }), json!({ "mcpServers": { "a": { "command": "a" } } })],
                 plugins: vec!["/p1".into(), "/p2".into()],
+                dirs: vec!["/u".into(), "/v".into()],
                 bypass: true,
                 mode: Some(Mode::Plan),
                 model: Some("gemini-4-carbon".into()),

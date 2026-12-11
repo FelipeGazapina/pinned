@@ -70,6 +70,8 @@ struct LiveApproval {
 
 /// Why the Approver only scores a pull request while the global orchestrator's auto-merge is off.
 const AUTO_MERGE_OFF: &str = "auto-merge is off, so pinned only scores it";
+/// Its sessions run in pinned itself, which is no console program on Windows and gets no terminal.
+const ANTIGRAVITY_NOT_ON_WINDOWS: &str = "Antigravity is not available on Windows yet. Use it on a Mac or a Linux machine.";
 /// How often the machine that hosts the global orchestrator looks for new pull requests to score.
 const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 
@@ -1806,7 +1808,7 @@ impl Machine {
             (None, None, false) => home.clone(),
         }
         .join(".claude.json");
-        let global_dir = if test_binary() { dir.clone().unwrap_or_else(std::env::temp_dir).join("home") } else { home.clone() }.join(global::FOLDER[0]).join(global::FOLDER[1]);
+        let global_dir = global::folder(&if test_binary() { dir.clone().unwrap_or_else(std::env::temp_dir).join("home") } else { home.clone() });
         let default_cwd = open
             .or_else(|| projects::recent(&projects).first().map(|p| p.path.clone()))
             .unwrap_or_else(|| home.clone());
@@ -2057,7 +2059,7 @@ impl Machine {
             Call::StartClaude { tab, cols, rows } => json(self.start_claude(&tab, cols, rows)?),
             Call::Wake { tab, cols, rows } => json(self.wake(&tab, cols, rows)?),
             Call::SetBypass { tab, on, cols, rows } => json(self.set_bypass(&tab, on, cols, rows)?),
-            Call::SetModel { tab, model, cols, rows, account } => json(self.set_model(&tab, &model, cols, rows, account.as_deref())?),
+            Call::SetModel { tab, model, cols, rows, account, new_conversation } => json(self.set_model(&tab, &model, cols, rows, account.as_deref(), new_conversation)?),
             Call::RestartClaude { tab, cols, rows } => json(self.restart_claude(&tab, cols, rows)?),
             Call::WriteInput { tab, data } => json(self.write_input(&tab, data.as_bytes())?),
             Call::ResizePty { tab, cols, rows } => json(self.resize_pty(&tab, cols, rows)?),
@@ -3224,9 +3226,8 @@ impl Machine {
         if self.is_room_tab(tab) {
             return self.tab(tab, |t| t.cwd.display().to_string());
         }
-        // Its sessions run in pinned itself, which is no console program there and gets no terminal.
         if cfg!(windows) && self.tab(tab, |t| t.account.provider == Provider::Antigravity)? {
-            return Err("Antigravity is not available on Windows yet. Use it on a Mac or a Linux machine.".into());
+            return Err(ANTIGRAVITY_NOT_ON_WINDOWS.into());
         }
         // A headless child's thread has no session of its own while the child works.
         if self.thread_task(tab, false).is_some_and(|task| self.delegates.get(&task).is_some_and(|t| t.thread.is_some_and(|thread| !thread.runs))) {
@@ -3325,8 +3326,23 @@ impl Machine {
         }
         let settings = self.global_settings();
         let role = role_of(&env).map(|(role, _)| role);
+        if program == Program::Agent && account.provider == Provider::Antigravity {
+            // The pictures a prompt names go to agy from these and the session's own folder only.
+            let dirs = if global::is_global(&env) { self.global_roots(&cwd, &account).read } else { self.uploads.iter().cloned().collect() };
+            if !dirs.is_empty() {
+                // --add-dir takes any number of values, so the flags after it keep it from swallowing the rest.
+                args.push("--add-dir".to_owned());
+                args.extend(dirs.iter().map(|dir| dir.display().to_string()));
+            }
+        }
         if global::is_global(&env) {
             prompt.push(global::prompt(&settings.name, &crate::account::hostname(), tastes.as_ref().map_or(8, Tastes::boxes_limit)));
+            if account.provider == Provider::Antigravity {
+                prompt.push(global::QUESTIONS_IN_CHAT.to_owned());
+                // --tools takes any number of values, so the prompt's flag after it keeps it from swallowing the rest.
+                args.push("--tools".to_owned());
+                args.extend(global::ANTIGRAVITY_TOOLS.map(str::to_owned));
+            }
             prompt.extend(global::orchestrator_approval_prompt(&settings));
             prompt.extend(taste_said.clone());
         }
@@ -3429,11 +3445,20 @@ impl Machine {
         false
     }
 
+    /// Whether pinned answers for the user that a session of `provider` may trust `cwd`. `agy` runs
+    /// the hooks, MCP servers and plugins a folder holds without asking, so on Antigravity the global
+    /// orchestrator's folder, which pinned made but other sessions can write to, a folder in it, and
+    /// one pinned cannot resolve wait for the user's word.
+    fn trusts_folder_on(&self, provider: Provider, cwd: &Path) -> bool {
+        let global = dunce::canonicalize(cwd).map_or(true, |cwd| cwd.starts_with(self.global_folder()));
+        !(provider == Provider::Antigravity && global) && self.trusts_folder(cwd)
+    }
+
     /// Answers Claude Code's first-run screens in `account`'s config before the session would show
     /// them: onboarding and a theme, and trust when pinned trusts `cwd`. The settings every session
     /// loads skip the bypass warning.
     fn seed_first_run(&self, account: &Account, cwd: &Path) {
-        let trust = self.trusts_folder(cwd).then_some(cwd);
+        let trust = self.trusts_folder_on(account.provider, cwd).then_some(cwd);
         if let Err(e) = crate::first_run::seed(&self.claude_config(account), trust) {
             eprintln!("pinned: {e}");
         }
@@ -3460,13 +3485,13 @@ impl Machine {
                 if screen.lock().unwrap().session != session {
                     return;
                 }
-                let Ok(Some((cwd, bypass, agent))) = machine.tab(&tab, |t| (t.session.is_some() && (t.status.is_none() || t.owes_turn)).then(|| (t.cwd.clone(), t.bypass, t.account.provider.spec().name))) else { return };
+                let Ok(Some((cwd, bypass, provider))) = machine.tab(&tab, |t| (t.session.is_some() && (t.status.is_none() || t.owes_turn)).then(|| (t.cwd.clone(), t.bypass, t.account.provider))) else { return };
                 let screen_text = machine.screen_text(&tab);
                 let Some(found) = crate::first_run::showing(&screen_text) else { continue };
                 if answered.contains(&found) {
                     continue;
                 }
-                match crate::first_run::answer(found, agent, &cwd, machine.trusts_folder(&cwd), bypass) {
+                match crate::first_run::answer(found, provider.spec().name, &cwd, machine.trusts_folder_on(provider, &cwd), bypass) {
                     Ok(keys) => {
                         for (i, key) in keys.iter().enumerate() {
                             // Each key alone, or the TUI takes them as one paste.
@@ -3563,25 +3588,31 @@ impl Machine {
     /// stopped, as on a usage limit, continues at once instead of waiting for the old account.
     pub fn switch_account(&self, tab: &str, account: &str, cols: u16, rows: u16) -> Result<String, String> {
         let to = self.accounts.get(account).ok_or_else(|| format!("no account {account} on this machine"))?;
-        self.move_to_account(tab, to, None, cols, rows)
+        self.move_to_account(tab, to, None, false, cols, rows)
     }
 
     /// Moves the tab to `to`, keeping its conversation. `model` replaces the picked model, or when
     /// absent, a model from another auth is dropped instead of carried into the new account.
-    fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, cols: u16, rows: u16) -> Result<String, String> {
+    /// An account of another provider can't resume the conversation: the tab starts a new session
+    /// there, whose first prompt tells it the conversation. `new_conversation` is the user's
+    /// consent to leave the conversation it holds, whether its session runs or ended.
+    fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, new_conversation: bool, cols: u16, rows: u16) -> Result<String, String> {
         let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
-        let (from, program, held, ended, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), t.ended_session.clone(), works(t), global::is_global(&t.env)))?;
+        let (from, program, held, ended, working) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), t.ended_session.clone(), works(t)))?;
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
-        // Where the conversation that ended can't go along, the tab starts a new one.
-        let session = held.clone().or_else(|| ended.clone().filter(|ended| to.provider == from.provider && self.find_transcript(&from, ended).is_some()));
-        let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
-        if to.provider != from.provider && !fresh {
+        let kept = held.clone().or_else(|| ended.clone().filter(|ended| self.find_transcript(&from, ended).is_some()));
+        let crosses = to.provider != from.provider;
+        if crosses && (!from.provider.spec().harness || !to.provider.spec().harness || (kept.is_some() && !new_conversation)) {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
+        let (session, told) = if crosses { (None, kept) } else { (kept, None) };
         if to.id == from.id {
             return self.tab(tab, |t| t.cwd.display().to_string());
+        }
+        if cfg!(windows) && to.provider == Provider::Antigravity {
+            return Err(ANTIGRAVITY_NOT_ON_WINDOWS.into());
         }
         if working {
             return Err(format!("{} is working in this tab. Switch accounts when the turn ends.", self.tab(tab, |t| t.agent())?));
@@ -3595,10 +3626,19 @@ impl Machine {
             let into = self.accounts.home(&to).join("projects").join(project);
             std::fs::create_dir_all(&into).and_then(|_| copy_tree(file.parent().unwrap(), &into, session)).map_err(|e| format!("could not copy the conversation to {}: {e}", to.id))?;
         }
-        self.tab(tab, |t| {
+        let first_prompt = told.as_ref().and_then(|told| self.find_transcript(&from, told)).and_then(|file| crate::antigravity::carried_over(&file, from.provider.spec().name));
+        let dropped = self.tab(tab, |t| {
             // The sign-in check and the copy can take seconds, in which the session may go on.
             if t.account.id != from.id || t.claude_session != held || t.ended_session != ended || works(t) {
                 return Err(format!("{} went on in this tab while pinned looked at account {}. Switch accounts when the turn ends.", t.agent(), to.id));
+            }
+            let mut dropped = None;
+            if told.is_some() {
+                // The new session takes the conversation's plans over, as a fresh start does.
+                dropped = t.drop_tally();
+                t.left_session = t.claude_session.take().or(t.ended_session.take()).or(t.left_session.take());
+                (t.status, t.message, t.question, t.stopped, t.stopped_on_error) = (None, None, None, None, None);
+                t.launch = first_prompt.into_iter().collect();
             }
             match model {
                 Some(model) => t.model = Some(model.to_owned()),
@@ -3612,8 +3652,9 @@ impl Machine {
             if session.is_some() {
                 t.reopen(model);
             }
-            Ok(())
+            Ok(dropped)
         })??;
+        self.save_dropped(dropped);
         self.relaunch(tab, cols, rows)
     }
 
@@ -3694,12 +3735,14 @@ impl Machine {
     /// returns its folder. Claude's own /model saves its pick as the default for every session.
     /// With `account`, a model from another account moves the conversation there first. A running
     /// Antigravity session changes its model in place, for its `/model` is for that session alone.
-    pub fn set_model(&self, tab: &str, model: &str, cols: u16, rows: u16, account: Option<&str>) -> Result<String, String> {
+    /// `new_conversation` lets the move leave the conversation for a new session when `account`
+    /// runs another provider.
+    pub fn set_model(&self, tab: &str, model: &str, cols: u16, rows: u16, account: Option<&str>, new_conversation: bool) -> Result<String, String> {
         taste::check_model_name(model)?;
         if let Some(id) = account.filter(|id| !id.is_empty()) {
             let to = self.accounts.get(id).ok_or_else(|| format!("no account {id} on this machine"))?;
             if self.tab(tab, |t| t.account.id != to.id)? {
-                return self.move_to_account(tab, to, Some(model), cols, rows);
+                return self.move_to_account(tab, to, Some(model), new_conversation, cols, rows);
             }
         }
         if self.tab(tab, |t| t.account.provider == Provider::Antigravity && t.session.is_some())? {
@@ -4151,8 +4194,8 @@ impl Machine {
             return Ok(id);
         }
         let account = self.account_for(None, &folder)?;
-        // Its settings hold its file tools to its folders. Antigravity reads some files without asking them.
-        if account.provider != Provider::Claude {
+        // Its settings hold its file tools to its folders, which only a session that reads Claude Code's settings keeps.
+        if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't be the global orchestrator", account.id, account.provider.spec().name));
         }
         let id = self.add_tab(folder, account, vec![], global::env(), true, None);
@@ -5215,8 +5258,8 @@ impl Machine {
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
         use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
-        let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
-            (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env))
+        let Ok((role_and_project, cwd, title, spawned_by, origin, is_global, provider)) = self.tab(tab, |t| {
+            (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env), t.account.provider)
         }) else {
             return Outcome::AskHuman { reason: "session not found".into() };
         };
@@ -5229,7 +5272,7 @@ impl Machine {
         if !matches!(role, Role::Worker | Role::Orchestrator) {
             return Outcome::AskHuman { reason: "only workers and Captains escalate".into() };
         }
-        if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder(&cwd) {
+        if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder_on(provider, &cwd) {
             return Outcome::Allow { by: Decider::Auto, note: Some("folder already trusted".into()) };
         }
         if users_only(&subject) {
@@ -5696,10 +5739,14 @@ impl Machine {
         if !global {
             return Ok(String::new());
         }
+        crate::repo_look::guard(&self.global_roots(&cwd, &account), &cwd, tool, input).map(|()| String::new())
+    }
+
+    /// The folders the global orchestrator in `cwd` on `account` reaches with its file tools.
+    fn global_roots(&self, cwd: &Path, account: &Account) -> crate::repo_look::Roots {
         let projects: Vec<PathBuf> = self.projects.lock().unwrap().iter().map(|p| p.path.clone()).collect();
-        let config = self.accounts.env(&account).into_iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), |(_, v)| PathBuf::from(v));
-        let roots = orchestrator_roots(&cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects);
-        crate::repo_look::guard(&roots, &cwd, tool, input).map(|()| String::new())
+        let config = self.accounts.env(account).into_iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), |(_, v)| PathBuf::from(v));
+        orchestrator_roots(cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects)
     }
 
     /// The global orchestrator's repo tools, always through the hub: it checks that the account
@@ -6116,6 +6163,9 @@ impl Machine {
         let call: Call = serde_json::from_value(call).map_err(|e| format!("act_for: {e}"))?;
         let cmd = surface::cmd_of(&call);
         let asker = self.asker(caller, full, global);
+        if let Call::SetModel { new_conversation: true, .. } = &call {
+            return Err("set_model with new_conversation leaves the session's conversation for a new one, which is the user's choice to make in the app".into());
+        }
         if let Call::SetModel { tab, model, account, .. } = &call {
             // An agent moves a session only to a model its own project allows, as it starts a worker.
             // The account the session runs on after the call. A tab that is not here is refused by the call itself.
@@ -12710,8 +12760,8 @@ pub(crate) mod tests {
         let (seen, sink) = viewer();
         m.attach(&tab, "test".into(), sink).unwrap();
 
-        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "--evil".into(), cols: 80, rows: 24, account: None }), Err("\"--evil\" is not a model name".into()));
-        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "claude-opus-4-8".into(), cols: 80, rows: 24, account: None }), Ok(json!(dir.display().to_string())));
+        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "--evil".into(), cols: 80, rows: 24, account: None, new_conversation: false }), Err("\"--evil\" is not a model name".into()));
+        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "claude-opus-4-8".into(), cols: 80, rows: 24, account: None, new_conversation: false }), Ok(json!(dir.display().to_string())));
         wait_for("claude's arguments", || text(&seen).ends_with("\r\n"));
         assert_eq!(text(&seen), "--settings|s|--plugin-dir|p|--resume|s1|--model|claude-opus-4-8|\r\n");
         assert_eq!(sessions::load(&dir.join("sessions.json"))[0].model.as_deref(), Some("claude-opus-4-8"), "a relaunch keeps the model");
@@ -13306,9 +13356,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
 
         let (m, dir, pinned) = antigravity_machine("ended-provider");
-        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let (tab, _) = ended_on_work(&m, &dir);
-        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google")).unwrap();
+        assert!(m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), false).is_err(), "not without the user's consent");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.ended_session.clone())).unwrap(), ("work".into(), Some("s1".into())));
+        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google"), true).unwrap();
         assert!(!resumes(&started(&pinned, &tab)));
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("google".into(), None));
         let _ = std::fs::remove_dir_all(dir);
@@ -13326,7 +13377,7 @@ pub(crate) mod tests {
         let restarts: [(&str, Restart); 5] = [
             ("a start", |m, tab| m.start_claude(tab, 80, 24)),
             ("a restart", |m, tab| m.restart_claude(tab, 80, 24)),
-            ("another model", |m, tab| m.set_model(tab, "claude-haiku-5-5", 80, 24, None)),
+            ("another model", |m, tab| m.set_model(tab, "claude-haiku-5-5", 80, 24, None, false)),
             ("another account", |m, tab| m.switch_account(tab, "personal", 80, 24)),
             ("permission prompts on", |m, tab| m.set_bypass(tab, false, 80, 24)),
         ];
@@ -16067,7 +16118,7 @@ pub(crate) mod tests {
         m.open_project(app.clone());
         let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
         m.tab(&tab, |t| t.model = Some("claude-opus-5-5".into())).unwrap();
-        m.call(Call::SetModel { tab: tab.clone(), model: "kimi-k3".into(), cols: 80, rows: 24, account: Some("go".into()) }).unwrap();
+        m.call(Call::SetModel { tab: tab.clone(), model: "kimi-k3".into(), cols: 80, rows: 24, account: Some("go".into()), new_conversation: false }).unwrap();
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.model.clone())).unwrap(), ("go".into(), Some("kimi-k3".into())));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -16092,22 +16143,26 @@ pub(crate) mod tests {
     }
 
     /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
-    /// was offered two models; the built-in account is signed out. Returns the machine, its folder and
-    /// the pinned its sessions run through.
+    /// was offered two models; the built-in account is signed out. The Claude Code account `work` is
+    /// signed in, and its sessions write their home and arguments to `claude.<tab>`. Returns the
+    /// machine, its folder and the pinned its sessions run through.
     #[cfg(unix)]
     fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
         let dir = temp(name);
-        let (app, agy, pinned) = (dir.join("app"), dir.join("agy"), dir.join("pinned"));
+        let (app, agy, pinned, claude) = (dir.join("app"), dir.join("agy"), dir.join("pinned"), dir.join("claude"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(&agy, "").unwrap();
+        std::fs::write(&claude, "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit; }\nprintf '%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(
             &pinned,
             "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3 $PINNED_ANTIGRAVITY_HOME\" in\n--status*/google) echo '{\"loggedIn\":true}'; exit;;\n--status*) exit 1;;\n-p*) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let m = Machine::new(Launch { exe: pinned.clone(), bins: BTreeMap::from([(Provider::Antigravity, agy)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let m = Machine::new(Launch { exe: pinned.clone(), bins: BTreeMap::from([(Provider::Antigravity, agy), (Provider::Claude, claude)]), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Google".into(), auth: None, key: None }).unwrap();
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let model = |slug: &str, efforts: &[&str]| json!({ "slug": slug, "name": slug, "efforts": efforts, "context": 1_048_576, "cost": crate::delegate::cost_of(slug) });
         let models = json!([model("gemini-3.1-pro", &["low", "high"]), model("gemini-3.8-flash", &["low", "medium", "high"])]);
         std::fs::write(dir.join("config/accounts/google/models.json"), models.to_string()).unwrap();
@@ -16164,7 +16219,7 @@ pub(crate) mod tests {
     fn a_new_thread_moves_to_antigravity_and_its_running_session_changes_models_in_place() {
         let (m, dir, pinned) = antigravity_machine("antigravity-models");
         let tab = m.add_tab(dir.join("app"), Account::builtin(Provider::Claude), vec![], vec![], false, None);
-        let set = |model: &str| m.call(Call::SetModel { tab: tab.clone(), model: model.into(), cols: 80, rows: 24, account: Some("google".into()) });
+        let set = |model: &str| m.call(Call::SetModel { tab: tab.clone(), model: model.into(), cols: 80, rows: 24, account: Some("google".into()), new_conversation: false });
         let chosen = || m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.held.clone())).unwrap();
         set("gemini-3.8-flash").unwrap();
         assert!(started(&pinned, &tab).windows(2).any(|w| w == ["--model", "gemini-3.8-flash"]));
@@ -16180,6 +16235,276 @@ pub(crate) mod tests {
         m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
         let away = m.call(Call::SwitchAccount { tab: tab.clone(), account: "antigravity".into(), cols: 80, rows: 24 });
         assert_eq!(away, Err("Antigravity is working in this tab. Switch accounts when the turn ends.".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sets `tab`'s model on `account`, with the user's consent to leave its conversation for a new
+    /// session when `new_conversation`. Sent as the app sends it.
+    #[cfg(unix)]
+    fn switch_model(m: &Machine, tab: &str, model: &str, account: &str, new_conversation: bool) -> Result<Value, String> {
+        m.call(serde_json::from_value(json!({ "cmd": "set_model", "tab": tab, "model": model, "cols": 80, "rows": 24, "account": account, "new_conversation": new_conversation })).unwrap())
+    }
+
+    /// Gives `tab` the conversation `session`, which `home` keeps under the project `app`: the user
+    /// asked `asked` and was answered `answered`.
+    #[cfg(unix)]
+    fn hold_conversation(m: &Machine, tab: &str, home: &Path, session: &str, asked: &str, answered: &str) {
+        let file = home.join("projects/app").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let user = json!({ "type": "user", "uuid": "u1", "timestamp": "t1", "sessionId": session, "message": { "role": "user", "content": asked } });
+        let assistant = json!({ "type": "assistant", "uuid": "a1", "timestamp": "t2", "sessionId": session, "message": { "content": [{ "type": "text", "text": answered }] } });
+        std::fs::write(&file, format!("{user}\n{assistant}\n")).unwrap();
+        m.record_session(tab, session.into(), None);
+    }
+
+    /// The first prompt of a session that goes on from `from`'s conversation where `asked` was answered `answered`.
+    #[cfg(unix)]
+    fn carried(from: &str, asked: &str, answered: &str) -> String {
+        format!("This conversation goes on from one you do not have. This was said in it:\n\nUser: {asked}\n\nAssistant: {answered}\n\nThe user moved this conversation here from {from}. Say in one line that you have it, and wait for their next message.")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_on_claude_code_picks_antigravity_and_a_new_session_there_is_told_the_conversation() {
+        let (m, dir, pinned) = antigravity_machine("switch-to-antigravity");
+        let (claude, app) = (dir.join("claude"), dir.join("app").display().to_string());
+        m.call(Call::SetProjectAccount { path: app.clone(), account: Some("work".into()) }).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        let before = started(&claude, &captain);
+        hold_conversation(&m, &captain, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+
+        switch_model(&m, &captain, "gemini-3.1-pro", "google", true).unwrap();
+        let args = started(&pinned, &captain);
+        let value = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
+        assert_eq!(args[0], dir.join("config/accounts/google").display().to_string(), "it runs on the Antigravity account: {args:?}");
+        assert!(!args.iter().any(|a| a == "--resume") && args.windows(2).any(|w| w == ["--model", "gemini-3.1-pro"]), "a new session: {args:?}");
+        assert!(args.contains(&carried("Claude Code", "Fix the form", "Fixed the form.")), "its first prompt is the conversation: {args:?}");
+        assert!(value(&args, "--append-system-prompt").is_some() && value(&args, "--append-system-prompt") == value(&before, "--append-system-prompt"), "the Captain's prompt: {args:?}");
+        let held = m.tab(&captain, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone(), t.left_session.clone())).unwrap();
+        assert_eq!(held, ("google".into(), Some("gemini-3.1-pro".into()), None, Some("c1".into())), "the next session takes the plans of c1 over");
+        assert_eq!(m.open_orchestrator(&app, true), Ok(captain.clone()), "it is still the project's Captain");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_thread_on_antigravity_picks_claude_code_and_a_new_session_there_is_told_the_conversation() {
+        let (m, dir, pinned) = antigravity_machine("switch-to-claude");
+        let claude = dir.join("claude");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("google").unwrap(), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.model = Some("gemini-3.1-pro".into())).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&pinned, &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/google"), "g1", "Name a color", "Blue.");
+
+        switch_model(&m, &tab, "claude-opus-5-5", "work", true).unwrap();
+        let args = started(&claude, &tab);
+        assert_eq!(args[0], dir.join("config/accounts/work").display().to_string(), "it runs on the Claude Code account: {args:?}");
+        assert!(!args.iter().any(|a| a == "--resume") && args.windows(2).any(|w| w == ["--model", "claude-opus-5-5"]), "a new session: {args:?}");
+        assert!(args.contains(&carried("Antigravity", "Name a color", "Blue.")), "its first prompt is the conversation: {args:?}");
+        let held = m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone(), t.left_session.clone())).unwrap();
+        assert_eq!(held, ("work".into(), Some("claude-opus-5-5".into()), None, Some("g1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_switch_to_another_provider_waits_for_the_turn_to_end_and_for_the_users_consent() {
+        let (m, dir, _) = antigravity_machine("switch-refused");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        let held = || m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.launch.clone())).unwrap();
+        let before = held();
+
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("claude is working in this tab. Switch accounts when the turn ends.".into()));
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Done)).unwrap();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", false), Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()));
+        assert_eq!(held(), before);
+        assert!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true).is_ok(), "once the turn ended and the user agreed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What `flag` is given in `args`.
+    #[cfg(unix)]
+    fn flag_value(args: &[String], flag: &str) -> Option<String> {
+        args.iter().position(|a| a == flag).map(|at| args[at + 1].clone())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrator_moves_to_antigravity_held_to_its_folders_and_back_to_claude_code() {
+        let (m, dir, pinned) = antigravity_machine("switch-global");
+        std::fs::create_dir_all(&m.global_dir).unwrap();
+        let folder = m.open_project(m.global_folder());
+        m.call(Call::SetProjectAccount { path: folder.display().to_string(), account: Some("work".into()) }).unwrap();
+        let global = m.open_global_orchestrator().unwrap();
+        hold_conversation(&m, &global, &dir.join("config/accounts/work"), "o1", "Plan the week", "Planned.");
+
+        switch_model(&m, &global, "gemini-3.1-pro", "google", true).unwrap();
+        let args = started(&pinned, &global);
+        assert_eq!(args[0], dir.join("config/accounts/google").display().to_string(), "it runs on the Antigravity account: {args:?}");
+        assert!(args.contains(&carried("Claude Code", "Plan the week", "Planned.")), "its first prompt is the conversation: {args:?}");
+        assert_eq!(flag_value(&args, "--settings").as_deref().map(Path::new).and_then(Path::file_name), Some(hooks::GLOBAL_SETTINGS.as_ref()), "its file tools go to the guard: {args:?}");
+        assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"), "{args:?}");
+        let tools = args.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(args[tools + 1..tools + 7], ["Read", "Write", "Edit", "WebSearch", "TodoWrite", "--append-system-prompt"], "no tool of agy's own the guard can't see: {args:?}");
+        let prompt = flag_value(&args, "--append-system-prompt").unwrap();
+        assert!(prompt.starts_with(&format!("{}\n\n{}", global::prompt("Orchestrator", &crate::account::hostname(), 8), global::QUESTIONS_IN_CHAT)), "it asks in the chat: {prompt}");
+        assert_eq!(m.tab(&global, |t| (t.account.id.clone(), t.left_session.clone())).unwrap(), ("google".into(), Some("o1".into())));
+        assert_eq!(m.open_global_orchestrator(), Ok(global.clone()), "it is still the global orchestrator");
+
+        let outside = m.guard(&global, "Read", &json!({ "file_path": "/etc/hosts" }));
+        assert_eq!(outside, Err("/etc/hosts is outside the Orchestrator's folders; read projects with repo_read and repo_search".into()));
+        let own = folder.join("notes.md").display().to_string();
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": own })), Ok(String::new()), "its own folder stays open");
+
+        hold_conversation(&m, &global, &dir.join("config/accounts/google"), "g1", "Name a color", "Blue.");
+        switch_model(&m, &global, "claude-opus-5-5", "work", true).unwrap();
+        let args = started(&dir.join("claude"), &global);
+        assert_eq!(args[0], dir.join("config/accounts/work").display().to_string(), "back on Claude Code: {args:?}");
+        assert!(args.contains(&carried("Antigravity", "Name a color", "Blue.")), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--tools"), "Claude Code keeps every tool: {args:?}");
+        assert!(!flag_value(&args, "--append-system-prompt").unwrap().contains(global::QUESTIONS_IN_CHAT), "{args:?}");
+        assert_eq!(flag_value(&args, "--settings").as_deref().map(Path::new).and_then(Path::file_name), Some(hooks::GLOBAL_SETTINGS.as_ref()));
+        let trusted = |id: &str| crate::first_run::trusted(&m.claude_config(&m.accounts.get(id).unwrap()), &folder);
+        assert_eq!((trusted("google"), trusted("work")), (false, true), "Claude Code reads no .agents, so pinned trusts the folder for it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrator_opens_on_antigravity_and_on_no_account_whose_cli_skips_its_settings() {
+        let (m, dir, pinned) = antigravity_machine("global-on-antigravity");
+        std::fs::create_dir_all(&m.global_dir).unwrap();
+        let folder = m.open_project(m.global_folder());
+        m.call(Call::SetProjectAccount { path: folder.display().to_string(), account: Some("codex".into()) }).unwrap();
+        assert_eq!(m.open_global_orchestrator(), Err("account codex runs Codex, which can't be the global orchestrator".into()));
+
+        m.call(Call::SetProjectAccount { path: folder.display().to_string(), account: Some("google".into()) }).unwrap();
+        let global = m.open_global_orchestrator().unwrap();
+        m.start_claude(&global, 80, 24).unwrap();
+        let args = started(&pinned, &global);
+        assert_eq!(args[0], dir.join("config/accounts/google").display().to_string(), "{args:?}");
+        assert!(args.iter().any(|a| a == "--tools") && flag_value(&args, "--append-system-prompt").unwrap().contains(global::QUESTIONS_IN_CHAT), "{args:?}");
+        let google = m.accounts.get("google").unwrap();
+        assert!(!crate::first_run::trusted(&m.claude_config(&google), &m.global_folder()), "what agy finds in its folder waits for the user's word");
+        assert!(!m.trusts_folder_on(Provider::Antigravity, &m.global_folder()) && m.trusts_folder_on(Provider::Claude, &m.global_folder()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The folders after `--add-dir` in `args`.
+    #[cfg(unix)]
+    fn added_dirs(args: &[String]) -> Option<Vec<String>> {
+        args.iter().position(|a| a == "--add-dir").map(|at| args[at + 1..].iter().take_while(|a| !a.starts_with('-')).cloned().collect())
+    }
+
+    /// An Antigravity session reads the pictures its prompts name only from the folders pinned gives
+    /// it: the global orchestrator's own, and the uploads every session's composer attaches from.
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_session_is_given_the_folders_its_prompts_take_pictures_from() {
+        let (m, dir, pinned) = antigravity_machine("picture-folders");
+        let (app, uploads) = (dir.join("app").display().to_string(), dir.join("config/uploads").display().to_string());
+        let captain = m.open_orchestrator(&app, true).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert_eq!(added_dirs(&started(&pinned, &captain)), Some(vec![uploads.clone()]), "a Captain reads its checkout and the uploads");
+
+        std::fs::create_dir_all(&m.global_dir).unwrap();
+        let folder = m.open_project(m.global_folder());
+        m.call(Call::SetProjectAccount { path: folder.display().to_string(), account: Some("google".into()) }).unwrap();
+        let global = m.open_global_orchestrator().unwrap();
+        m.start_claude(&global, 80, 24).unwrap();
+        let dirs = added_dirs(&started(&pinned, &global)).expect("--add-dir");
+        let own = folder.display().to_string();
+        assert!(dirs.contains(&own) && dirs.contains(&uploads), "{dirs:?}");
+        let reach = |path: &str| m.guard(&global, "Read", &json!({ "file_path": path })).is_ok();
+        assert!(dirs.iter().all(|d| reach(&format!("{d}/a.png"))), "the guard lets each one be read: {dirs:?}");
+        assert!(!reach(&dir.join("app/a.png").display().to_string()));
+
+        m.call(Call::SetProjectAccount { path: app.clone(), account: Some("work".into()) }).unwrap();
+        let on_claude = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&on_claude, 80, 24).unwrap();
+        assert_eq!(added_dirs(&started(&dir.join("claude"), &on_claude)), None, "Claude Code reads its prompts' pictures by itself");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `agy` runs the hooks a folder holds once it is trusted, so the global orchestrator's folder is
+    /// trusted on Antigravity only by the user's word: not for a Captain's escalation either.
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_in_the_orchestrators_folder_on_antigravity_leaves_its_trust_to_the_user() {
+        use crate::escalation::{Outcome, StartupKind, Subject};
+        let (m, dir, _) = antigravity_machine("captain-global-trust");
+        std::fs::create_dir_all(m.global_dir.join(".agents")).unwrap();
+        std::fs::write(m.global_dir.join(".agents/hooks.json"), "{}").unwrap();
+        let folder = m.open_project(m.global_folder()).display().to_string();
+        m.call(Call::SetProjectAccount { path: folder.clone(), account: Some("google".into()) }).unwrap();
+        let captain = m.open_orchestrator(&folder, true).unwrap();
+        assert_eq!(m.tab(&captain, |t| t.account.id.clone()), Ok("google".into()));
+        let outcome = m.escalate(&captain, Subject::StartupScreen { screen: StartupKind::Trust, folder: folder.clone(), detail: String::new() });
+        assert!(!matches!(outcome, Outcome::Allow { .. }), "{outcome:?}");
+        let google = m.accounts.get("google").unwrap();
+        assert!(!crate::first_run::trusted(&m.claude_config(&google), Path::new(&folder)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On Antigravity pinned trusts no folder for the user that it cannot resolve.
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_trusts_no_folder_pinned_cannot_resolve() {
+        let (m, dir, _) = antigravity_machine("global-unresolved-trust");
+        assert!(!m.global_dir.exists());
+        assert!(m.trusts_folder_on(Provider::Claude, &m.global_dir));
+        assert!(!m.trusts_folder_on(Provider::Antigravity, &m.global_dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On Antigravity a folder inside the global orchestrator's is not trusted for the user, though
+    /// Claude Code's trust of the orchestrator's folder covers it.
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_trusts_no_folder_in_the_orchestrators() {
+        let (m, dir, _) = antigravity_machine("global-sub-trust");
+        std::fs::create_dir_all(m.global_dir.join("sub")).unwrap();
+        crate::first_run::seed(&m.claude_config(&m.accounts.get("work").unwrap()), Some(&m.global_folder())).unwrap();
+        let sub = m.global_folder().join("sub");
+        assert!(m.trusts_folder_on(Provider::Claude, &sub));
+        assert!(!m.trusts_folder_on(Provider::Antigravity, &sub), "a folder inside the orchestrator's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A conversation whose CLI ended is still carried over to another provider, so it crosses only
+    /// with the user's word, as one that runs does.
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_crosses_providers_only_with_the_users_consent() {
+        let (m, dir, pinned) = antigravity_machine("switch-ended");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        m.tab(&tab, |t| t.ended_session = t.claude_session.take()).unwrap();
+        let held = || m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.ended_session.clone(), t.launch.clone())).unwrap();
+        let before = held();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", false), Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()));
+        assert_eq!(held(), before, "the conversation stays");
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        assert!(started(&pinned, &tab).contains(&carried("Claude Code", "Fix the form", "Fixed the form.")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agent_cannot_leave_a_conversation_for_another_provider() {
+        let (m, dir, _) = antigravity_machine("switch-agent");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&dir.join("claude"), &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        let call = json!({ "cmd": "set_model", "tab": tab, "model": "gemini-3.1-pro", "cols": 80, "rows": 24, "account": "google", "new_conversation": true });
+        let act = m.call(Call::ActFor { caller: tab.clone(), call, full: true, global: false });
+        assert_eq!(act, Err("set_model with new_conversation leaves the session's conversation for a new one, which is the user's choice to make in the app".into()));
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), Some("c1".into())));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16255,7 +16580,7 @@ pub(crate) mod tests {
         assert_eq!(picked(), on(Some("s1"), None, None), "restarted");
 
         sleeps();
-        m.set_model(&tab, "gemini-3.1-pro", 80, 24, None).unwrap();
+        m.set_model(&tab, "gemini-3.1-pro", 80, 24, None, false).unwrap();
         assert_eq!(picked(), on(Some("s1"), Some("gemini-3.1-pro"), None), "picked while it slept");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -21854,7 +22179,7 @@ Review each worker's diff before you accept its work.";
         started(&claude, &tab);
         let set = act(json!({ "cmd": "set_model", "tab": tab, "model": "", "cols": 80, "rows": 24 }));
         assert!(set.unwrap_err().starts_with("name a model:"), "the cap treats an empty model as none");
-        let direct = m.call(Call::SetModel { tab: tab.clone(), model: String::new(), cols: 80, rows: 24, account: None });
+        let direct = m.call(Call::SetModel { tab: tab.clone(), model: String::new(), cols: 80, rows: 24, account: None, new_conversation: false });
         assert_eq!(direct, Err("\"\" is not a model name".into()));
         assert_eq!(m.tab(&tab, |t| t.model.clone()).unwrap().as_deref(), Some("claude-haiku-5-5"), "a refused model changes nothing");
         let _ = std::fs::remove_dir_all(dir);
@@ -22198,7 +22523,7 @@ Review each worker's diff before you accept its work.";
         let args = started(&claude, &fresh);
         assert!(has(&args, ["--model", "claude-sonnet-5-5"]) && has(&args, ["--effort", "low"]), "{args:?}");
         assert_eq!(m.tab(&fresh, |t| (t.model.clone(), t.effort.clone())).unwrap(), (Some("claude-sonnet-5-5".into()), Some("low".into())), "the tab keeps them for its restarts");
-        m.set_model(&fresh, "claude-haiku-5-5", 80, 24, None).unwrap();
+        m.set_model(&fresh, "claude-haiku-5-5", 80, 24, None, false).unwrap();
         let args = started(&claude, &fresh);
         assert!(has(&args, ["--model", "claude-haiku-5-5"]) && !has(&args, ["--model", "claude-sonnet-5-5"]), "a model picked later wins: {args:?}");
 

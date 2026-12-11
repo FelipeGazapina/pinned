@@ -291,6 +291,10 @@ pub enum Call {
         rows: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<AccountId>,
+        /// The user confirmed that a move to an account of another provider, which can't resume
+        /// the conversation, leaves it for a new session there that is told it as text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_conversation: bool,
     },
     /// The folder claude runs in. Restarts claude on the tab's conversation, so its skills,
     /// plugins and MCP servers load again.

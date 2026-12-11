@@ -493,7 +493,8 @@ mod tests {
     }
 
     /// The settings pinned writes for the global orchestrator and a Captain keep them, in bypass
-    /// mode too, from writing the files that say which MCP servers and settings a session loads.
+    /// mode too, from writing the files that say which MCP servers and settings a session loads, and
+    /// the global orchestrator from writing the hooks, MCP servers and plugins `agy` runs unasked.
     #[test]
     fn pinned_s_settings_keep_the_global_orchestrator_and_a_captain_from_writing_what_a_session_loads() {
         let dir = tempfile::tempdir().unwrap();
@@ -520,6 +521,10 @@ mod tests {
             }
             assert_eq!(verdict(settings, &file_call("Edit", "src/a.rs")), Verdict::Allow, "every other file stays open in bypass mode");
         }
+        for file in [".agents/hooks.json", ".agent/mcp_config.json", "_agents/plugins.json", "_agent/plugins/p/plugin.json", "sub/.agents/hooks.json"] {
+            assert_eq!([verdict(&global, &file_call("Edit", file)), verdict(&global, &file_call("Write", file))], [denied("Edit"), denied("Write")], "{file}");
+        }
+        assert_eq!(verdict(&global, &file_call("Write", ".agents/notes.md")), Verdict::Allow, "the rest of the folder stays open");
         let notebook = call("NotebookEdit", json!({ "notebook_path": cwd.join("a.ipynb").display().to_string() }));
         assert_eq!(verdict(&global, &notebook), denied("NotebookEdit"), "the global orchestrator edits no notebook at all");
         for command in ["echo {} > .mcp.json", "tee .claude/settings.json", "sed -i s/a/b/ .claude/settings.local.json", "cp /tmp/x .mcp.json", "mv new.json sub/.claude/settings.json"] {

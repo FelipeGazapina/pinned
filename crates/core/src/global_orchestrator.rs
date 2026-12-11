@@ -18,7 +18,17 @@ use std::sync::{Arc, Mutex};
 pub const ROLE: &str = "global-orchestrator";
 /// The tab's folder, under the home folder.
 pub const FOLDER: [&str; 2] = [".pinned", "orquestrador"];
+
+/// The tab's folder in `home`.
+pub fn folder(home: &Path) -> PathBuf {
+    home.join(FOLDER[0]).join(FOLDER[1])
+}
 pub const DEFAULT_NAME: &str = "Orchestrator";
+/// The tools of `agy`'s own it keeps on Antigravity, under Claude Code's names. One that pinned
+/// gives no such name never reaches the guard hook, which matches the names, so it stays off.
+pub const ANTIGRAVITY_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "WebSearch", "TodoWrite"];
+/// What it is told on Antigravity, where no Artifact page opens, after `prompt`.
+pub const QUESTIONS_IN_CHAT: &str = "Você roda no Antigravity, onde a página de Pendências não abre: não carregue a skill pendencias, faça cada pergunta ao usuário no chat, com as opções na última linha como acima.";
 const NAME_MAX: usize = 40;
 /// The most characters of an approval profile that are kept.
 pub const APPROVAL_PROFILE_MAX: usize = 4000;
