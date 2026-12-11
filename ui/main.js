@@ -937,7 +937,11 @@ function withHistory(term, resize) {
   if (none) term.options.scrollback = 0;
 }
 
-// A hidden terminal can't measure itself, so each tab fits when it is shown.
+// A hidden terminal can't measure itself, so each tab fits when it is shown. Its session is told
+// the size unless its machine reports the pty at that size already and this client has not sent
+// another size since (or had a send fail): every device on the tab shares the pty, a program may
+// draw nothing when another device resizes it, and a quick resize out and back can beat the tab
+// list back from the machine. A machine that reports no size is always told.
 function refit(tab) {
   if (!tab || tab.el.hidden || document.body.dataset.view !== "expanded") return;
   // The app view lays the terminal out under its closed drawer, where nobody can see or scroll it.
@@ -948,7 +952,13 @@ function refit(tab) {
   const dims = tab.term.element ? tab.fit.proposeDimensions() : measured(tab);
   if (!dims || dims.cols < MIN_TERM_COLS || dims.rows < MIN_TERM_ROWS) return;
   withHistory(tab.term, () => (tab.term.element ? tab.fit.fit() : tab.term.resize(dims.cols, dims.rows)));
-  if (tab.view.running) callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {});
+  const pty = tab.view.pty_size;
+  const size = `${tab.term.cols}x${tab.term.rows}`;
+  if (!tab.view.running || (pty?.cols === tab.term.cols && pty?.rows === tab.term.rows && (tab.sent === undefined || tab.sent === size))) return;
+  tab.sent = size;
+  callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {
+    if (tab.sent === size) tab.sent = null;
+  });
 }
 
 function render() {

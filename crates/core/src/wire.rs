@@ -239,6 +239,16 @@ pub struct TabView {
     /// `Call::Plan`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<crate::plan::PlanGlance>,
+    /// The size the tab's terminal was last given, by a start or by a resize from any client, so a
+    /// client sends its own only when it differs. An older node never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_size: Option<TermSize>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
@@ -2305,6 +2315,7 @@ mod tests {
             questions: None,
             read_only: false,
             plans: vec![],
+            pty_size: None,
         }
     }
 

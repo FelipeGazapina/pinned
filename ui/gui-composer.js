@@ -3695,11 +3695,16 @@ function renderDrawer() {
   if (tab && tab.el.hidden !== !visible.includes(null) && guiOn()) {
     tab.el.hidden = !visible.includes(null);
     if (!tab.el.hidden) refit(tab);
-  } else if (tab && group && visible.includes(null)) refit(tab);
+  } else if (tab && group && visible.includes(null) && (outgrown(tab) || tab.sent === null)) refit(tab);
   for (const s of visible) {
     if (!s) continue;
     s.fit.fit();
-    if (s.id) callOn(tab.machine, { cmd: "resize_pty", tab: s.id, cols: s.term.cols, rows: s.term.rows }).catch(() => {});
+    const size = `${s.term.cols}x${s.term.rows}`;
+    if (!s.id || s.sent === size) continue;
+    s.sent = size;
+    callOn(tab.machine, { cmd: "resize_pty", tab: s.id, cols: s.term.cols, rows: s.term.rows }).catch(() => {
+      if (s.sent === size) s.sent = undefined;
+    });
   }
   setPressed(document.getElementById("toggle-terminal"), !!open);
   drawerTabs.hidden = !own.length && phone;
@@ -3707,6 +3712,14 @@ function renderDrawer() {
     <button type="button" class="act new" data-drawer-act="new" aria-label="New terminal" title="New terminal">${icon("plus")}</button><span class="spacer"></span>
     <button type="button" class="act" data-drawer-act="split" title="Split the terminal">Split</button><button type="button" class="act hide" data-drawer-act="hide" aria-label="Hide terminal" title="Hide terminal (⌘J)">${icon("x")}</button>`;
   setHtml(drawerTabs, html);
+}
+/** Whether the thread's terminal no longer fits its place on this screen. Every render of the
+ * drawer asks, so a tab list that reports another device's size for the pty sends it none back:
+ * two devices would resize each other without end. */
+function outgrown(tab) {
+  if (!tab.term.element) return true;
+  const dims = tab.fit.proposeDimensions();
+  return dims?.cols !== tab.term.cols || dims?.rows !== tab.term.rows;
 }
 /** T3 Code's split terminals: a group's terminals share the drawer side by side, or stacked when `vertical`. */
 function layoutSplit(all, members, vertical, top) {
