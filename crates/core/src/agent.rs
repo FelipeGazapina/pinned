@@ -124,6 +124,9 @@ pub enum ProjectTool {
         /// Opens the Capitão in an Upstash Box instead: `true`, or `{ size }`.
         #[serde(default, rename = "box", skip_serializing_if = "Option::is_none", deserialize_with = "crate::delegate::box_or_true")]
         boxed: Option<crate::delegate::BoxTarget>,
+        /// Why the global orchestrator acts alone; required when a wake event started this turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The global orchestrator's: what waits in the queue of `project`'s Capitão.
     CaptainQueue {
@@ -513,6 +516,9 @@ pub enum Message {
     Remind {
         message: String,
         when: When,
+        /// The tab of the session that set it: the global Orchestrator's reminder goes to the hub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     ListReminders,
     CancelReminder { id: u64 },

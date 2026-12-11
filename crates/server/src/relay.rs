@@ -10,7 +10,7 @@ use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
 use pinned_core::agent::Role;
 use pinned_core::escalation::Decider;
-use pinned_core::global_orchestrator::{self as global, MachineSnapshot, RelayTo};
+use pinned_core::global_orchestrator::{self as global, Handoff, MachineSnapshot, PullRequestHappened, PullRequestNews, RelayTo, WakeEvent};
 use pinned_core::link::is_unknown_command;
 use pinned_core::reading;
 use pinned_core::wire::{Call, HubCall, MachineId, ProjectView, TabView};
@@ -49,20 +49,37 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, cal
 
 async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request_id: String, to: RelayTo) -> Result<Value, String> {
     match to {
-        RelayTo::CaptainBox { repo, size, text, sender, busy, path } => {
+        RelayTo::CaptainBox { repo, size, text, sender, busy, path, reason } => {
             let bypass = path.is_none() && orchestrator_hands_on_full(account, &from);
-            if let Err(not_host) = only_host(hub, account, &from, "open a Capitão in a box").await {
-                // Another machine opens one only for the Capitão of its own project, which memory holds there.
-                let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
-                own_project(hub, account, machine, &path, &repo).await?;
+            let is_host = match only_host(hub, account, &from, "open a Capitão in a box").await {
+                Ok(()) => true,
+                Err(not_host) => {
+                    // Another machine opens one only for the Capitão of its own project, which memory holds there.
+                    let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
+                    own_project(hub, account, machine, &path, &repo).await?;
+                    false
+                }
+            };
+            let woken = match is_host {
+                true => woken_send(hub, account, &from, &request_id, json!({ "repo": repo, "size": size, "box": true }), reason.as_deref()).await?,
+                false => None,
+            };
+            let out = hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await;
+            if let Some(woken) = woken {
+                woken.finish(hub, account, &out).await;
             }
-            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await
+            out
         }
-        RelayTo::Captain { machine, path, text, sender, busy } => {
+        RelayTo::Captain { machine, path, text, sender, busy, reason } => {
             only_host(hub, account, &from, "send to a Capitão").await?;
+            let woken = woken_send(hub, account, &from, &request_id, json!({ "machine": machine, "path": path }), reason.as_deref()).await?;
             let bypass = orchestrator_hands_on_full(account, &from);
             let _held = hub.hold_captain(account, &machine, &path).await;
-            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await
+            let out = call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await;
+            if let Some(woken) = woken {
+                woken.finish(hub, account, &out).await;
+            }
+            out
         }
         RelayTo::CaptainQueue { machine, path } => {
             only_host(hub, account, &from, "read a Capitão's queue").await?;
@@ -84,8 +101,33 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
                 return Err(format!("tab {} on {name} is not the Capitão of {}, so it can't report to the global orchestrator", report.tab, report.path));
             }
             (report.machine, report.machine_name) = (from, name);
-            let (host, _) = host(hub, account).await?;
-            call(hub, account, &host, Call::OrchestratorReport { request_id, report }).await
+            // Stored before anything else, so a report no host takes now waits for one under its id, and a resent one is stored once.
+            let key = report_key(&request_id);
+            let body = serde_json::to_value(WakeEvent::Report { report }).map_err(|e| e.to_string())?;
+            hub.db.put_orchestrator_event(account.id, &key, "report", &body).await?;
+            crate::orchestrator_events::deliver(hub.clone(), account.clone()).await;
+            let event = hub.db.orchestrator_event_by_key(account.id, &key).await?.ok_or_else(|| format!("report {request_id} was not stored"))?;
+            let handoff = match event.state.as_str() {
+                "delivered" | "done" => Handoff::Delivered { tab: event.tab.unwrap_or_default() },
+                "failed" => return Err(format!("report {request_id} was not taken: its deliveries ran out")),
+                _ => Handoff::Queued { tab: event.tab.unwrap_or_default(), position: hub.db.orchestrator_event_position(account.id, &key).await? },
+            };
+            serde_json::to_value(handoff).map_err(|e| e.to_string())
+        }
+        // Its key is the news's own, whatever `request_id` says, so every machine's copy is stored once.
+        RelayTo::PullRequest { tab, news } => {
+            let Source::Machine(from) = from else { return Err("only a machine tells the global orchestrator of a pull request it watches".into()) };
+            let name = account.name_of(from).ok_or_else(|| format!("machine {from} is offline"))?;
+            let seat = account.tab(from, &tab).is_some_and(|t| matches!(t.role, Some(Role::Orchestrator | Role::Worker)));
+            if !seat {
+                return Err(format!("tab {tab} on {name} is neither a Capitão nor a worker, so the pull requests it watches don't wake the global orchestrator"));
+            }
+            let news = bounded(&tab, news)?;
+            let key = news.key();
+            let body = serde_json::to_value(WakeEvent::PullRequest { news }).map_err(|e| e.to_string())?;
+            let stored = hub.db.put_orchestrator_event(account.id, &key, "pull_request", &body).await?;
+            tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), account.clone()));
+            Ok(json!({ "key": key, "stored": stored }))
         }
         RelayTo::Escalation { mut escalation } => {
             let from = match from {
@@ -459,6 +501,71 @@ fn orchestrator_hands_on_full(account: &Account, from: &Source<'_>) -> bool {
     }
 }
 
+/// Audit context for a woken global orchestrator's `send_to_captain` relay.
+struct WokenSend {
+    machine: uuid::Uuid,
+    tab: String,
+    args: String,
+    request_id: Option<String>,
+    alone: String,
+}
+
+impl WokenSend {
+    async fn finish(&self, hub: &Hub, account: &Account, outcome: &Result<Value, String>) {
+        let (status, detail) = match outcome {
+            Ok(_) => (AuditOutcome::Done, self.alone.clone()),
+            Err(e) => (AuditOutcome::Failed, act_surface::mask_secrets(e)),
+        };
+        let row = crate::db::Audit {
+            account: account.id,
+            machine: self.machine,
+            tab: &self.tab,
+            role: ActorRole::GlobalOrchestrator,
+            action: "send_to_captain",
+            args: &self.args,
+            outcome: status,
+            detail: &detail,
+            request_id: self.request_id.as_deref(),
+            task: None,
+        };
+        if let Err(e) = hub.db.audit(&row).await {
+            eprintln!("pinned-server: account {}'s send_to_captain audit row was not written: {e}", account.id);
+        }
+    }
+}
+
+/// Checks the woken-turn reason floor on `from`'s global orchestrator tab: when a wake event
+/// started its turn, refuses a missing or blank `reason` (recording a `Refused` row) and otherwise
+/// returns a `WokenSend` whose `finish` records `alone · <event key> · <reason>`.
+async fn woken_send(hub: &Hub, account: &Account, from: &Source<'_>, request_id: &str, args: Value, reason: Option<&str>) -> Result<Option<WokenSend>, String> {
+    let Source::Machine(from) = from else { return Ok(None) };
+    let Some((tab, key)) = account.tabs_of(from).and_then(|tabs| tabs.into_iter().find_map(|t| t.orchestrator_global.then(|| t.woken.map(|w| (t.id, w))).flatten())) else {
+        return Ok(None);
+    };
+    let machine = uuid::Uuid::parse_str(from).map_err(|_| format!("this account has no machine {from}"))?;
+    let args = act_surface::summary(&args);
+    let request_id = (!request_id.is_empty()).then(|| request_id.to_owned());
+    let Some(why) = act_surface::held_reason(reason) else {
+        let row = crate::db::Audit {
+            account: account.id,
+            machine,
+            tab: &tab,
+            role: ActorRole::GlobalOrchestrator,
+            action: "send_to_captain",
+            args: &args,
+            outcome: AuditOutcome::Refused,
+            detail: act_surface::WOKEN_WRITE_NEEDS_REASON,
+            request_id: request_id.as_deref(),
+            task: None,
+        };
+        if let Err(e) = hub.db.audit(&row).await {
+            eprintln!("pinned-server: account {}'s send_to_captain audit row was not written: {e}", account.id);
+        }
+        return Err(act_surface::WOKEN_WRITE_NEEDS_REASON.into());
+    };
+    Ok(Some(WokenSend { machine, tab, args, request_id, alone: format!("alone · {key} · {why}") }))
+}
+
 /// Refuses unless `repo` is one of the account's shared projects, as the hub already keeps them,
 /// and `machine` lists a project at `path` whose origin is `repo`. A box never gets here:
 /// `box_gate` refuses every relay of a box before it.
@@ -485,7 +592,7 @@ fn not_host(account: &Account, from: &str, host_name: &str, what: &str) -> Strin
 /// The one online machine whose settings say it hosts the global orchestrator. It asks each time
 /// rather than caching, because a machine's settings also change in its own app, which the hub
 /// never sees.
-async fn host(hub: &Hub, account: &Account) -> Result<(MachineId, String), String> {
+pub(crate) async fn host(hub: &Hub, account: &Account) -> Result<(MachineId, String), String> {
     // A box is never the host, so it is not asked.
     let online: Vec<_> = account.online().into_iter().filter(|(id, _)| !account.dedicated(id)).collect();
     let answers = join_all(online.iter().map(|(id, _)| hub.call_machine(account, id, Call::GlobalOrchestratorSettings, HOST_WAIT))).await;
@@ -518,6 +625,70 @@ fn the_host<'a>(answers: impl Iterator<Item = (&'a str, &'a str, &'a Result<Valu
     }
 }
 
+/// The most bytes of a pull request's url the hub stores.
+const NEWS_URL_BYTES: usize = 500;
+/// The most bytes of the tab, head, author and submitted_at of a pull request's news.
+const NEWS_ID_BYTES: usize = 200;
+/// The most characters of a review's state, a check's name or a check's run that are kept.
+const NEWS_NAME_CHARS: usize = 500;
+/// The most characters of a review's body that are kept.
+const NEWS_BODY_CHARS: usize = 2000;
+/// The most failed checks one news keeps: the first by name.
+const NEWS_CHECKS: usize = 100;
+
+/// A pull request's news held to sizes no real one reaches, before the hub stores it. The parts
+/// its key is made of are refused when longer, since cutting them could make two news one; the
+/// text the Orchestrator reads is cut.
+fn bounded(tab: &str, mut news: PullRequestNews) -> Result<PullRequestNews, String> {
+    let fits = |what: &str, value: &str, max: usize| match value.len() > max {
+        true => Err(format!("a pull request's {what} is longer than {max} bytes, so the hub does not store it")),
+        false => Ok(()),
+    };
+    let cut = |text: &mut String, max: usize| {
+        if let Some((at, _)) = text.char_indices().nth(max) {
+            text.truncate(at);
+        }
+    };
+    fits("tab", tab, NEWS_ID_BYTES)?;
+    fits("url", &news.url, NEWS_URL_BYTES)?;
+    match &mut news.happened {
+        PullRequestHappened::ChecksFailed { head, checks, runs } => {
+            fits("head", head, NEWS_ID_BYTES)?;
+            // `runs[i]` is the run of `checks[i]`, so a run with no check is nothing.
+            runs.truncate(checks.len());
+            if checks.len() > NEWS_CHECKS {
+                let mut paired: Vec<(String, String)> = checks.drain(..).enumerate().map(|(i, name)| (name, runs.get(i).cloned().unwrap_or_default())).collect();
+                paired.sort();
+                paired.truncate(NEWS_CHECKS);
+                (*checks, *runs) = paired.into_iter().unzip();
+                if runs.iter().all(String::is_empty) {
+                    runs.clear();
+                }
+            }
+            for text in checks.iter_mut().chain(runs.iter_mut()) {
+                cut(text, NEWS_NAME_CHARS);
+            }
+        }
+        PullRequestHappened::Reviewed { author, submitted_at, state, body } => {
+            fits("author", author, NEWS_ID_BYTES)?;
+            fits("submitted_at", submitted_at, NEWS_ID_BYTES)?;
+            cut(state, NEWS_NAME_CHARS);
+            cut(body, NEWS_BODY_CHARS);
+        }
+    }
+    Ok(news)
+}
+
+/// The key a Captain's report is stored under: its request id in the `report:` namespace, so a
+/// machine can never take a key a pull request's news (`ci:`, `review:`) or a reminder will need.
+/// The app already sends `report:<hex>`, which is kept as it is.
+fn report_key(request_id: &str) -> String {
+    match request_id.starts_with("report:") {
+        true => request_id.to_owned(),
+        false => format!("report:{request_id}"),
+    }
+}
+
 async fn call(hub: &Hub, account: &Account, machine: &str, call: Call) -> Result<Value, String> {
     match hub.call_machine(account, machine, call, RELAY_WAIT).await {
         Ok(answer) => Ok(answer),
@@ -544,6 +715,28 @@ mod tests {
         assert_eq!(problem(Err(Unanswered::Refused("no disk".into())), Ok(json!({})), Err(lost())), Some("no disk".into()));
         assert_eq!(problem(Ok(vec![]), Ok(json!({})), Err(old())), Some("precisa atualizar o pinned".into()));
         assert_eq!(problem(Err(lost()), Err(old()), Ok(vec![])), Some("precisa atualizar o pinned".into()));
+    }
+
+    #[test]
+    fn a_pull_requests_news_keeps_no_run_without_its_check() {
+        let failed = |checks: Vec<String>, runs: Vec<String>| PullRequestNews { url: "https://github.com/o/r/pull/41".into(), number: 41, happened: PullRequestHappened::ChecksFailed { head: "abc1234".into(), checks, runs } };
+        let runs = |news: PullRequestNews| match news.happened {
+            PullRequestHappened::ChecksFailed { checks, runs, .. } => (checks.len(), runs),
+            PullRequestHappened::Reviewed { .. } => unreachable!(),
+        };
+        let extra = failed(vec!["lint".into()], vec!["https://ci/run/1".into(), "https://ci/run/2".into()]);
+        assert_eq!(runs(bounded("tab-w", extra).unwrap()), (1, vec!["https://ci/run/1".to_owned()]));
+        let many = failed((0..150).map(|i| format!("job-{i:03}")).collect(), vec![]);
+        assert_eq!(runs(bounded("tab-w", many).unwrap()), (100, vec![]), "news with no runs gets none");
+        assert_eq!(bounded(&"t".repeat(201), failed(vec![], vec![])).err().as_deref(), Some("a pull request's tab is longer than 200 bytes, so the hub does not store it"));
+    }
+
+    #[test]
+    fn a_reports_key_is_always_in_the_report_namespace() {
+        assert_eq!(report_key("report:00000000000000a1"), "report:00000000000000a1", "the app's own ids are kept");
+        assert_eq!(report_key("ci:https://github.com/o/r/pull/41:abc1234:da966368ea663ea5"), "report:ci:https://github.com/o/r/pull/41:abc1234:da966368ea663ea5");
+        assert_eq!(report_key("reminder:t1:1794560400"), "report:reminder:t1:1794560400");
+        assert_eq!(report_key("7"), "report:7");
     }
 
     #[test]

@@ -91,6 +91,17 @@ function offerOf(view, nowS) {
   return view.question;
 }
 
+/** The status a thread's change to `view` alerts the user with, as a notice and a badge: a turn that
+ * finished, needs the user or stopped. Null for none. A turn a wake event started (`view.woke`,
+ * which no one asked for) alerts only when it ended asking the user something (`view.question`),
+ * and then as one that needs the user; Claude Code's idle notice after it alerts nothing. */
+function alertOf(view) {
+  const status = view.status ?? "idle";
+  if (!["done", "needs-input", "failed"].includes(status)) return null;
+  if (!view.woke || status === "failed") return status;
+  return status === "done" && view.question ? "needs-input" : null;
+}
+
 /** The settings as the contracts default them; a machine's answer or a save only overrides what
  * it names. */
 const GLOBAL_SETTINGS_DEFAULTS = { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false };

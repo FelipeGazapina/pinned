@@ -23,7 +23,7 @@ use crate::scripts::Script;
 use crate::panel::{Candidates, MergeMethod, PrChange, ReviewComment, ReviewEvent, StackAction, StackHead};
 use crate::workspace::{DiffScope, PrAction};
 use crate::stats::{PrLink, ThreadStats};
-use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, RelayTo};
+use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, RelayTo, WakeEvent};
 use crate::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use crate::{pulls, subagents, sync, thread, usage};
 use base64::Engine;
@@ -207,6 +207,19 @@ pub struct TabView {
     /// it waits on, read from its transcript, such as the command a permission prompt shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_detail: Option<String>,
+    /// The key of the wake event whose line started the turn the global orchestrator runs. A turn
+    /// the user started while a wake waits in the queue has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<String>,
+    /// The keys of the wake events whose line waits in the global orchestrator's queue or started
+    /// the turn it runs, oldest first. The hub marks an event done once no tab lists its key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<String>,
+    /// The session's last finished turn was one a wake event started, which no one asked for. Its
+    /// end raises a notice only when it asked the user something, as `question` says. Cleared when
+    /// the next turn starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub woke: bool,
     /// A process runs the tab's session now. `running` also holds for a conversation that sleeps.
     #[serde(default)]
     pub alive: bool,
@@ -441,6 +454,10 @@ pub enum Call {
     /// orchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A
     /// repeat of `request_id` answers the first outcome and types nothing.
     OrchestratorReport { request_id: String, report: CaptainReport },
+    /// `global_orchestrator::Handoff`. Types a wake event's line into this machine's global
+    /// orchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn
+    /// it starts ends. A repeat of `request_id` answers the first outcome and types nothing.
+    OrchestratorWake { request_id: String, key: String, event: WakeEvent },
     /// Delivers a relayed permission, startup trust, or question escalation to this machine's
     /// Captain or global orchestrator. From the hub only.
     EscalationRequest { escalation: crate::escalation::RelayEscalation },
@@ -964,6 +981,7 @@ impl Call {
                 | Call::OpenRun { .. }
                 | Call::Deliver { .. }
                 | Call::OrchestratorReport { .. }
+                | Call::OrchestratorWake { .. }
                 | Call::EscalationRequest { .. }
                 | Call::EscalationDecision { .. }
                 | Call::Delegate { .. }
@@ -2296,6 +2314,9 @@ mod tests {
             work: None,
             question: None,
             ask_detail: None,
+            woken: None,
+            wakes: Vec::new(),
+            woke: false,
             alive: true,
             starting: false,
             asleep: false,
@@ -2423,6 +2444,52 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_event_round_trips_and_a_tab_names_the_wake_it_runs() {
+        let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done.".into(), answers: vec![] };
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report } },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:1:1", "key": "report:1", "event": { "kind": "report", "report": { "machine": "m1", "machine_name": "MacBook", "project": "site", "path": "/w/site", "tab": "tab-1a-3", "text": "Done." } } }),
+        );
+        let woken = TabView { woken: Some("report:1".into()), ..tab_view() };
+        assert_eq!(serde_json::to_value(&woken).unwrap()["woken"], json!("report:1"));
+        let mut older = serde_json::to_value(tab_view()).unwrap();
+        assert_eq!(older.get("woken"), None, "a tab no wake runs in sends no woken");
+        assert_eq!(older.get("wakes"), None, "nor wakes");
+        older.as_object_mut().unwrap().remove("woken");
+        assert_eq!(serde_json::from_value::<TabView>(older).unwrap().woken, None);
+        let queued = TabView { wakes: vec!["report:1".into()], ..tab_view() };
+        assert_eq!(serde_json::to_value(&queued).unwrap()["wakes"], json!(["report:1"]));
+    }
+
+    #[test]
+    fn a_wake_reminder_round_trips_as_a_reminder_kind() {
+        let reminder = WakeEvent::Reminder { task: "t1".into(), title: "Nightly".into(), text: "Check PR #12".into(), due_at: 1_794_560_400 };
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:2:1".into(), key: "reminder:t1:1794560400".into(), event: reminder },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:2:1", "key": "reminder:t1:1794560400", "event": { "kind": "reminder", "task": "t1", "title": "Nightly", "text": "Check PR #12", "due_at": 1_794_560_400 } }),
+        );
+    }
+
+    #[test]
+    fn a_pull_request_wake_and_its_relay_round_trip_as_a_pull_request_kind() {
+        let url = "https://github.com/o/r/pull/41";
+        let news = global::PullRequestNews { url: url.into(), number: 41, happened: global::PullRequestHappened::ChecksFailed { head: "abc1234def".into(), checks: vec!["lint".into()], runs: vec![] } };
+        let sent = json!({ "url": url, "number": 41, "happened": { "kind": "checks_failed", "head": "abc1234def", "checks": ["lint"] } });
+        round_trip(
+            Call::OrchestratorWake { request_id: "ev:3:1".into(), key: news.key(), event: WakeEvent::PullRequest { news: news.clone() } },
+            json!({ "cmd": "orchestrator_wake", "request_id": "ev:3:1", "key": "ci:https://github.com/o/r/pull/41:abc1234def:da966368ea663ea5", "event": { "kind": "pull_request", "news": sent } }),
+        );
+        round_trip(
+            MachineFrame::Call { id: 13, call: HubCall::Relay { request_id: news.key(), to: RelayTo::PullRequest { tab: "tab-1a-3".into(), news } } },
+            json!({ "type": "call", "id": 13, "call": { "cmd": "relay", "request_id": "ci:https://github.com/o/r/pull/41:abc1234def:da966368ea663ea5", "to": { "kind": "pull_request", "tab": "tab-1a-3", "news": sent } } }),
+        );
+        let reviewed = global::PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: "CHANGES_REQUESTED".into(), body: "Rename it.".into() };
+        round_trip(reviewed, json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:00:00Z", "state": "CHANGES_REQUESTED", "body": "Rename it." }));
+        let bare: global::PullRequestHappened = serde_json::from_value(json!({ "kind": "reviewed", "author": "monalisa", "submitted_at": "2026-12-10T09:00:00Z" })).unwrap();
+        assert_eq!(bare, global::PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-12-10T09:00:00Z".into(), state: String::new(), body: String::new() });
+    }
+
+    #[test]
     fn global_orchestrator_calls_keep_their_wire_shape() {
         round_trip(
             Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse), bypass: true },
@@ -2440,7 +2507,7 @@ mod tests {
             json!({ "cmd": "orchestrator_report", "request_id": "report-1", "report": { "machine": "m1", "machine_name": "MacBook", "project": "site", "path": "/w/site", "tab": "tab-1a-3", "text": "Done.", "answers": ["r-1"] } }),
         );
         round_trip(
-            MachineFrame::Call { id: 9, call: HubCall::Relay { request_id: "r-1".into(), to: RelayTo::Captain { machine: "m2".into(), path: "/w/site".into(), text: "Ship it.".into(), sender: "Orchestrator".into(), busy: None } } },
+            MachineFrame::Call { id: 9, call: HubCall::Relay { request_id: "r-1".into(), to: RelayTo::Captain { machine: "m2".into(), path: "/w/site".into(), text: "Ship it.".into(), sender: "Orchestrator".into(), busy: None, reason: None } } },
             json!({ "type": "call", "id": 9, "call": { "cmd": "relay", "request_id": "r-1", "to": { "kind": "captain", "machine": "m2", "path": "/w/site", "text": "Ship it.", "sender": "Orchestrator" } } }),
         );
         round_trip(

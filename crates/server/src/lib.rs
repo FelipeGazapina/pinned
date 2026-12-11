@@ -11,6 +11,7 @@ pub mod hub;
 pub mod mcp;
 pub mod oauth;
 pub mod observability;
+pub mod orchestrator_events;
 pub mod relay;
 pub mod reports;
 pub mod remote;
@@ -117,6 +118,7 @@ pub async fn start(config: Config) -> Result<Running, String> {
     hub.watch_all().await?;
     teams::spawn_tick(&hub);
     scheduler::spawn(&hub);
+    orchestrator_events::spawn(&hub);
     // Counts of what the hub holds, so memory that grows can be told apart by cause.
     let census = Arc::downgrade(&hub);
     tokio::spawn(async move {

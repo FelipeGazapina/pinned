@@ -452,6 +452,21 @@ pub struct Account {
 struct Live {
     machines: HashMap<MachineId, Online>,
     clients: HashMap<u64, Client>,
+    host_backoff: HostBackoff,
+}
+
+/// Per-account back-off for `orchestrator_events::seat` when no unique host is online.
+#[derive(Default)]
+struct HostBackoff {
+    epoch: u64,
+    until: Option<Instant>,
+}
+
+impl HostBackoff {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.until = None;
+    }
 }
 
 struct Pending {
@@ -1920,6 +1935,9 @@ impl Account {
         }
         let online = Online { socket, name, out, pending: HashMap::new(), next_call: 1, tabs: None, usage: BTreeMap::new(), dedicated, version, state: None, background: None, closing: HashSet::new(), gone: Vec::new(), sync_heard: HashSet::new() };
         live.machines.insert(machine.to_owned(), online);
+        if !dedicated {
+            live.host_backoff.clear();
+        }
     }
 
     /// Forgets the machine's connection, `socket` or whichever it has: its calls fail and its
@@ -1930,12 +1948,37 @@ impl Account {
             return false;
         }
         let Some(gone) = live.machines.remove(machine) else { return false };
+        if !gone.dedicated {
+            live.host_backoff.clear();
+        }
         // Dropped unanswered, so each caller sees `Unanswered::Lost`: the call was sent and may have acted.
         drop(gone.pending);
         for client in live.clients.values_mut() {
             client.attached.retain(|t| t.machine != machine);
         }
         true
+    }
+
+    /// Current host-check epoch if no back-off is active, else `None` to skip polling machines.
+    pub(crate) fn host_check_epoch(&self) -> Option<u64> {
+        let live = self.live.lock().unwrap();
+        if live.host_backoff.until.is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
+        Some(live.host_backoff.epoch)
+    }
+
+    /// Skips host polling for `wait` unless something cleared the back-off since `epoch`.
+    pub(crate) fn defer_host_check(&self, epoch: u64, wait: Duration) {
+        let mut live = self.live.lock().unwrap();
+        if live.host_backoff.epoch == epoch {
+            live.host_backoff.until = Some(Instant::now() + wait);
+        }
+    }
+
+    /// Clears any active host-check back-off so the next pass polls machines again.
+    pub(crate) fn clear_host_backoff(&self) {
+        self.live.lock().unwrap().host_backoff.clear();
     }
 
     fn renamed(&self, machine: &str, name: &str) {
@@ -2389,7 +2432,7 @@ impl Account {
     /// Streams the tab to the client, its screen first. Attaching again replays the screen.
     pub fn attach(&self, client: u64, target: Target) {
         let mut live = self.live.lock().unwrap();
-        let Live { machines, clients } = &mut *live;
+        let Live { machines, clients, .. } = &mut *live;
         let (Some(m), Some(c)) = (machines.get(&target.machine), clients.get_mut(&client)) else { return };
         let _ = m.out.send(frame(&ToMachine::Subscribe { tab: target.tab.clone(), viewer: viewer(client) }));
         c.attached.insert(target);
@@ -2397,7 +2440,7 @@ impl Account {
 
     pub fn detach(&self, client: u64, target: Target) {
         let mut live = self.live.lock().unwrap();
-        let Live { machines, clients } = &mut *live;
+        let Live { machines, clients, .. } = &mut *live;
         let Some(c) = clients.get_mut(&client) else { return };
         if c.attached.remove(&target) {
             if let Some(m) = machines.get(&target.machine) {

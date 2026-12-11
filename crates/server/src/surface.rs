@@ -7,7 +7,6 @@ use crate::db::{Audit, Held};
 use crate::hub::{Account, Hub};
 use pinned_core::surface::{self, ActAnswer, Action, ActorRole, AgentAct, AuditOutcome, Class, Confirmation, Decided, Decision, Parsed, Side};
 use pinned_core::connectors::{Connector, Placement, RunsOn};
-use pinned_core::pinned_lines;
 use pinned_core::schedule::{self, Actor};
 use pinned_core::taste;
 use pinned_core::wire::{Call, HubCall, RunStarted, TabView, ToClient};
@@ -41,6 +40,8 @@ struct Caller {
     /// orchestrator or a session the user opened, whose session skips its own permission prompts. A
     /// session in plan mode, or in a mode its node does not know yet, does not.
     bypass: bool,
+    /// The key of the wake event whose turn the session runs: the global orchestrator acting alone.
+    woken: Option<String>,
 }
 
 impl Caller {
@@ -63,6 +64,7 @@ impl Caller {
             role,
             session: view.as_ref().and_then(|v| v.session.clone()),
             bypass,
+            woken: view.as_ref().and_then(|v| v.woken.clone()),
             title: view.and_then(|v| v.title.or(v.prompt_title)).unwrap_or_default(),
         })
     }
@@ -122,17 +124,6 @@ fn json<T: serde::Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
-/// How many characters of a session's reason the owner reads, before the "…" `flat` adds.
-const REASON_CHARS: usize = 200;
-
-/// Why a session asks, as a held act keeps it: on one line, without invisible characters, secrets
-/// masked, then cut at `REASON_CHARS`, so a cut never leaves part of a key unmasked. None when
-/// nothing is left.
-fn held_reason(reason: Option<&str>) -> Option<String> {
-    let masked = surface::mask_secrets(&pinned_lines::flat(reason?, usize::MAX));
-    Some(pinned_lines::flat(&masked, REASON_CHARS)).filter(|reason| !reason.is_empty())
-}
-
 /// Runs `act` for the session in tab `act.tab` of `origin`, a machine of `account`, or holds it
 /// for the user's approval. Every outcome but a repeat or a busy refusal writes one audit row.
 /// `boxed`: whether the connection the act came on signed in as a box (`box_gate::is_box`).
@@ -165,6 +156,7 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
         }
     };
     let turn = admitted.turn.take();
+    let alone = admitted.alone.take();
     // A schedule act whose task cannot be read is refused here, before anything runs.
     let why = match schedule_needs_ok(hub, account, &admitted.call).await {
         Ok(why) => why,
@@ -211,7 +203,7 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
             decision: None,
             decided_at: None,
             outcome: None,
-            reason: held_reason(act.reason.as_deref()),
+            reason: surface::held_reason(act.reason.as_deref()),
         };
         // An extend is held only while its turn's locks are: nothing was done, so no row.
         if let Some(turn) = &turn {
@@ -248,7 +240,12 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
     match ran {
         Ok(result) => {
             let widened = note_task(&trail, act.action.as_str(), &act.args, &result, widened);
-            trail.ran(AuditOutcome::Done, &widened).await;
+            let detail = match alone {
+                Some(alone) if !widened.is_empty() => format!("{alone} · {widened}"),
+                Some(alone) => alone,
+                None => widened,
+            };
+            trail.ran(AuditOutcome::Done, &detail).await;
             json(ActAnswer::Done { result: surface::redact(result, admitted.action.hides) })
         }
         Err(error) => {
@@ -267,6 +264,8 @@ struct Admitted {
     on_origin: bool,
     /// An extend's box turn, held until the extend waits for the owner or has run.
     turn: Option<ExtendTurn>,
+    /// A Write act of a woken turn: its audit detail, `alone · <event key> · <reason>`.
+    alone: Option<String>,
 }
 
 async fn end_turn(turn: Option<ExtendTurn>) {
@@ -303,6 +302,12 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
     if let Some(field) = surface::secret_arg(&act.args, action.sends) {
         return Err(format!("{}: {field}. The user enters it in the app.", surface::SECRET_REFUSAL));
     }
+    // In a turn a wake event started, no one asked: a Write act runs only with the reason the
+    // Agent activity shows it under.
+    let alone = match (&caller.woken, action.class) {
+        (Some(key), Class::Write) => Some(format!("alone · {key} · {}", surface::held_reason(act.reason.as_deref()).ok_or(surface::WOKEN_WRITE_NEEDS_REASON)?)),
+        _ => None,
+    };
     let call = surface::parse(action, &surface::with_blank_asks(action, &act.args))?;
     // Only the user changes a review setting, approved or not: an agent's change to one is refused here, before
     // any confirmation is held. The user's own app calls the hub's SetTaste directly and is not an agent's act.
@@ -392,7 +397,7 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
         }
         turn = Some(held);
     }
-    Ok(Admitted { action, call, target, on_origin, turn })
+    Ok(Admitted { action, call, target, on_origin, turn, alone })
 }
 
 /// Why the extend just stored as `id` can never run: its box ended between the ask's check and its
@@ -911,6 +916,7 @@ mod tests {
 
     #[test]
     fn a_held_reason_is_one_line_cut_at_200_characters_with_secrets_masked() {
+        use surface::held_reason;
         assert_eq!(held_reason(Some("  Workers keep\ntiming out\r\n on site.\u{200B}  ")).as_deref(), Some("Workers keep timing out on site."));
         let long = held_reason(Some(&"a".repeat(300))).unwrap();
         assert_eq!(long, format!("{}…", "a".repeat(200)));

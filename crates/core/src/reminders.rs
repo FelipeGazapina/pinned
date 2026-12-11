@@ -14,6 +14,9 @@ use crate::ipc::UnixStream;
 
 pub const SUBCOMMAND: &str = "mcp";
 pub const TOOL: &str = "remind_me";
+/// What a reminder is called where it shows: a desktop notification's title, and the line that wakes
+/// the global Orchestrator.
+pub const TITLE: &str = "Reminder";
 const LIST_TOOL: &str = "list_reminders";
 const CANCEL_TOOL: &str = "cancel_reminder";
 const CAPABILITIES_TOOL: &str = "orchestrator_capabilities";
@@ -107,7 +110,40 @@ impl Reminders {
     }
 }
 
-fn due_time<Tz: TimeZone>(now: DateTime<Tz>, when: &When) -> Result<DateTime<Tz>, String> {
+/// The reason the `save_schedule` of `remind_me` carries to the hub, which a turn a wake event
+/// started needs for every Write act: its Agent activity reads `alone · <event> · <this>`.
+pub const HUB_REASON: &str = "it set itself a reminder to check back (remind_me)";
+
+/// The one-time task on the hub that `remind_me` in the global Orchestrator's tab `tab` saves: it
+/// types `message` into the Orchestrator at `due`, on whichever machine hosts it then. Written in
+/// UTC, the zone every hub reads.
+pub(crate) fn orchestrator_task(tab: &str, message: &str, due: DateTime<chrono::Utc>) -> crate::schedule::Task {
+    use crate::schedule::{Actor, Fallback, OnMissed, Schedule, Target, Task};
+    Task {
+        id: String::new(),
+        title: crate::pinned_lines::flat(message, crate::pinned_lines::FIELD_CHARS),
+        schedule: Schedule::Once { at: due.format("%Y-%m-%dT%H:%M:%S").to_string() },
+        tz: "UTC".into(),
+        target: Target::Orchestrator,
+        action: crate::schedule::Action::Prompt { text: message.to_owned() },
+        enabled: true,
+        grace_mins: None,
+        // A reminder whose host was off at the time still reaches the Orchestrator once it is back.
+        on_missed: Some(OnMissed::RunLate),
+        pickup_mins: None,
+        approvals: vec![],
+        fallback: Fallback::Wait,
+        idea: None,
+        created_by: Actor::Agent { role: crate::surface::ActorRole::GlobalOrchestrator, machine: String::new(), tab: tab.to_owned(), session_title: String::new() },
+        created_at: 0,
+        updated_at: 0,
+        next_at: None,
+        last_run: None,
+        fyi: None,
+    }
+}
+
+pub(crate) fn due_time<Tz: TimeZone>(now: DateTime<Tz>, when: &When) -> Result<DateTime<Tz>, String> {
     match when {
         When::InMinutes(minutes) if minutes.is_finite() && *minutes > 0.0 => Ok(now + Duration::seconds((minutes * 60.0).round() as i64)),
         When::InMinutes(_) => Err("in_minutes must be a number above 0".into()),
@@ -601,7 +637,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "send_to_captain",
-            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado. Use it for every piece of project work: you do none yourself. Write message so it stands alone. To see the Capitão's answer, use read_captain. To take a queued message back, use unqueue.",
+            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado. Use it for every piece of project work: you do none yourself. Write message so it stands alone. When a wake event started this turn, pass reason: why you act alone. To see the Capitão's answer, use read_captain. To take a queued message back, use unqueue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -616,6 +652,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
                             { "type": "object", "properties": { "size": { "type": "string", "enum": ["small", "medium", "large"], "description": "Leave it out to use the default box size: the project's, else the account's in Settings › Way of working, else small." } } },
                         ],
                     },
+                    "reason": { "type": "string", "description": "Required when a wake event started this turn: one short sentence, up to 200 characters, on why you act alone. Shown in Agent activity." },
                 },
                 "required": ["project", "message", "request_id"],
             },
@@ -908,7 +945,7 @@ fn remind_request(args: &serde_json::Value) -> Result<Message, String> {
         (None, Some(at)) => When::At(at.to_owned()),
         _ => return Err("pass exactly one of in_minutes or at".into()),
     };
-    Ok(Message::Remind { message, when })
+    Ok(Message::Remind { message, when, tab: session_var(TAB_ENV) })
 }
 
 fn call(params: &Value, reminders: bool, output: &Mutex<impl Write>) -> Value {
@@ -1084,6 +1121,8 @@ fn send(message: &Message) -> Result<String, String> {
         | Message::Bunny { call: bunny::ToolCall::Offer, .. } => StdDuration::from_secs(5),
         Message::Bunny { call: bunny::ToolCall::Upload { .. } | bunny::ToolCall::Download { .. }, .. } => StdDuration::from_secs(1800),
         Message::Bunny { .. } => StdDuration::from_secs(70),
+        // The global Orchestrator's reminder is saved on the hub.
+        Message::Remind { tab: Some(_), .. } => StdDuration::from_secs(70),
         // These may wait on the hub and another machine, which allow a minute.
         Message::Project {
             tool:
@@ -1210,13 +1249,31 @@ mod tests {
 
     #[test]
     fn the_tool_wants_exactly_one_of_minutes_or_a_clock_time() {
-        let ask = |args| remind_request(&args).map(|m| format!("{m:?}"));
-        assert_eq!(ask(serde_json::json!({"message": "x", "in_minutes": 5})), Ok(r#"Remind { message: "x", when: InMinutes(5.0) }"#.into()));
-        assert_eq!(ask(serde_json::json!({"message": "x", "at": "19:00"})), Ok(r#"Remind { message: "x", when: At("19:00") }"#.into()));
+        // The tab comes from the session's environment, which other tests set: `remind_me_names_its_tab`.
+        let ask = |args| remind_request(&args).map(|m| match m {
+            Message::Remind { message, when, .. } => format!("Remind {message:?} {when:?}"),
+            other => format!("{other:?}"),
+        });
+        assert_eq!(ask(serde_json::json!({"message": "x", "in_minutes": 5})), Ok(r#"Remind "x" InMinutes(5.0)"#.into()));
+        assert_eq!(ask(serde_json::json!({"message": "x", "at": "19:00"})), Ok(r#"Remind "x" At("19:00")"#.into()));
         let both = serde_json::json!({"message": "x", "in_minutes": 5, "at": "19:00"});
         assert_eq!(ask(both), Err("pass exactly one of in_minutes or at".into()));
         assert_eq!(ask(serde_json::json!({"message": "x"})), Err("pass exactly one of in_minutes or at".into()));
         assert_eq!(ask(serde_json::json!({"in_minutes": 5})), Err("message is required".into()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn remind_me_names_its_tab() {
+        let _guard = session_env_lock();
+        let previous = std::env::var(TAB_ENV).ok();
+        std::env::set_var(TAB_ENV, "tab-1a-1");
+        let named = remind_request(&serde_json::json!({"message": "x", "in_minutes": 5})).map(|m| serde_json::to_value(m).unwrap());
+        std::env::remove_var(TAB_ENV);
+        let unnamed = remind_request(&serde_json::json!({"message": "x", "in_minutes": 5})).map(|m| serde_json::to_value(m).unwrap());
+        restore_var(TAB_ENV, previous);
+        assert_eq!(named, Ok(serde_json::json!({ "kind": "remind", "message": "x", "when": { "in-minutes": 5.0 }, "tab": "tab-1a-1" })));
+        assert_eq!(unnamed, Ok(serde_json::json!({ "kind": "remind", "message": "x", "when": { "in-minutes": 5.0 } })));
     }
 
     #[test]
@@ -1787,6 +1844,10 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(
             ask("send_to_captain", serde_json::json!({ "project": "github.com/o/site", "message": "Ship the form.", "request_id": "r-1", "machine": "mini" })),
             Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"send_to_captain","project":"github.com/o/site","message":"Ship the form.","request_id":"r-1","machine":"mini"}}"#.into())
+        );
+        assert_eq!(
+            ask("send_to_captain", serde_json::json!({ "project": "github.com/o/site", "message": "Ship the form.", "request_id": "r-1", "reason": "The user asked to retry (memory m-7)" })),
+            Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"send_to_captain","project":"github.com/o/site","message":"Ship the form.","request_id":"r-1","reason":"The user asked to retry (memory m-7)"}}"#.into())
         );
         assert_eq!(ask("send_to_captain", serde_json::json!({ "project": "site", "message": "x" })), Err("send_to_captain: missing field `request_id`".into()));
         assert_eq!(ask("tell_orchestrator", serde_json::json!({ "text": "Halfway." })), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"tell_orchestrator","text":"Halfway."}}"#.into()));

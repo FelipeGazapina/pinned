@@ -1130,6 +1130,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -3860,6 +3885,161 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -11696,6 +11876,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -11768,6 +11955,13 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -11775,6 +11969,27 @@
                   "repo",
                   "text",
                   "sender"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -17653,6 +17868,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -20359,6 +20599,159 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -27996,6 +28389,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -28067,12 +28467,40 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "kind",
                   "repo",
                   "text"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -33432,6 +33860,24 @@
                   "string",
                   "null"
                 ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -40096,6 +40542,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -40168,6 +40621,13 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -40175,6 +40635,27 @@
                   "repo",
                   "text",
                   "sender"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -40330,6 +40811,93 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -46665,6 +47233,24 @@
                   "string",
                   "null"
                 ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -53158,6 +53744,13 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -53229,12 +53822,40 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "reason": {
+                    "description": "Why the global orchestrator acts alone; required when a wake event started its turn.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "kind",
                   "repo",
                   "text"
+                ]
+              },
+              {
+                "description": "What happened on a pull request that the Capitão or worker in `tab` on the sending machine\nwatches, for the account's global orchestrator. The hub stores it once under `news.key()`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tab",
+                  "news"
                 ]
               },
               {
@@ -53387,6 +54008,91 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -79334,6 +80040,24 @@
               "null"
             ]
           },
+          "woken": {
+            "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wakes": {
+            "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "woke": {
+            "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+            "type": "boolean"
+          },
           "alive": {
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
@@ -80017,6 +80741,24 @@
               "string",
               "null"
             ]
+          },
+          "woken": {
+            "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wakes": {
+            "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "woke": {
+            "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+            "type": "boolean"
           },
           "alive": {
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -85486,6 +86228,24 @@
                   "string",
                   "null"
                 ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -91432,6 +92192,24 @@
                   "string",
                   "null"
                 ]
+              },
+              "woken": {
+                "description": "The key of the wake event whose line started the turn the global orchestrator runs. A turn\nthe user started while a wake waits in the queue has none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wakes": {
+                "description": "The keys of the wake events whose line waits in the global orchestrator's queue or started\nthe turn it runs, oldest first. The hub marks an event done once no tab lists its key.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -97857,6 +98635,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -100587,6 +101390,161 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at",
+                  "state",
+                  "body"
+                ]
+              }
             ]
           },
           "RelayEscalation": {
@@ -104030,6 +104988,31 @@
                 ]
               },
               {
+                "description": "`global_orchestrator::Handoff`. Types a wake event's line into this machine's global\norchestrator as `OrchestratorReport` does, and shows `key` as the tab's `woken` until the turn\nit starts ends. A repeat of `request_id` answers the first outcome and types nothing.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "orchestrator_wake"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "$ref": "#/$defs/WakeEvent"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "request_id",
+                  "key",
+                  "event"
+                ]
+              },
+              {
                 "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
                 "type": "object",
                 "properties": {
@@ -106736,6 +107719,159 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "WakeEvent": {
+            "description": "What woke the global Orchestrator, as the hub stores and delivers it.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "report"
+                  },
+                  "report": {
+                    "$ref": "#/$defs/CaptainReport"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
+              },
+              {
+                "description": "A pull request a Capitão or a worker watches: its checks failed, or someone reviewed it.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pull_request"
+                  },
+                  "news": {
+                    "$ref": "#/$defs/PullRequestNews"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "news"
+                ]
+              }
+            ]
+          },
+          "PullRequestNews": {
+            "description": "What happened on a watched pull request that wakes the global Orchestrator.",
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "happened": {
+                "$ref": "#/$defs/PullRequestHappened"
+              }
+            },
+            "required": [
+              "url",
+              "number",
+              "happened"
+            ]
+          },
+          "PullRequestHappened": {
+            "oneOf": [
+              {
+                "description": "The checks named in `checks` failed on the commit `head`. `runs[i]` is the run of `checks[i]`, its\nlink or its time, so a re-run that fails again on the same commit is a failure of its own. Empty\nfor a news that does not tell the runs apart.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "checks_failed"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "head",
+                  "checks"
+                ]
+              },
+              {
+                "description": "`author` submitted a review at `submitted_at`, as GitHub dates it. `state` is GitHub's, as\n`CHANGES_REQUESTED`, and empty for a review with only a body.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reviewed"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "submitted_at": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "body": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "author",
+                  "submitted_at"
+                ]
+              }
             ]
           },
           "RelayEscalation": {

@@ -2,8 +2,10 @@
 //! gh now and then, and when its checks finish, someone comments, or its branch starts to conflict,
 //! it tells the thread's claude once claude's turn is over.
 
+use crate::global_orchestrator::{PullRequestHappened, PullRequestNews};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 /// What a watch remembers of a pull request between reads.
@@ -14,8 +16,8 @@ pub struct Snapshot {
     pub open: bool,
     pub head: String,
     pub base: String,
-    /// Each check by name, `None` while it runs, else whether it failed, with its link.
-    pub checks: Vec<(String, Option<bool>, Option<String>)>,
+    /// Each check by name, `None` while it runs, else whether it failed, with its link and its run.
+    pub checks: Vec<(String, Option<bool>, Option<String>, String)>,
     /// Comments and reviews, by who and when, with what they said.
     pub remarks: Vec<Remark>,
     pub conflicting: bool,
@@ -25,18 +27,36 @@ pub struct Snapshot {
 pub struct Remark {
     pub key: String,
     pub author: String,
+    /// When GitHub dates it: a comment's creation, a review's submission.
+    pub at: String,
     pub said: String,
+    /// A review's state, as `APPROVED`, and empty for a review with only a body. None for a comment.
+    pub review: Option<String>,
+    pub bot: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
-    ChecksFailed(Vec<(String, Option<String>)>),
+    /// Each newly failed check by name, with its link and its run.
+    ChecksFailed(Vec<(String, Option<String>, String)>),
     ChecksPassed(usize),
     Remarks(Vec<Remark>),
     Conflicting,
 }
 
 const FAILED: &[&str] = &["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"];
+
+/// GitHub App review bots whose `[bot]` suffix `gh pr view --json reviews` strips (its GraphQL
+/// query only selects `author{login}` into `CommentAuthor { Login }`).
+const REVIEW_BOTS: &[&str] = &["coderabbitai", "copilot-pull-request-reviewer", "github-actions"];
+
+fn is_bot(author: &Value, login: &str) -> bool {
+    author["is_bot"].as_bool() == Some(true)
+        || author["__typename"].as_str() == Some("Bot")
+        || login.ends_with("[bot]")
+        || login.starts_with("app/")
+        || REVIEW_BOTS.iter().any(|b| login.eq_ignore_ascii_case(b))
+}
 
 /// The fields `snapshot` reads, for `gh pr view --json`.
 pub const FIELDS: &str = "number,url,state,headRefOid,baseRefName,mergeable,statusCheckRollup,comments,reviews";
@@ -52,15 +72,18 @@ pub fn snapshot(view: &Value) -> Snapshot {
             let conclusion = c["conclusion"].as_str().or(c["state"].as_str()).unwrap_or_default().to_ascii_uppercase();
             let done = c["status"].as_str().map_or(!matches!(conclusion.as_str(), "PENDING" | "EXPECTED" | ""), |st| st == "COMPLETED");
             let link = c["detailsUrl"].as_str().or(c["targetUrl"].as_str()).map(str::to_owned);
-            (name, done.then(|| FAILED.contains(&conclusion.as_str())), link)
+            // The run tells a re-run that fails again on the same commit from the failure before it.
+            let run = ["detailsUrl", "targetUrl", "completedAt", "startedAt", "createdAt"].iter().find_map(|key| c[*key].as_str().filter(|at| !at.is_empty())).unwrap_or_default().to_owned();
+            (name, done.then(|| FAILED.contains(&conclusion.as_str())), link, run)
         })
         .collect();
-    let remark = |r: &Value, at: &str| {
-        let author = s(&r["author"]["login"]);
-        Remark { key: format!("{author}@{}", s(&r[at])), said: s(&r["body"]).split_whitespace().collect::<Vec<_>>().join(" "), author }
+    let remark = |r: &Value, at: &str, review: Option<String>| {
+        let (author, at) = (s(&r["author"]["login"]), s(&r[at]));
+        let bot = is_bot(&r["author"], &author);
+        Remark { key: format!("{author}@{at}"), said: s(&r["body"]).split_whitespace().collect::<Vec<_>>().join(" "), author, at, review, bot }
     };
-    let remarks = view["comments"].as_array().into_iter().flatten().map(|c| remark(c, "createdAt"))
-        .chain(view["reviews"].as_array().into_iter().flatten().map(|r| remark(r, "submittedAt")))
+    let remarks = view["comments"].as_array().into_iter().flatten().map(|c| remark(c, "createdAt", None))
+        .chain(view["reviews"].as_array().into_iter().flatten().map(|r| remark(r, "submittedAt", Some(s(&r["state"])))))
         .collect();
     Snapshot {
         number: view["number"].as_u64().unwrap_or_default(),
@@ -79,7 +102,7 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
     let mut out = vec![];
     let same_head = before.head == now.head;
     let failed_before: BTreeSet<&str> = before.checks.iter().filter(|c| same_head && c.1 == Some(true)).map(|c| c.0.as_str()).collect();
-    let failed: Vec<(String, Option<String>)> = now.checks.iter().filter(|c| c.1 == Some(true) && !failed_before.contains(c.0.as_str())).map(|c| (c.0.clone(), c.2.clone())).collect();
+    let failed: Vec<(String, Option<String>, String)> = now.checks.iter().filter(|c| c.1 == Some(true) && !failed_before.contains(c.0.as_str())).map(|c| (c.0.clone(), c.2.clone(), c.3.clone())).collect();
     if !failed.is_empty() {
         out.push(Change::ChecksFailed(failed));
     }
@@ -97,6 +120,27 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
         out.push(Change::Conflicting);
     }
     out
+}
+
+/// What in `changes` of the pull request read as `now` wakes the global Orchestrator, for a Capitão
+/// or a worker that watches it: checks that failed and each review that is not `PENDING` (and from
+/// a bot, only `CHANGES_REQUESTED`). Comments, passing checks and a conflict do not.
+pub fn orchestrator_news(now: &Snapshot, changes: &[Change]) -> Vec<PullRequestNews> {
+    let happened = changes.iter().flat_map(|change| match change {
+        Change::ChecksFailed(failed) => vec![PullRequestHappened::ChecksFailed { head: now.head.clone(), checks: failed.iter().map(|(name, _, _)| name.clone()).collect(), runs: failed.iter().map(|(_, _, run)| run.clone()).collect() }],
+        Change::Remarks(remarks) => remarks
+            .iter()
+            .filter_map(|r| {
+                let state = r.review.as_ref()?;
+                if state.eq_ignore_ascii_case("PENDING") || (r.bot && !state.eq_ignore_ascii_case("CHANGES_REQUESTED")) {
+                    return None;
+                }
+                Some(PullRequestHappened::Reviewed { author: r.author.clone(), submitted_at: r.at.clone(), state: state.clone(), body: r.said.clone() })
+            })
+            .collect(),
+        Change::ChecksPassed(_) | Change::Conflicting => vec![],
+    });
+    happened.map(|happened| PullRequestNews { url: now.url.clone(), number: now.number, happened }).collect()
 }
 
 const LISTED: usize = 5;
@@ -119,7 +163,7 @@ pub fn message(now: &Snapshot, changes: &[Change]) -> String {
         match change {
             Change::ChecksFailed(failed) => {
                 lines.push(format!("- Checks failed{commit}:"));
-                listed(&mut lines, failed.iter().map(|(name, link)| format!("  - {}{}", crate::pinned_lines::flat(name, crate::pinned_lines::FIELD_CHARS), link.as_ref().map(|l| format!(" {}", crate::pinned_lines::flat(l, 500))).unwrap_or_default())).collect());
+                listed(&mut lines, failed.iter().map(|(name, link, _)| format!("  - {}{}", crate::pinned_lines::flat(name, crate::pinned_lines::FIELD_CHARS), link.as_ref().map(|l| format!(" {}", crate::pinned_lines::flat(l, 500))).unwrap_or_default())).collect());
             }
             Change::ChecksPassed(n) => lines.push(format!("- All {n} {} passed{commit}.", if *n == 1 { "check" } else { "checks" })),
             Change::Remarks(remarks) => {
@@ -169,7 +213,11 @@ fn add_pending(pending: &mut Vec<Change>, change: Change) {
 #[derive(Default)]
 pub struct Watches {
     pub tabs: Mutex<HashMap<String, Vec<Watch>>>,
-    pub started: std::sync::atomic::AtomicBool,
+    pub started: AtomicBool,
+    /// The hub refused a pull request's news as a call it does not know, which the log said once.
+    pub hub_too_old: AtomicBool,
+    /// Each tab's news for the global Orchestrator that the hub has not taken yet, oldest first.
+    unsent: Mutex<HashMap<String, Vec<PullRequestNews>>>,
 }
 
 /// A wake taken off a watch: what claude is told, and what it was made from.
@@ -204,21 +252,22 @@ impl Watches {
         self.tabs.lock().unwrap().get(tab).map(|l| l.iter().map(|w| w.url.clone()).collect()).unwrap_or_default()
     }
 
-    /// Takes a fresh read of a watched pull request. A closed or merged one stops being watched.
-    pub fn update(&self, tab: &str, url: &str, now: Snapshot) {
+    /// Takes a fresh read of a watched pull request, and answers what changed since the last one.
+    /// A closed or merged one stops being watched.
+    pub fn update(&self, tab: &str, url: &str, now: Snapshot) -> Vec<Change> {
         let mut tabs = self.tabs.lock().unwrap();
-        let Some(list) = tabs.get_mut(tab) else { return };
-        let Some(watch) = list.iter_mut().find(|w| w.url == url) else { return };
-        if let Some(before) = &watch.seen {
-            for change in changes(before, &now) {
-                add_pending(&mut watch.pending, change);
-            }
+        let Some(list) = tabs.get_mut(tab) else { return vec![] };
+        let Some(watch) = list.iter_mut().find(|w| w.url == url) else { return vec![] };
+        let fresh = watch.seen.as_ref().map(|before| changes(before, &now)).unwrap_or_default();
+        for change in fresh.iter().cloned() {
+            add_pending(&mut watch.pending, change);
         }
         let open = now.open;
         watch.seen = Some(now);
         if !open && watch.pending.is_empty() {
             list.retain(|w| w.url != url);
         }
+        fresh
     }
 
     /// The wake for a tab whose claude is free, taking it off the watch.
@@ -260,8 +309,25 @@ impl Watches {
         }
     }
 
+    /// Keeps the tab's `news` until the hub takes it, once per key.
+    pub fn keep_news(&self, tab: &str, news: Vec<PullRequestNews>) {
+        let mut unsent = self.unsent.lock().unwrap();
+        let kept = unsent.entry(tab.to_owned()).or_default();
+        for news in news {
+            if !kept.iter().any(|k| k.key() == news.key()) {
+                kept.push(news);
+            }
+        }
+    }
+
+    /// Takes the tab's news that the hub has not taken yet.
+    pub fn take_news(&self, tab: &str) -> Vec<PullRequestNews> {
+        self.unsent.lock().unwrap().remove(tab).unwrap_or_default()
+    }
+
     pub fn forget(&self, keep: &[String]) {
         self.tabs.lock().unwrap().retain(|tab, list| keep.contains(tab) && !list.is_empty());
+        self.unsent.lock().unwrap().retain(|tab, _| keep.contains(tab));
     }
 }
 
@@ -430,6 +496,67 @@ mod tests {
     }
 
     #[test]
+    fn a_review_with_only_a_body_wakes_the_orchestrator_and_a_comment_or_a_passing_run_does_not() {
+        let watches = watched();
+        let mut read = view(json!([{ "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS" }]), said(1), "MERGEABLE");
+        read["reviews"] = json!([{ "author": { "login": "monalisa" }, "body": "Looks  close.", "submittedAt": "2026-01-01T11:00:00Z" }]);
+        let now = snapshot(&read);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        assert_eq!(fresh.len(), 2, "checks passed, and two remarks: {fresh:?}");
+        let reviewed = PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-01-01T11:00:00Z".into(), state: String::new(), body: "Looks close.".into() };
+        assert_eq!(orchestrator_news(&now, &fresh), [PullRequestNews { url: URL.into(), number: 41, happened: reviewed }]);
+    }
+
+    #[test]
+    fn a_pending_review_from_a_human_does_not_wake_the_orchestrator() {
+        let watches = watched();
+        let mut draft = view(json!([]), json!([]), "MERGEABLE");
+        draft["reviews"] = json!([{ "author": { "login": "monalisa" }, "body": "WIP notes.", "state": "PENDING", "submittedAt": null }]);
+        let now = snapshot(&draft);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        assert_eq!(orchestrator_news(&now, &fresh), [], "a PENDING review never wakes the Orchestrator");
+
+        let mut commented = view(json!([]), json!([]), "MERGEABLE");
+        commented["reviews"] = json!([
+            { "author": { "login": "monalisa" }, "body": "WIP notes.", "state": "PENDING", "submittedAt": null },
+            { "author": { "login": "monalisa" }, "body": "Looks good overall.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:05:00Z" }
+        ]);
+        let now = snapshot(&commented);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        let reviewed = PullRequestHappened::Reviewed { author: "monalisa".into(), submitted_at: "2026-01-01T11:05:00Z".into(), state: "COMMENTED".into(), body: "Looks good overall.".into() };
+        assert_eq!(orchestrator_news(&now, &fresh), [PullRequestNews { url: URL.into(), number: 41, happened: reviewed }], "a human COMMENTED review still wakes the Orchestrator");
+    }
+
+    #[test]
+    fn a_bot_review_wakes_the_orchestrator_only_on_changes_requested() {
+        let watches = watched();
+        let mut quiet = view(json!([]), json!([]), "MERGEABLE");
+        let quiet_reviews = json!([
+            { "author": { "login": "coderabbitai" }, "body": "Walkthrough.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:00:00Z" },
+            { "author": { "login": "copilot-pull-request-reviewer" }, "body": "Suggestion.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:01:00Z" },
+            { "author": { "login": "github-actions" }, "body": "Report.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:02:00Z" },
+            { "author": { "login": "some-app[bot]" }, "body": "LGTM.", "state": "APPROVED", "submittedAt": "2026-01-01T11:03:00Z" },
+            { "author": { "login": "coderabbitai" }, "body": "Approved.", "state": "APPROVED", "submittedAt": "2026-01-01T11:04:00Z" },
+            { "author": { "login": "app/custom-ci" }, "body": "Note.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:05:00Z" },
+            { "author": { "login": "typed-bot", "__typename": "Bot" }, "body": "Note.", "state": "COMMENTED", "submittedAt": "2026-01-01T11:06:00Z" },
+            { "author": { "login": "flagged-bot", "is_bot": true }, "body": "Approved.", "state": "APPROVED", "submittedAt": "2026-01-01T11:07:00Z" }
+        ]);
+        quiet["reviews"] = quiet_reviews.clone();
+        let now = snapshot(&quiet);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        assert_eq!(orchestrator_news(&now, &fresh), [], "bot COMMENTED and APPROVED reviews wake nothing");
+
+        let mut blocking = view(json!([]), json!([]), "MERGEABLE");
+        let mut all = quiet_reviews.as_array().unwrap().clone();
+        all.push(json!({ "author": { "login": "coderabbitai" }, "body": "Fix the race.", "state": "CHANGES_REQUESTED", "submittedAt": "2026-01-01T11:10:00Z" }));
+        blocking["reviews"] = Value::Array(all);
+        let now = snapshot(&blocking);
+        let fresh = watches.update("tab-1", URL, now.clone());
+        let reviewed = PullRequestHappened::Reviewed { author: "coderabbitai".into(), submitted_at: "2026-01-01T11:10:00Z".into(), state: "CHANGES_REQUESTED".into(), body: "Fix the race.".into() };
+        assert_eq!(orchestrator_news(&now, &fresh), [PullRequestNews { url: URL.into(), number: 41, happened: reviewed }], "a bot CHANGES_REQUESTED review wakes it once");
+    }
+
+    #[test]
     fn a_wake_put_back_keeps_its_comments_and_adds_the_newer_ones_once_each() {
         let watches = watched();
         watches.update("tab-1", URL, snapshot(&view(json!([]), said(1), "MERGEABLE")));
@@ -440,7 +567,7 @@ mod tests {
         assert!(woken.contains("- 2 new comments:\n  - monalisa: \"said 1\"\n  - monalisa: \"said 2\"\n"), "{woken}");
 
         // The same comment in both lists counts once.
-        let remark = |i: usize| Remark { key: format!("monalisa@{i}"), author: "monalisa".into(), said: format!("said {i}") };
+        let remark = |i: usize| Remark { key: format!("monalisa@{i}"), author: "monalisa".into(), at: i.to_string(), said: format!("said {i}"), review: None, bot: false };
         let mut pending = vec![Change::Remarks(vec![remark(1), remark(2)]), Change::Conflicting];
         add_pending(&mut pending, Change::Remarks(vec![remark(2), remark(3)]));
         assert_eq!(pending, vec![Change::Conflicting, Change::Remarks(vec![remark(1), remark(2), remark(3)])]);

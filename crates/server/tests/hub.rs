@@ -5549,6 +5549,10 @@ impl Fleet {
         let (mac_creds, mini_creds) = (pair(&url, &mut client, "mac", &mac_dir), pair(&url, &mut client, "mini", &mini_dir));
         let (mac_id, mini_id) = (mac_creds.machine_id.clone(), mini_creds.machine_id.clone());
         let (mac, mini) = (Node::start(&mac_dir, mac_creds), Node::start(&mini_dir, mini_creds));
+        // Either may host the global orchestrator, which takes a report only once its tabs are restored.
+        for node in [&mac, &mini] {
+            node.machine.restore_tabs();
+        }
         for dir in [&mac_dir, &mini_dir] {
             std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nexec cat\n").unwrap();
         }
@@ -5606,7 +5610,7 @@ fn origin(dir: &Path, remote: &str) {
 }
 
 fn captain(machine: &str, path: &str, text: &str) -> HubCall {
-    HubCall::Relay { request_id: "r-x".into(), to: RelayTo::Captain { machine: machine.into(), path: path.into(), text: text.into(), sender: "Orchestrator".into(), busy: None } }
+    HubCall::Relay { request_id: "r-x".into(), to: RelayTo::Captain { machine: machine.into(), path: path.into(), text: text.into(), sender: "Orchestrator".into(), busy: None, reason: None } }
 }
 
 fn report(tab: &str, path: &str, text: &str) -> HubCall {
@@ -13766,7 +13770,7 @@ fn a_task_is_created_listed_edited_paused_and_deleted_and_a_dry_run_stores_nothi
     let resumed = s.ana.hub(json!({ "cmd": "pause_schedule", "id": id, "paused": false })).unwrap();
     assert_eq!(resumed["enabled"], true);
     assert!(resumed["next_at"].as_i64().is_some());
-    assert_eq!(s.ana.hub(json!({ "cmd": "schedule_runs", "id": id, "limit": 5 })), Ok(json!([])), "it was never due, and the scheduler fires no prompt task");
+    assert_eq!(s.ana.hub(json!({ "cmd": "schedule_runs", "id": id, "limit": 5 })), Ok(json!([])), "it was never due");
 
     assert_eq!(s.ana.hub(json!({ "cmd": "delete_schedule", "id": id })), Ok(Value::Null));
     assert_eq!(s.titles(), Vec::<String>::new());
@@ -14383,13 +14387,16 @@ fn the_scheduler_skips_a_task_that_says_skip_once_past_its_grace() {
 }
 
 #[test]
-fn the_scheduler_leaves_paused_and_prompt_tasks_alone() {
+fn the_scheduler_leaves_paused_and_captain_prompt_tasks_alone() {
     let mut s = Schedules::start("sched_untouched");
     let workflow = scheduled_workflow(&mut s.ana, "Nightly");
     let mut paused = workflow_task("Paused", &workflow);
     paused["enabled"] = json!(false);
     let (paused, paused_due) = saved_due(&s._hub, &mut s.ana, paused, 60);
-    let (prompt, prompt_due) = saved_due(&s._hub, &mut s.ana, task_body("Prompt"), 60);
+    // A prompt to the Orchestrator is a reminder the scheduler fires; a prompt to a captain is not.
+    let mut captain_prompt = task_body("Prompt");
+    captain_prompt["target"] = json!({ "kind": "captain", "project": "site", "machine": "" });
+    let (prompt, prompt_due) = saved_due(&s._hub, &mut s.ana, captain_prompt, 60);
     scheduler_pass(&s._hub);
     assert_eq!((run_rows(&s._hub, &paused), run_rows(&s._hub, &prompt)), (0, 0));
     assert_eq!((&s.task(&paused)["next_at"], &s.task(&prompt)["next_at"]), (&json!(paused_due), &json!(prompt_due)), "next_at is left as it was");
@@ -15433,6 +15440,7 @@ mod reports_poller;
 mod plans;
 #[path = "hub/telemetry.rs"]
 mod telemetry;
+#[path = "hub/orchestrator_events.rs"] mod orchestrator_events;
 
 #[test]
 fn an_account_over_the_sync_limit_takes_a_push_that_does_not_grow_it_and_refuses_one_that_does() {

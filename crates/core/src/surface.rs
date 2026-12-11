@@ -172,6 +172,7 @@ pub const ACTIONS: &[Action] = &[
     n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
     n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
+    n("orchestrator_wake", Excluded, "the hub delivers a stored event that wakes the global orchestrator"),
     n("open_global_orchestrator", Write, "Opens this machine's global orchestrator tab, not started, and answers its id. Only the global orchestrator's own session may call it.").wired(),
     n("open_taste_chat", Write, "Opens a thread that adjusts a scope's way of working by talking, not started, and answers its id."),
     n("global_orchestrator_settings", Read, "The machine's global orchestrator settings: its name, whether this machine hosts it, its busy and report policies, whether auto-merge is on, the approval notes added to the Approver's prompt, and the approval threshold, the Approver's score a merge needs.").wired(),
@@ -972,6 +973,20 @@ fn holds_text(value: &Value) -> bool {
 }
 
 pub const SECRET_REFUSAL: &str = "an agent never sends a password, key or token";
+
+/// Why a Write act or `send_to_captain` of a turn a wake event started is refused without its `reason`.
+pub const WOKEN_WRITE_NEEDS_REASON: &str = "a wake event started this turn and no one asked you: pass reason, why you act alone, with every Write act";
+
+/// How many characters of a session's reason the owner reads, before the "…" `flat` adds.
+pub const REASON_CHARS: usize = 200;
+
+/// Why a session asks, as a held act or an alone audit row keeps it: on one line, without
+/// invisible characters, secrets masked, then cut at `REASON_CHARS`, so a cut never leaves part of
+/// a key unmasked. None when nothing is left.
+pub fn held_reason(reason: Option<&str>) -> Option<String> {
+    let masked = mask_secrets(&crate::pinned_lines::flat(reason?, usize::MAX));
+    Some(crate::pinned_lines::flat(&masked, REASON_CHARS)).filter(|reason| !reason.is_empty())
+}
 
 /// `value` with secrets out: the values of secret fields and of `hides`, and anything in a string
 /// shaped like a key or token, become `[hidden]`.

@@ -445,7 +445,7 @@ fn watch_reminders(app: AppHandle) {
 }
 
 fn notify(app: &AppHandle, message: &str) {
-    notify_titled(app, "Reminder", message);
+    notify_titled(app, reminders::TITLE, message);
 }
 
 /// Shows a system notification from the app's window: a workflow run that failed, say.
@@ -692,7 +692,7 @@ fn main() {
             add_tray_or_go_without(app)?;
             let handle = app.handle().clone();
             machine.listen(move |message| match message {
-                agent::Message::Remind { message, when } => handle.state::<reminders::Reminders>().add(message, &when),
+                agent::Message::Remind { message, when, .. } => handle.state::<reminders::Reminders>().add(message, &when),
                 agent::Message::ListReminders => Ok(handle.state::<reminders::Reminders>().list()),
                 agent::Message::CancelReminder { id } => handle.state::<reminders::Reminders>().cancel(id),
                 agent::Message::Agent(_)

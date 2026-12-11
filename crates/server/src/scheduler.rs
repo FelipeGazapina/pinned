@@ -1,12 +1,15 @@
-//! The hub's scheduler: it fires the due scheduled tasks whose action is a workflow, as a Run now of
-//! that workflow, and records each occurrence as a `schedule::TaskRun`. Prompt tasks are not fired yet.
+//! The hub's scheduler: it fires the due scheduled tasks, a workflow as a Run now of that workflow and a
+//! prompt to the global Orchestrator as a reminder for its host, and records each occurrence as a
+//! `schedule::TaskRun`. Any other prompt is not fired.
 //!
 //! An occurrence is claimed once, by its `task_runs` row (`Db::claim_task_run`), so a restart or a
-//! second hub on the database never starts it twice. A task that missed several slots runs once, for
-//! its stored `next_at`, and its next run is then the first one after now.
+//! second hub on the database never starts it twice. A reminder's claim stores its orchestrator event
+//! in the same transaction. A task that missed several slots runs once, for its stored `next_at`, and
+//! its next run is then the first one after now.
 
 use crate::hub::Hub;
-use pinned_core::schedule::{self, Action, OnMissed, RunState, Task, TaskRun};
+use pinned_core::global_orchestrator::WakeEvent;
+use pinned_core::schedule::{self, Action, OnMissed, RunState, Target, Task, TaskRun};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -32,15 +35,40 @@ pub fn spawn(hub: &Arc<Hub>) {
     });
 }
 
-/// One pass: claims the occurrence of each due workflow task (at most `BATCH`), records a skip or a
-/// failure at once, and starts each run in a task of its own, so a machine slow to answer holds
-/// neither the other tasks nor the next pass. An occurrence another pass or hub claimed is left to it.
+/// What an occurrence starts: a run of a workflow, or the reminder the Orchestrator's host receives.
+enum Start {
+    Workflow(String),
+    Reminder(WakeEvent),
+}
+
+/// One pass: claims the occurrence of each due task (at most `BATCH`), records a skip or a failure
+/// at once, and starts each run in a task of its own, so a machine slow to answer holds neither the
+/// other tasks nor the next pass. A reminder is recorded as done and its orchestrator event is
+/// delivered. An occurrence another pass or hub claimed is left to it.
 pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
     let now = schedule::now();
-    for (account, task, due_at) in hub.db.due_workflow_tasks(now, BATCH).await? {
-        let Action::Workflow { id: workflow } = task.action.clone() else { continue };
+    for (account, task, due_at) in hub.db.due_tasks(now, BATCH).await? {
+        let start = match &task.action {
+            Action::Workflow { id } => Start::Workflow(id.clone()),
+            Action::Prompt { text } if matches!(task.target, Target::Orchestrator) => {
+                Start::Reminder(WakeEvent::Reminder { task: task.id.clone(), title: task.title.clone(), text: text.clone(), due_at })
+            }
+            Action::Prompt { .. } => continue,
+        };
         let (run, next_at) = decide(&task, due_at, now);
-        match hub.db.claim_task_run(account, &run, next_at).await {
+        // A reminder stores its event with its claim, unless the occurrence is skipped or failed.
+        let body = match &start {
+            Start::Reminder(wake) if run.state == RunState::Due => match serde_json::to_value(wake) {
+                Ok(body) => Some((format!("reminder:{}:{due_at}", task.id), body)),
+                Err(e) => {
+                    eprintln!("pinned-server: could not store account {account}'s reminder {} due at {due_at}: {e}", task.id);
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        let event = body.as_ref().map(|(key, body)| (key.as_str(), "reminder", body));
+        match hub.db.claim_task_run(account, &run, next_at, event).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -53,21 +81,39 @@ pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
             continue;
         }
         let hub = hub.clone();
-        tokio::spawn(async move {
-            let by = format!("the scheduled task {:?}", task.title);
-            let started = match hub.account(account).await {
-                Ok(owner) => hub.run_workflow(&owner, &workflow, &by).await,
-                Err(e) => Err(e),
-            };
-            let run = match started {
-                Ok(started) => TaskRun { started_at: Some(schedule::now()), state: RunState::Done, machine: started.machine, tab: started.tab, ..run },
-                Err(e) => TaskRun { state: RunState::Failed, detail: e, ..run },
-            };
-            match hub.db.record_task_run(account, &run).await {
-                Ok(()) => recorded(&hub, account, &run).await,
-                Err(e) => eprintln!("pinned-server: could not record account {account}'s task {} due at {}: {e}", run.task, run.due_at),
+        match start {
+            Start::Workflow(workflow) => {
+                tokio::spawn(async move {
+                    let by = format!("the scheduled task {:?}", task.title);
+                    let started = match hub.account(account).await {
+                        Ok(owner) => hub.run_workflow(&owner, &workflow, &by).await,
+                        Err(e) => Err(e),
+                    };
+                    let run = match started {
+                        Ok(started) => TaskRun { started_at: Some(schedule::now()), state: RunState::Done, machine: started.machine, tab: started.tab, ..run },
+                        Err(e) => TaskRun { state: RunState::Failed, detail: e, ..run },
+                    };
+                    match hub.db.record_task_run(account, &run).await {
+                        Ok(()) => recorded(&hub, account, &run).await,
+                        Err(e) => eprintln!("pinned-server: could not record account {account}'s task {} due at {}: {e}", run.task, run.due_at),
+                    }
+                });
             }
-        });
+            Start::Reminder(_) => {
+                // The scheduler's part ends once the event is stored; whether it reached the Orchestrator is tracked on its `orchestrator_events` row.
+                let run = TaskRun { started_at: Some(schedule::now()), state: RunState::Done, ..run };
+                match hub.db.record_task_run(account, &run).await {
+                    Ok(()) => recorded(&hub, account, &run).await,
+                    Err(e) => eprintln!("pinned-server: could not record account {account}'s task {} due at {}: {e}", run.task, run.due_at),
+                }
+                match hub.account(account).await {
+                    Ok(owner) => {
+                        tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), owner));
+                    }
+                    Err(e) => eprintln!("pinned-server: could not deliver account {account}'s reminder {}: {e}", run.task),
+                }
+            }
+        }
     }
     Ok(())
 }
