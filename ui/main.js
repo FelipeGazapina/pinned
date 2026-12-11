@@ -117,6 +117,8 @@ function setTabs(machine, views, { forget = true } = {}) {
   if (!m) return;
   views = views.filter((v) => !closing.has(keyOf(machine, v.id)));
   m.tabs = views;
+  // Tabs taken away and not forgotten went with their machine going offline: it has not listed them.
+  m.listed = forget;
   const keep = new Set(views.map((v) => keyOf(machine, v.id)));
   const shown = active;
   if (shown?.machine === machine && !keep.has(shown.key)) lost = { machine, key: shown.key, session: shown.view.session ?? null };
