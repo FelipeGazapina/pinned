@@ -4,6 +4,7 @@
 use super::Machine;
 use crate::delegate::{token_ok, Caller, Interaction, Origin, Request};
 use crate::history;
+use crate::method;
 use crate::profiles::{ProfileAccess, WorkerProfile};
 use crate::taste::{self, same_name, TasteScope, Tastes};
 use crate::team_tools::ProfilePropose;
@@ -15,7 +16,7 @@ impl Machine {
     }
 
     /// `delegate_task`'s request as the profile it names sets it up. The name is looked up in the
-    /// caller's project's profiles, then the account's. The profile fills in the model, effort and
+    /// caller's project's profiles, then the account's, then the method's built-in ones. The profile fills in the model, effort and
     /// tools the call leaves out, makes the worker read-only when it is, and puts its prompt ahead
     /// of the task. One another machine sent, already set up there, passes as it is. A replayed
     /// request answers with the task it started, so it names no profile its record does not have.
@@ -63,27 +64,28 @@ impl Machine {
         Ok(request)
     }
 
-    /// The worker profile named `asked` for a session in `cwd`: the project's first, then the account's.
+    /// The worker profile named `asked` for a session in `cwd`: the project's first, then the
+    /// account's, then the method's built-in ones.
     pub(super) fn worker_profile(&self, cwd: &std::path::Path, asked: &str) -> Result<WorkerProfile, String> {
         let tastes = self.tastes();
         let lists = &tastes.worker_profiles;
-        let own = match super::captain_scope(&history::project_of(cwd)) {
+        let scope = super::captain_scope(&history::project_of(cwd));
+        let built_in = method::profiles(&tastes.resolve(&scope));
+        let own = match scope {
             TasteScope::Project { repo } => lists.projects.get(&repo).cloned().unwrap_or_default(),
             _ => vec![],
         };
-        if let Some(profile) = own.iter().chain(&lists.account).find(|profile| same_name(&profile.name, asked)) {
+        let all = || own.iter().chain(&lists.account).chain(&built_in);
+        if let Some(profile) = all().find(|profile| same_name(&profile.name, asked)) {
             return Ok(profile.clone());
         }
         let mut names: Vec<&str> = vec![];
-        for profile in own.iter().chain(&lists.account) {
+        for profile in all() {
             if !names.iter().any(|name| same_name(name, &profile.name)) {
                 names.push(profile.name.trim());
             }
         }
-        Err(match names.is_empty() {
-            true => format!("no worker profile is named {asked:?}, and there are none yet: the user adds them under Settings › Way of working. Nothing started."),
-            false => format!("no worker profile is named {asked:?}. The profiles here are {}. Nothing started.", names.join(", ")),
-        })
+        Err(format!("no worker profile is named {asked:?}. The profiles here are {}. Nothing started.", names.join(", ")))
     }
 
     pub(super) fn profile_propose(&self, _tab: Option<&str>, _task: Option<&str>, _call: ProfilePropose) -> Result<String, String> {
@@ -202,15 +204,38 @@ mod tests {
     fn an_unknown_or_only_proposed_profile_is_refused_with_the_names_and_starts_nothing() {
         let (m, dir, captain) = limited_captain("profile-unknown", TastePatch::default());
         let refused = |name: &str| m.start_delegate(Some(captain.clone()), None, None, parse_request(&json!({ "task": "Map the parser.", "profile": name })).unwrap()).unwrap_err();
-        assert_eq!(refused("scout"), "no worker profile is named \"scout\", and there are none yet: the user adds them under Settings › Way of working. Nothing started.");
+        assert_eq!(refused("scout"), "no worker profile is named \"scout\". The profiles here are Explorer, Architect, Verifier. Nothing started.");
         in_acme_app(&dir);
         m.set_local_worker_profiles(Some("github.com/acme/app"), profiles(json!([{ "name": "fixer" }]))).unwrap();
         m.set_local_worker_profiles(None, profiles(json!([{ "name": "scout" }, { "name": "Fixer" }]))).unwrap();
         m.propose_worker_profile(&captain, profiles(json!([{ "name": "tester" }])).remove(0)).unwrap();
-        let names = "The profiles here are fixer, scout. Nothing started.";
+        let names = "The profiles here are fixer, scout, Explorer, Architect, Verifier. Nothing started.";
         assert_eq!(refused("ghost"), format!("no worker profile is named \"ghost\". {names}"));
         assert_eq!(refused("tester"), format!("no worker profile is named \"tester\". {names}"), "a proposal is not the user's yet");
         assert!(m.delegates.records().is_empty() && m.delegates.working_for(&format!("tab:{captain}")) == 0 && m.state().workers == 0, "a refused call started a task");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_built_in_profiles_run_read_only_on_the_tastes_models_and_a_users_profile_of_the_same_name_wins() {
+        let ladder = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"].map(|model| crate::taste::ModelRef { provider: None, model: model.into() }).to_vec();
+        let (m, dir, captain) = limited_captain("profile-built-in", TastePatch { ladder: Some(ladder), ..TastePatch::default() });
+        let read_only = crate::delegate::claude_read_only_args();
+        for (name, stored, model) in [("explorer", "Explorer", "claude-haiku-5-5"), ("Architect", "Architect", "claude-opus-5-5"), ("VERIFIER", "Verifier", "claude-sonnet-5-5")] {
+            let reply = delegate_task(&m, &captain, json!({ "task": "Map the parser.", "title": "Parser", "profile": name, "target": { "providerInstanceId": "work" } }));
+            let args = launched(&dir, &reply);
+            assert!(has(&args, ["--model", model]) && args.windows(read_only.len()).any(|flags| flags == read_only), "{name}: {args:?}");
+            assert!(args.iter().any(|arg| arg.starts_with("Parser\n\nGranted tools: Read, Grep, Glob.\n\nYou are ")), "{name}: {args:?}");
+            let task = m.delegates.get(reply["taskId"].as_str().unwrap()).unwrap();
+            assert_eq!(task.access, Access::ReadOnly, "{name}");
+            assert_eq!(status(&m, &captain, &reply)["profile"], stored);
+        }
+        m.set_local_worker_profiles(None, profiles(json!([{ "name": "explorer", "model": { "model": "claude-sonnet-5-5" }, "prompt": "You explore my way." }]))).unwrap();
+        let reply = delegate_task(&m, &captain, json!({ "task": "Map the parser.", "title": "Parser", "profile": "Explorer", "target": { "providerInstanceId": "work" } }));
+        let args = launched(&dir, &reply);
+        assert!(has(&args, ["--model", "claude-sonnet-5-5"]) && args.iter().any(|arg| arg == "Parser\n\nYou explore my way.\n\nMap the parser."), "{args:?}");
+        assert_eq!(status(&m, &captain, &reply)["profile"], "explorer");
+        m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
 

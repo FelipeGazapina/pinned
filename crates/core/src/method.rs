@@ -2,6 +2,7 @@
 //! against, which models review a worker's change, and the profiles, presets and defaults that
 //! put the method into a session's delegations.
 
+use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::review_run;
 use crate::reviewer::{Reviewer, Rule, Switch};
 use crate::taste::{ModelRef, Taste};
@@ -80,6 +81,52 @@ pub fn review_models(set: Option<&ModelRef>, taste: &Taste, author: Option<&str>
     models
 }
 
+/// The method's own worker profiles, after the user's in a lookup: `Explorer` maps code,
+/// `Architect` sketches a design and `Verifier` checks work against its criteria. All three only
+/// read, on models from `taste`.
+pub fn profiles(taste: &Taste) -> Vec<WorkerProfile> {
+    let reader = |name: &str, model: Option<ModelRef>, delivers: &str, prompt: &str| WorkerProfile {
+        name: name.into(),
+        skills: vec![],
+        tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
+        access: ProfileAccess::ReadOnly,
+        model,
+        effort: None,
+        delivers: delivers.into(),
+        by: ProfileAuthor::User,
+        prompt: prompt.into(),
+    };
+    vec![
+        reader(
+            "Explorer",
+            taste.ladder.first().cloned(),
+            "How the code asked about works, with file:line citations.",
+            "You are an Explorer. You map code and change nothing.\n\
+             Trace the flow from its entry point to where the work happens, and say which module owns each step.\n\
+             Cite every claim as file:line, and say so when you infer instead of read.\n\
+             Answer only the question asked, in plain short sentences.",
+        ),
+        reader(
+            "Architect",
+            taste.hard_model.clone().or_else(|| taste.ladder.last().cloned()),
+            "A design: caller usage, core types and signatures, module boundaries, risks.",
+            "You are an Architect. You sketch a design before anyone writes code, and change nothing.\n\
+             Start from how callers will use it, then name the core types, signatures and module boundaries.\n\
+             Check the sketch for red flags: scattered flags instead of a typed state, shared state two actors write, guards away from the boundary.\n\
+             End with the risks and what to prove first.",
+        ),
+        reader(
+            "Verifier",
+            review_run::ladder_pick(taste),
+            "A verdict per criterion, each with the evidence that settles it.",
+            "You are a Verifier. You check work independently and change nothing.\n\
+             Read the diff, run nothing that writes, and compare the result with the criteria you are given, or with competing candidates.\n\
+             Never trust a self-report: settle each claim with a file:line, a test or a command's output.\n\
+             Give a verdict per criterion: met, not met, or unproven, with its evidence.",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +188,23 @@ mod tests {
         assert_eq!(review_rules(&on, &quiet, Some(REPO)), review_run::rules_for(&on, Some(REPO)), "On is rules_for's, whatever the taste");
         assert_eq!(ids(review_rules(&on, &quiet, Some(REPO))), Some(["A2", "P1"].map(String::from).to_vec()));
         assert_eq!(review_rules(&reviewer(Some(Switch::On), vec![], vec![]), &reviewing, Some(REPO)), None, "On with no rules");
+    }
+
+    #[test]
+    fn profiles_are_read_only_on_models_the_taste_picks() {
+        let taste = Taste { ladder: vec![named("glm-5.3"), named("claude-sonnet-5-5"), named("claude-opus-5-5")], hard_model: Some(named("claude-opus-5-5")), ..Taste::default() };
+        let picked: Vec<(String, Option<String>)> = profiles(&taste).into_iter().map(|profile| (profile.name, profile.model.map(|model| model.model))).collect();
+        let expected = [("Explorer", Some("glm-5.3")), ("Architect", Some("claude-opus-5-5")), ("Verifier", Some("claude-sonnet-5-5"))].map(|(name, model)| (name.to_owned(), model.map(String::from)));
+        assert_eq!(picked, expected);
+        let no_hard = Taste { hard_model: None, ..taste };
+        assert_eq!(profiles(&no_hard)[1].model, Some(named("claude-opus-5-5")), "the Architect falls back to the top rung");
+        let empty = Taste { ladder: vec![], hard_model: None, ..Taste::default() };
+        assert!(profiles(&empty).iter().all(|profile| profile.model.is_none()));
+        for profile in profiles(&Taste::default()) {
+            assert_eq!((profile.access, profile.by, profile.tools.as_slice()), (ProfileAccess::ReadOnly, ProfileAuthor::User, ["Read", "Grep", "Glob"].map(String::from).as_slice()), "{}", profile.name);
+            assert!(profile.check().is_ok(), "{}", profile.name);
+            assert!((3..=5).contains(&profile.prompt.lines().count()) && !profile.delivers.is_empty(), "{}", profile.name);
+        }
     }
 
     #[test]
