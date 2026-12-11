@@ -1266,6 +1266,7 @@ function renderThread() {
   const t = sub ?? threadOf(tab);
   document.body.toggleAttribute("data-subagent", !!sub);
   if (!crumb.querySelector("input.rename:focus")) crumb.innerHTML = crumbHtml(tab, sub);
+  if (!sub && t.room && typeof renderRoom === "function") return renderRoom(tab, t);
 
   const working = !sub && turnLive(tab);
   t.editable = !sub && (working ? "busy" : true);

@@ -133,7 +133,7 @@ function phaseOf(tab) {
 const turnLive = (tab) => ["working", "asking", "input"].includes(phaseOf(tab));
 const unseenDone = (tab) => phaseOf(tab) === "done" && tab !== active && lastActivity(tab) > (seenAt[threadKey(tab)] ?? 0);
 
-const drawnOf = (t) => JSON.stringify([t.session, t.loaded, t.unsupported, t.error, t.items.length, t.todos, t.context, t.branch, t.agentsKey, t.pending?.map((p) => p.id)]);
+const drawnOf = (t) => JSON.stringify([t.session, t.loaded, t.unsupported, t.error, t.items.length, t.todos, t.context, t.branch, t.agentsKey, t.pending?.map((p) => p.id), t.room?.status, t.room?.seats]);
 
 /** A prompt's text with its whitespace collapsed, so a message claude joined or re-wrapped still matches. */
 const squashed = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
@@ -175,10 +175,10 @@ async function fetchThread(tab) {
       }
       t.error = null;
       if (!page.session && t.session) return;
-      if (page.reset) Object.assign(t, { items: [], todos: null, branch: null, context: null, resets: (t.resets ?? 0) + 1 });
+      if (page.reset) Object.assign(t, { items: [], todos: null, branch: null, context: null, room: null, resets: (t.resets ?? 0) + 1 });
       if (page.session !== t.session) {
         const restart = t.next > 0;
-        Object.assign(t, { session: page.session, items: [], next: 0, history: null, todos: null, branch: null, context: null });
+        Object.assign(t, { session: page.session, items: [], next: 0, history: null, todos: null, branch: null, context: null, room: null });
         if (restart) page = await callOn(tab.machine, ask(0));
       }
       // Where the items held start, for the page before them. A machine on an older pinned sends them all.
@@ -190,6 +190,7 @@ async function fetchThread(tab) {
       if (page.todos) t.todos = page.todos;
       if (page.branch) t.branch = page.branch;
       t.items.push(...page.items);
+      if (typeof takeRoom === "function") takeRoom(t, page.room);
       settlePending(t, page.items);
       t.next = page.next;
       t.loaded = true;
@@ -274,6 +275,7 @@ function fetchOlder(tab) {
       if (page.reset) return Object.assign(t, { items: [], next: 0, loaded: false, start: 0 });
       const held = turnsFor(t).length;
       Object.assign(t, { items: [...page.items, ...t.items], start: page.start, readBack: true });
+      if (typeof takeRoom === "function") takeRoom(t, page.room, true);
       t.limit = (t.limit ?? TURNS_SHOWN) + turnsFor(t).length - held;
     } catch (e) {
       t.olderError = String(e);

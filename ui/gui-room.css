@@ -1,0 +1,50 @@
+/* gui-room.js's styles. A seat's colour is its --seat-hue. */
+#thread .lane.room { display: flex; flex-direction: column; gap: 12px; padding: 16px 0 24px; }
+
+.room-head { position: sticky; top: 0; z-index: 2; display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--g-border); border-radius: 12px; background: color-mix(in srgb, var(--g-canvas) 92%, transparent); backdrop-filter: blur(12px); }
+.room-status { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--g-success); }
+.room-status.settled { color: var(--g-muted); }
+.room-status svg { width: 14px; height: 14px; }
+.room-brief summary { cursor: pointer; font-size: 12px; color: var(--g-muted); }
+.room-brief .md { margin-top: 6px; font-size: 13px; }
+.room-seats { display: flex; flex-wrap: wrap; gap: 6px; }
+.room-seat { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border: 1px solid hsl(var(--seat-hue) 55% 50% / 0.4); border-radius: 999px; background: hsl(var(--seat-hue) 60% 50% / 0.08); color: var(--g-fg); font-size: 12px; cursor: pointer; }
+.room-seat .dot { width: 8px; height: 8px; border-radius: 50%; background: hsl(var(--seat-hue) 65% 50%); }
+.room-seat.working .dot { animation: room-pulse 1.6s ease-in-out infinite; }
+.room-seat.done { opacity: 0.7; cursor: default; }
+.room-seat .state { color: var(--g-muted); font-size: 11px; }
+.room-seat[aria-pressed="true"] { outline: 2px solid hsl(var(--seat-hue) 65% 50%); }
+@keyframes room-pulse { 50% { opacity: 0.35; } }
+
+.room-resolutions { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--g-success) 45%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--g-success) 8%, transparent); }
+.room-resolutions > svg { width: 16px; height: 16px; color: var(--g-success); }
+.room-resolutions h3 { margin: 0; font-size: 13px; }
+.room-resolutions ul { grid-column: 1 / -1; display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.room-resolutions button { display: flex; gap: 8px; width: 100%; padding: 4px 6px; border: 0; border-radius: 6px; background: none; color: var(--g-fg); font-size: 13px; text-align: left; cursor: pointer; }
+.room-resolutions button:hover { background: var(--g-hover); }
+.room-resolutions .author { flex: none; font-weight: 600; }
+.room-resolutions .text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.room-posts { display: flex; flex-direction: column; gap: 10px; }
+.room-post { max-width: 88%; padding: 8px 12px; border: 1px solid var(--g-border); border-left: 3px solid var(--g-border); border-radius: 10px; background: var(--g-message); }
+.room-post .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-bottom: 4px; font-size: 12px; color: var(--g-muted); }
+.room-post .author { font-weight: 600; color: var(--g-fg); }
+.room-post .arrow { opacity: 0.6; }
+.room-post .to.you { padding: 0 6px; border-radius: 999px; background: rgb(var(--g-primary-rgb) / 0.15); color: var(--g-primary); font-weight: 600; }
+.room-post .when { margin-left: auto; font-variant-numeric: tabular-nums; }
+.room-post .tag { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--g-success) 15%, transparent); color: var(--g-success); font-weight: 600; }
+.room-post .tag svg { width: 12px; height: 12px; }
+.room-post.from-seat { border-left-color: hsl(var(--seat-hue) 65% 50%); }
+.room-post.from-seat .author { color: hsl(var(--seat-hue) 60% 45%); }
+.room-post.from-captain { border-left-color: var(--g-primary); }
+.room-post.from-you { align-self: flex-end; border-left-width: 1px; background: var(--g-accent); }
+.room-post.to-you { box-shadow: 0 0 0 1px rgb(var(--g-primary-rgb) / 0.5); }
+.room-post.resolution { max-width: 100%; border-color: color-mix(in srgb, var(--g-success) 50%, transparent); border-left-color: var(--g-success); background: color-mix(in srgb, var(--g-success) 7%, var(--g-message)); }
+.room-line { align-self: center; max-width: 80%; font-size: 12px; color: var(--g-muted); text-align: center; white-space: pre-line; }
+
+#room-to { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px 0; }
+#room-to .label { font-size: 12px; color: var(--g-muted); }
+.room-target { padding: 2px 10px; border: 1px solid var(--g-border); border-radius: 999px; background: none; color: var(--g-fg); font-size: 12px; cursor: pointer; }
+.room-target.seat { border-color: hsl(var(--seat-hue) 55% 50% / 0.5); }
+.room-target[aria-pressed="true"] { border-color: var(--g-primary); background: rgb(var(--g-primary-rgb) / 0.15); font-weight: 600; }
+#composer[data-room="true"] :is(.controls, #context-meter, #composer-attach, #compact-pill, #stop, #composer-footer) { display: none; }

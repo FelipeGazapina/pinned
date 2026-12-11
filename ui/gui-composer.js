@@ -167,6 +167,7 @@ const freeOption = (menu) => menuKind(menu) !== "approval" && menu.options.find(
 
 /** The prompt says it is personal while a team is current: a thread here is the person's own, not the team's. */
 function placeholderFor(tab, t) {
+  if (typeof roomOf === "function" && roomOf(tab)) return roomPlaceholder(tab);
   const text = promptText(tab, t);
   return typeof teamsNow !== "undefined" && teamsNow !== null ? `Personal · ${text}` : text;
 }
@@ -220,6 +221,7 @@ function renderComposer(tab) {
   renderSend(tab);
   document.getElementById("chat").dataset.hero = !!tab && t.loaded && !t.items.length && !(t.agents ?? []).length && !tab.menu && !tab.dialog && !terminalOnly(tab);
   renderApproval(tab);
+  if (typeof renderRoomTo === "function") renderRoomTo(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
   if (typeof renderWorkerBanner === "function") renderWorkerBanner();
   renderBanners(tab);
@@ -1280,6 +1282,7 @@ async function send() {
   if (!tab) return toggleProjects();
   // Sending ends a dictation session and keeps everything said so far.
   if (typeof dictationOnSend === "function") dictationOnSend();
+  if (typeof roomOf === "function" && roomOf(tab)) return sendToRoom(tab);
   if (!tab.view.running) return startTab(tab);
   if (tab.answering || composer.dataset.sending === "true") return;
   const t = threadOf(tab);

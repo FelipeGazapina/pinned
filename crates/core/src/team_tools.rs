@@ -127,12 +127,15 @@ pub struct RoomOpen {
     pub synthesis: Option<String>,
 }
 
-/// `room_post`: say something in the room. `to` names seats, or `captain`. Empty wakes every other seat.
+/// `room_post`: say something in the room. `to` names seats, `captain`, or `you` for the person. Empty wakes every other seat.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
 pub struct RoomPost {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
+    /// What the room delivers, such as a decision or a finished result, rather than progress.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolution: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
     /// The caller's own id for this post. A repeat under it appends nothing and answers the first.
@@ -366,10 +369,11 @@ pub fn definition(name: &str) -> Option<Value> {
             &["brief", "seats"],
         ),
         "room_post" => (
-            "Say something in your room, where the seats and the Captain read it. A reply that stays only in this session is invisible to the room, so everything the room must hear goes through this tool. End your turn after posting: the next posts arrive on their own. to names seats, or captain; left out, it wakes every other seat. A retry with the same id posts nothing new. Not for a lasting note about a file: use board_note. Not to finish your part: use room_done.",
+            "Say something in your room, where the seats and the Captain read it. A reply that stays only in this session is invisible to the room, so everything the room must hear goes through this tool. End your turn after posting: the next posts arrive on their own. to names seats, captain, or you for the person; left out, it wakes every other seat. Answering a line the person wrote to you names them by itself. Set resolution when the post is what the room delivers, such as a decision or a finished result, not progress. A retry with the same id posts nothing new. Not for a lasting note about a file: use board_note. Not to finish your part: use room_done.",
             json!({
                 "text": { "type": "string", "description": "What you say, up to 8000 characters." },
-                "to": { "type": "array", "items": { "type": "string" }, "description": "The seats to wake, by name, or captain. Leave it out to wake every other seat." },
+                "to": { "type": "array", "items": { "type": "string" }, "description": "The seats to wake, by name, or captain, and you to name the person. Leave it out to wake every other seat." },
+                "resolution": { "type": "boolean", "description": "True when the post is what the room delivers, such as a decision or a finished result. Leave it out for progress." },
                 "room": room,
                 "id": { "type": "string", "description": "Your own id for this post, so a retry posts nothing new." }
             }),
