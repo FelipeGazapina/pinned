@@ -8640,8 +8640,23 @@ impl Machine {
             }
         }
         let mut isolated = request.isolation == Isolation::Worktree;
-        // A room's seats share a folder on purpose: they settle who edits what in the room.
-        let seat = tool.as_deref() == Some("room_open");
+        let branchable = workspace::run(&cwd, self.launch.path_env.as_deref(), "git", &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+        if isolated && !request.isolation_asked && origin.is_none() && !branchable {
+            isolated = false;
+        }
+        let parent_has_role = matches!(parent, crate::delegate::Parent::Task(_))
+            || parent_tab.as_deref().is_some_and(|tab| self.tab(tab, |t| role_of(&t.env).is_some()).unwrap_or(false));
+        let parent_task_id = match &parent {
+            crate::delegate::Parent::Task(id) => Some(id.clone()),
+            crate::delegate::Parent::Tab(tab) => self.tab(tab, |t| t.task.clone()).ok().flatten(),
+        };
+        let same_room = client_request_id.as_deref().and_then(crate::room::seat_of).map(|(id, _)| id.to_owned());
+        let is_shared_editor = !isolated && access != crate::delegate::Access::ReadOnly && origin.is_none();
+        if is_shared_editor && parent_has_role && branchable && self.delegates.requested(&caller_key, client_request_id.as_deref()).is_none() {
+            if let Some(other) = self.delegates.working_shared_editor_in(&cwd, None, parent_task_id.as_deref(), same_room.as_deref()) {
+                return Err(format!("{other} is already editing {} without a worktree. Pass isolation \"worktree\" so this worker gets its own checkout, or wait for {other} to end. Nothing started.", cwd.display()));
+            }
+        }
         let task = match self.delegates.claim(NewTask {
             parent,
             tool,
@@ -8662,6 +8677,9 @@ impl Machine {
             Claim::Full(working) => return Err(workers_full(working)),
             Claim::Fresh(task) => *task,
         };
+        if is_shared_editor {
+            self.delegates.mark_shared_editor(&task.id);
+        }
         if let Some(placed) = placed {
             self.delegates.set_placement(&task.id, placed);
         }
@@ -8700,21 +8718,10 @@ impl Machine {
                     cwd = dir;
                     self.delegates.place(&task.id, cwd.clone(), !runs_in_thread);
                 }
-                // A worktree pinned chose, in a folder git cannot branch, leaves the worker in it.
-                Err(_) if !request.isolation_asked && origin.is_none() => isolated = false,
                 Err(error) => {
                     self.delegates.fail(&task.id, error.clone(), self.launch.path_env.as_deref());
                     return Err(error);
                 }
-            }
-        }
-        let parent_has_role = parent_tab.as_deref().is_some_and(|tab| self.tab(tab, |t| role_of(&t.env).is_some()).unwrap_or(false));
-        if !isolated && access != crate::delegate::Access::ReadOnly && origin.is_none() && parent_has_role && !seat {
-            // Where git cannot branch, no worker can have its own checkout, so they share as before.
-            let branchable = || workspace::run(&cwd, self.launch.path_env.as_deref(), "git", &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
-            if let Some(other) = self.delegates.working_shared_editor_in(&cwd).filter(|other| *other != task.id && branchable()) {
-                self.delegates.discard(&task.id);
-                return Err(format!("{other} is already editing {} without a worktree. Pass isolation \"worktree\" so this worker gets its own checkout, or wait for {other} to end. Nothing started.", cwd.display()));
             }
         }
         if self.startup_stopped(&task.id, None) {
@@ -27266,6 +27273,8 @@ Review each worker's diff before you accept its work.";
         let worktree = cwd_of(&own);
         assert!(worktree.starts_with(app.join(".claude/worktrees")), "{}", worktree.display());
         assert_eq!(started(&dir.join("claude"), own["tabId"].as_str().unwrap())[0], worktree.display().to_string(), "the worker runs in its worktree");
+        let helper = delegate_task(&m, own["tabId"].as_str().unwrap(), with(work(None, None), json!({ "isolation": "shared" })));
+        assert_eq!(cwd_of(&helper), worktree, "a worker in its own worktree may start a shared helper there");
         let reader = delegate_task(&m, &captain, with(work(None, None), json!({ "interactionMode": "plan" })));
         assert_eq!(cwd_of(&reader), app, "a read-only worker reads the Captain's folder");
 

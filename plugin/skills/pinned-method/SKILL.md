@@ -22,7 +22,7 @@ Match the request to one playbook below and follow its steps in order. A step yo
 5. Ask `Verifier` to check the result against the brief, then close the plan with the proof.
 
 **Bug fix.** A defect with a cause not yet known.
-1. Reproduce it first, on the surface the user saw.
+1. Reproduce the defect first, on the app or command where the user saw it.
 2. Trace the symptom to its root cause. Ask why until the answer is a fact you can show.
 3. Delegate the fix with a test that fails before it and passes after.
 4. Fix the cause. A guard that hides the error is not a fix.
@@ -46,7 +46,7 @@ Before the first delegation, write the plan with `plan_set`. One list per part t
 - Model the domain. Encode state in a typed structure, not in scattered flags.
 - Guard at the boundary. Validate input where it enters and trust internal types after that.
 - Separate before you serialize. Two writers never share a checkout. pinned gives each writer its own worktree.
-- Prove it works on the real artifact: run it, read the output, inspect the diff. "It compiles" is not proof.
+- Prove it works on the real artifact. Run it, read the output, and inspect the diff. "It compiles" is not proof.
 - Fix root causes, never symptoms.
 - Encode a correction you give twice as a test, a lint or a check, not as more text.
 - Test behavior. Call the code as its users do and assert a literal result.

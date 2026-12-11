@@ -27,11 +27,11 @@ impl Machine {
         let project = self.captain_project(tab)?;
         let names = self.seat_names(tab, &call.seats)?;
         let brief = room::check_brief(&call.brief)?;
-        let mut seatings = self.prepare_room_preset(tab, &project, &mut call)?;
+        let limits = self.caller_limits(tab)?;
+        let mut seatings = self.prepare_room_preset(tab, &project, &names, &limits, &mut call)?;
         for (seating, seat) in seatings.iter_mut().zip(&call.seats) {
             seating.isolation = isolation_of(seat.isolation.as_deref())?;
         }
-        let limits = self.caller_limits(tab)?;
         let need = names.len();
         if need > limits.parallel as usize {
             return Err(seats_do_not_fit(need, limits.parallel));
@@ -420,44 +420,68 @@ impl Machine {
     }
 
     /// What `call.preset` fills in: the rounds, the synthesis seat, each seat's isolation and a
-    /// model of a different family for each seat that names none, run on an account here that can.
-    /// Returns how each seat runs. A call with no preset runs every seat as it asks.
-    fn prepare_room_preset(&self, captain: &str, project: &Path, call: &mut RoomOpen) -> Result<Vec<Seating>, String> {
+    /// model of a different family for each seat that names none, run on an account here that can
+    /// within `limits`. Returns how each seat runs. A call with no preset runs every seat as it asks.
+    fn prepare_room_preset(&self, captain: &str, project: &Path, names: &[String], limits: &crate::taste::Limits, call: &mut RoomOpen) -> Result<Vec<Seating>, String> {
         let Some(preset) = call.preset else { return Ok(vec![Seating::default(); call.seats.len()]) };
         let spec = preset.spec();
         call.rounds.get_or_insert(spec.default_rounds);
         if spec.require_synthesis && call.synthesis.is_none() {
-            call.synthesis = call.seats.last().map(|seat| seat.name.clone());
+            call.synthesis = names.last().cloned();
         }
-        let synthesis = call.synthesis.as_deref().and_then(|name| call.seats.iter().position(|seat| seat.name.trim() == name.trim()));
+        let synthesis = call.synthesis.as_deref().and_then(|target| names.iter().position(|name| name.trim() == target.trim()));
         let read_only = |at: usize| spec.read_only || Some(at) == synthesis;
         let writers_shared = (0..call.seats.len()).filter(|at| !read_only(*at) && call.seats[*at].isolation.as_deref().map(str::trim) == Some("shared")).count();
-        if spec.writer_isolation == Isolation::Worktree && writers_shared >= 2 {
-            return Err(format!("the {} preset gives each building seat its own worktree, and {writers_shared} seats ask to share this checkout. Leave isolation out for them. Nothing opened.", preset.name()));
+        if spec.writer_isolation == Isolation::Worktree && writers_shared >= 1 {
+            return Err(format!("the {} preset gives each building seat its own worktree, and {writers_shared} seat{} ask{} to share this checkout. Leave isolation out for them. Nothing opened.", preset.name(), if writers_shared == 1 { "" } else { "s" }, if writers_shared == 1 { "s" } else { "" }));
         }
         for (at, seat) in call.seats.iter_mut().enumerate() {
             let isolation = if read_only(at) { Isolation::Shared } else { spec.writer_isolation };
             seat.isolation.get_or_insert_with(|| if isolation == Isolation::Worktree { "worktree" } else { "shared" }.to_owned());
         }
         let mut seatings: Vec<Seating> = (0..call.seats.len()).map(|at| Seating { read_only: read_only(at), ..Seating::default() }).collect();
+        let claude = self.claude_models();
+        let admits = |account: &crate::accounts::Account, model: &str, effort: Option<&str>| {
+            limits.admit(account, Some(model), effort, &claude).is_ok() && (limits.budget_cents == 0 || self.unpriced(model).is_none())
+        };
+        let captain_account = self.tab(captain, |t| t.account.clone()).ok();
+        let mut preassigned: Vec<Option<String>> = Vec::with_capacity(call.seats.len());
+        for (seat, seating) in call.seats.iter().zip(&mut seatings) {
+            if let Some(named) = seat.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                let model_ref = ModelRef { provider: None, model: named.to_owned() };
+                if !captain_account.as_ref().is_some_and(|account| self.rung_runs_on(&model_ref, account)) {
+                    if let Some(account) = self.reviewer_account(&model_ref).filter(|account| admits(account, named, seat.effort.as_deref())) {
+                        seating.account = Some(account.id);
+                    }
+                }
+                preassigned.push(Some(named.to_owned()));
+            } else if let Some(profile_model) = seat.profile.as_deref().map(str::trim).filter(|p| !p.is_empty()).and_then(|p| self.worker_profile(project, p).ok()).and_then(|p| p.model) {
+                preassigned.push(Some(profile_model.model));
+            } else {
+                preassigned.push(None);
+            }
+        }
         if !spec.diversify_models {
             return Ok(seatings);
         }
         let taste = self.tastes().resolve(&super::captain_scope(&history::project_of(project)));
         let mut runnable: Vec<(ModelRef, String)> = vec![];
         for model in taste.ladder.iter().rev().chain(&taste.hard_model) {
-            if runnable.iter().any(|(kept, _)| kept.model == model.model) {
+            if !crate::delegate::token_ok(&model.model) || runnable.iter().any(|(kept, _)| kept.model == model.model) {
                 continue;
             }
-            if let Some(account) = self.reviewer_account(model) {
+            if let Some(account) = self.reviewer_account(model).filter(|account| admits(account, &model.model, None)) {
                 runnable.push((model.clone(), account.id));
             }
         }
         let available: Vec<ModelRef> = runnable.iter().map(|(model, _)| model.clone()).collect();
-        let captain_model = self.tab(captain, |t| t.model.clone()).ok().flatten();
-        let picked = method::diversify_seat_models(call.seats.len(), &available, captain_model.as_deref(), synthesis);
+        let captain_model = self.tab(captain, |t| {
+            t.model.clone().or_else(|| method::account_family(t.account.provider, t.account.auth).map(str::to_owned))
+        }).ok().flatten();
+        let pre_refs: Vec<Option<&str>> = preassigned.iter().map(|m| m.as_deref()).collect();
+        let picked = method::diversify_seat_models(call.seats.len(), &available, captain_model.as_deref(), synthesis, &pre_refs);
         for ((seat, seating), model) in call.seats.iter_mut().zip(&mut seatings).zip(picked) {
-            let Some(model) = model.filter(|_| seat.model.as_deref().is_none_or(|named| named.trim().is_empty())) else { continue };
+            let Some(model) = model else { continue };
             seating.account = runnable.iter().find(|(kept, _)| kept.model == model.model).map(|(_, account)| account.clone());
             seat.model = Some(model.model);
         }
@@ -832,10 +856,29 @@ mod tests {
     fn an_arena_room_whose_builders_ask_to_share_a_checkout_opens_nothing() {
         let dir = std::env::temp_dir().join(format!("pinned-room-arena-shared-{}", std::process::id()));
         let (m, captain) = preset_captain(&dir);
-        let seats = json!([{ "name": "Ana", "isolation": "shared" }, { "name": "Beto", "isolation": "shared" }, { "name": "Judge" }]);
+        let seats = json!([{ "name": "Ana", "isolation": "shared" }, { "name": "Beto" }, { "name": "Judge" }]);
         let refused = open_preset(&m, &captain, json!({ "brief": "Build the cache.", "seats": seats, "preset": "arena" })).unwrap_err();
-        assert_eq!(refused, "the arena preset gives each building seat its own worktree, and 2 seats ask to share this checkout. Leave isolation out for them. Nothing opened.");
+        assert_eq!(refused, "the arena preset gives each building seat its own worktree, and 1 seat asks to share this checkout. Leave isolation out for them. Nothing opened.");
         assert!(m.rooms.lock().unwrap().get("room-1").is_none() && m.delegates.records().is_empty());
+        m.quit();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_interrogate_room_respects_tier_caps_and_named_profile_synthesis() {
+        let dir = std::env::temp_dir().join(format!("pinned-room-interrogate-{}", std::process::id()));
+        let (m, captain) = preset_captain(&dir);
+        m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(Tier::Mid), ..TastePatch::default() }).unwrap();
+        let seats = json!([{ "name": "Correctness" }, { "name": "Concurrency" }, { "profile": "Verifier" }]);
+        let body = open_preset(&m, &captain, json!({ "brief": "Audit the cache.", "seats": seats, "preset": "interrogate" })).unwrap();
+        let rounds = m.rooms.lock().unwrap().get(body["id"].as_str().unwrap()).unwrap().rounds.clone().unwrap();
+        assert_eq!((rounds.total, rounds.synthesis.as_deref()), (2, Some("Verifier")));
+        for name in ["Correctness", "Concurrency", "Verifier"] {
+            let task = m.delegates.get(&seat_of(&body, name).0).unwrap();
+            assert_eq!(task.access, crate::delegate::Access::ReadOnly, "{name}");
+            assert_ne!(task.model.as_deref(), Some("claude-opus-5-5"), "{name} must stay within Tier::Mid");
+        }
         m.quit();
         let _ = std::fs::remove_dir_all(&dir);
     }

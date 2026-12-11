@@ -54,7 +54,7 @@ impl Kit {
     }
 
     /// The folders of the skills, which the model may read without asking.
-    pub fn skill_dirs(&self) -> impl Iterator<Item = &Path> {
+    fn skill_dirs(&self) -> impl Iterator<Item = &Path> {
         self.commands.iter().filter(|f| f.command.skill).filter_map(|f| f.file.parent())
     }
 

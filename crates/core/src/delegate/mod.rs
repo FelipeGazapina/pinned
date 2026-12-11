@@ -485,6 +485,9 @@ pub struct Task {
     pub delivered_at: Option<u64>,
     /// This task's folder is a worktree `new_worktree` made.
     pub isolated: bool,
+    /// This task may edit `cwd` itself, outside a worktree. Set only for shared writers so a
+    /// worktree worker in flight or in a thread never blocks another checkout's writer.
+    pub(crate) shared_editor: bool,
     /// `tab:<id>` or `task:<id>` of the session that started it. Idempotency and ownership use it.
     pub caller_key: String,
     pub client_request_id: Option<String>,

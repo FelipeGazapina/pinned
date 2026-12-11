@@ -36,13 +36,53 @@ impl Machine {
                 self.delegates.lineage(id).ok_or_else(|| format!("no task {id}"))?.cwd
             }
         };
-        let profile = self.worker_profile(&cwd, &asked)?;
+        let (profile, built_in) = self.worker_profile_resolved(&cwd, &asked)?;
         let name = profile.name.trim();
         // A model or effort the call names wins. One from the profile passes the call's own checks.
         if request.target.model.is_none() {
-            request.target.model = profile.model.as_ref().map(|model| model.model.clone());
-            if let Some(model) = request.target.model.as_deref().filter(|model| !token_ok(model)) {
-                return Err(format!("{name}'s model {model:?} is not a model id"));
+            if let Some(model_ref) = profile.model.as_ref() {
+                if !token_ok(&model_ref.model) {
+                    return Err(format!("{name}'s model {:?} is not a model id", model_ref.model));
+                }
+                let account_asked = request.target.account.is_some() || request.target.driver_kind.is_some();
+                if built_in && !account_asked {
+                    let caller_account = match &caller.tab {
+                        Some(tab) => self.tab(tab, |t| t.account.clone()).ok(),
+                        None => None,
+                    };
+                    let tastes = self.tastes();
+                    let taste = tastes.resolve(&super::captain_scope(&history::project_of(&cwd)));
+                    let limits = caller.tab.as_deref().and_then(|tab| self.caller_limits_from(&tastes, tab).ok()).unwrap_or_else(|| taste.limits());
+                    let claude = self.claude_models();
+                    let admits = |account: &crate::accounts::Account, model: &str| {
+                        limits.admit(account, Some(model), request.target.effort.as_deref().or(profile.effort.as_deref()), &claude).is_ok()
+                            && (!account.provider.spec().harness || limits.budget_cents == 0 || self.unpriced(model).is_none())
+                    };
+                    if let Some(account) = caller_account.as_ref().filter(|account| self.rung_runs_on(model_ref, account) && admits(account, &model_ref.model)) {
+                        request.target.model = Some(model_ref.model.clone());
+                        let _ = account;
+                    } else if let Some(account) = self.reviewer_account(model_ref).filter(|account| admits(&account, &model_ref.model)) {
+                        request.target.account = Some(account.id);
+                        request.target.model = Some(model_ref.model.clone());
+                    } else {
+                        let fallback = taste.ladder.iter().filter(|rung| token_ok(&rung.model)).find_map(|rung| {
+                            self.reviewer_account(rung)
+                                .filter(|account| admits(&account, &rung.model))
+                                .map(|account| (account.id, rung.model.clone()))
+                        });
+                        if let Some((account, model)) = fallback {
+                            request.target.account = Some(account);
+                            request.target.model = Some(model);
+                        }
+                    }
+                } else {
+                    request.target.model = Some(model_ref.model.clone());
+                    if !account_asked && model_ref.provider.is_some() {
+                        if let Some(account) = self.reviewer_account(model_ref) {
+                            request.target.account = Some(account.id);
+                        }
+                    }
+                }
             }
         }
         if request.target.effort.is_none() {
@@ -67,6 +107,10 @@ impl Machine {
     /// The worker profile named `asked` for a session in `cwd`: the project's first, then the
     /// account's, then the method's built-in ones.
     pub(super) fn worker_profile(&self, cwd: &std::path::Path, asked: &str) -> Result<WorkerProfile, String> {
+        self.worker_profile_resolved(cwd, asked).map(|(profile, _)| profile)
+    }
+
+    fn worker_profile_resolved(&self, cwd: &std::path::Path, asked: &str) -> Result<(WorkerProfile, bool), String> {
         let tastes = self.tastes();
         let lists = &tastes.worker_profiles;
         let scope = super::captain_scope(&history::project_of(cwd));
@@ -75,12 +119,14 @@ impl Machine {
             TasteScope::Project { repo } => lists.projects.get(&repo).cloned().unwrap_or_default(),
             _ => vec![],
         };
-        let all = || own.iter().chain(&lists.account).chain(&built_in);
-        if let Some(profile) = all().find(|profile| same_name(&profile.name, asked)) {
-            return Ok(profile.clone());
+        if let Some(profile) = own.iter().chain(&lists.account).find(|profile| same_name(&profile.name, asked)) {
+            return Ok((profile.clone(), false));
+        }
+        if let Some(profile) = built_in.iter().find(|profile| same_name(&profile.name, asked)) {
+            return Ok((profile.clone(), true));
         }
         let mut names: Vec<&str> = vec![];
-        for profile in all() {
+        for profile in own.iter().chain(&lists.account).chain(&built_in) {
             if !names.iter().any(|name| same_name(name, &profile.name)) {
                 names.push(profile.name.trim());
             }
@@ -235,6 +281,22 @@ mod tests {
         let args = launched(&dir, &reply);
         assert!(has(&args, ["--model", "claude-sonnet-5-5"]) && args.iter().any(|arg| arg == "Parser\n\nYou explore my way.\n\nMap the parser."), "{args:?}");
         assert_eq!(status(&m, &captain, &reply)["profile"], "explorer");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_on_the_default_ladder_falls_back_off_unrunnable_models_when_target_is_omitted() {
+        let (m, dir, captain) = limited_captain("profile-explorer-default", TastePatch::default());
+        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::unix_now() + 7 * 86_400), None);
+        let work = m.accounts.get("work").unwrap();
+        m.tab(&captain, |t| t.account = work).unwrap();
+        let reply = delegate_task(&m, &captain, json!({ "task": "Map the parser.", "title": "Parser", "profile": "Explorer" }));
+        let args = launched(&dir, &reply);
+        assert!(!has(&args, ["--model", "glm-5.3"]), "must not send glm-5.3 to a Claude login account: {args:?}");
+        assert!(has(&args, ["--model", "claude-sonnet-5-5"]), "falls back to the first runnable rung: {args:?}");
+        let task = m.delegates.get(reply["taskId"].as_str().unwrap()).unwrap();
+        assert_eq!((task.access, task.account.as_str()), (Access::ReadOnly, "work"));
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -52,12 +52,18 @@ impl Machine {
             Ok(change) => change,
             Err(()) => return self.review_did_not_run(task, "its change could not be read"),
         };
-        let models = method::review_models(tastes.reviewer.model.as_ref(), &taste, info.model.as_deref());
+        let author = info.model.clone().or_else(|| {
+            self.accounts.get(&info.account).and_then(|account| method::account_family(account.provider, account.auth).map(str::to_owned))
+        });
+        let models: Vec<ModelRef> = method::review_models(tastes.reviewer.model.as_ref(), &taste, author.as_deref())
+            .into_iter()
+            .filter(|rung| crate::delegate::token_ok(&rung.model))
+            .collect();
         let Some(wanted) = models.first().cloned() else { return false };
         let Some((model, account)) = models.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
-            return self.review_did_not_run(task, &format!("no account here can run {}", wanted.model));
+            return self.review_did_not_run(task, &format!("no account here can run {wanted}"));
         };
-        let note = (model.model != wanted.model).then(|| format!("{} cannot run on this machine's accounts; the review ran on {}", wanted.model, model.model));
+        let note = (model != wanted).then(|| format!("{wanted} cannot run on this machine's accounts; the review ran on {model}"));
         let title = format!("Review: {}", info.title);
         let launch = vec!["--name".to_owned(), title.clone(), review_run::brief(&info.title, &rules, &change)];
         let id = self.add_tab(info.cwd.clone(), account, launch, role_env(Role::Reviewer, &project), false, None);
@@ -313,7 +319,8 @@ mod tests {
             assert!(line.contains(r#"Its review found 1 finding: A1 in "a.rs" lines 1: "unwrap on b"."#), "{line}");
             let ended = status(&m, &captain, &task);
             assert_eq!((ended["workState"].as_str(), ended["summary"].as_str()), (Some("result_available"), Some("Fixed it, really.")), "{ended}");
-            assert_eq!(ended["reviews"], json!([{ "round": 1, "state": "limit", "model": "claude-sonnet-5-5", "findings": [{ "rule": "A1", "file": "a.rs", "lines": [1], "what": "unwrap on b" }] }]));
+            let note = "glm-5.3 cannot run on this machine's accounts; the review ran on claude-sonnet-5-5";
+            assert_eq!(ended["reviews"], json!([{ "round": 1, "state": "limit", "model": "claude-sonnet-5-5", "note": note, "findings": [{ "rule": "A1", "file": "a.rs", "lines": [1], "what": "unwrap on b" }] }]));
             assert!(!m.delegates.get(&task).unwrap().reviewing);
             assert!(m.tab(&reviewer, |_| ()).is_ok(), "the reviewer stays open");
             let _ = std::fs::remove_dir_all(dir);
@@ -388,7 +395,7 @@ mod tests {
             assert_eq!(reviewer_tab(&m), None);
             let line = notice(&m, &captain);
             assert_eq!(status(&m, &captain, &task)["workState"], "result_available");
-            assert!(line.contains(" its review did not run: no account here can run claude-sonnet-5-5. "), "{line}");
+            assert!(line.contains(" its review did not run: no account here can run glm-5.3. "), "{line}");
             let _ = std::fs::remove_dir_all(dir);
         }
 

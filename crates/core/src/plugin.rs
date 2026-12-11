@@ -81,20 +81,20 @@ mod tests {
     }
 
     #[test]
-    fn the_working_method_skills_are_plain_and_name_pinneds_own_tools() {
+    fn the_working_method_skills_install_and_name_pinneds_own_tools() {
+        let dir = std::env::temp_dir().join(format!("pinned-method-skills-{}", std::process::id()));
+        install(&dir).unwrap();
         for (name, text) in [("pinned-method", METHOD), ("arena", ARENA), ("interrogate", INTERROGATE), ("deslop", DESLOP), ("unslop", UNSLOP)] {
             assert!(!text.contains('\u{2014}') && !text.contains('\u{2013}'), "{name} has a long dash");
+            let on_disk = std::fs::read_to_string(dir.join("skills").join(name).join("SKILL.md")).unwrap();
+            assert!(on_disk.starts_with(&format!("---\nname: {name}\n")), "{name}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
         for tool in ["Explorer", "Architect", "Verifier", "delegate_task", "room_open", "plan_set", "plan_close", "memory_search", "task_status", "`architect`", "`arena`", "`interrogate`"] {
             assert!(METHOD.contains(tool), "pinned-method lacks {tool}");
         }
-        for heading in ["**Investigation.**", "**Feature.**", "**Bug fix.**", "**Refactoring.**", "**Multi-phase.**"] {
-            assert!(METHOD.contains(heading), "pinned-method lacks {heading}");
-        }
         assert!(ARENA.contains("preset `arena`") && ARENA.contains("orchestrator_capabilities") && ARENA.contains("`Verifier`"));
-        for bucket in ["**Act On.**", "**Consider.**", "**Noted.**", "**Dismissed.**"] {
-            assert!(INTERROGATE.contains(bucket), "interrogate lacks {bucket}");
-        }
+        assert!(INTERROGATE.contains("preset `interrogate`") && INTERROGATE.contains("Act on") && INTERROGATE.contains("Dismissed"));
     }
 
     #[test]

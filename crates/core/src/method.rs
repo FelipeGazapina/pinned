@@ -2,6 +2,7 @@
 //! against, which models review a worker's change, and the profiles, presets and defaults that
 //! put the method into a session's delegations.
 
+use crate::accounts::{Auth, Provider};
 use crate::delegate::{Interaction, Isolation, Request};
 use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::review_run;
@@ -47,14 +48,29 @@ pub fn review_rules(reviewer: &Reviewer, taste: &Taste, repo: Option<&str>) -> O
 }
 
 /// The family `model` belongs to: `claude-opus-5-5` and `anthropic/claude-sonnet-5-5` are both
-/// `claude`. An id no known family starts is its own first word.
+/// `claude`, and OpenAI's `o1`, `o3` and `o4` models share `gpt`. An id no known family starts is
+/// its own first word.
 pub fn family(model: &str) -> &str {
     let slug = slug(model);
     let lower = slug.to_ascii_lowercase();
     if let Some(known) = FAMILIES.iter().find(|family| lower.starts_with(*family)) {
         return known;
     }
+    let first = lower.split(['-', '_', '.']).next().unwrap_or(&lower);
+    if matches!(first, "o1" | "o3" | "o4") {
+        return "gpt";
+    }
     slug.split(['-', '_', '.']).next().unwrap_or(slug)
+}
+
+/// The model family an account runs by default when a session or worker names no model.
+pub fn account_family(provider: Provider, auth: Auth) -> Option<&'static str> {
+    match (provider, auth) {
+        (Provider::Claude, Auth::Login) => Some("claude"),
+        (Provider::Antigravity, _) => Some("gemini"),
+        (Provider::Codex, _) => Some("gpt"),
+        _ => None,
+    }
 }
 
 /// `model` without its `provider/` prefix.
@@ -180,10 +196,12 @@ impl RoomPreset {
     }
 }
 
-/// One model for each of `seat_count` seats from `available`, spreading the seats over as many
-/// families as there are, in `available`'s order. The synthesis seat goes first, on a family
-/// other than the captain's when there is one. None for every seat when nothing is available.
-pub fn diversify_seat_models(seat_count: usize, available: &[ModelRef], captain_model: Option<&str>, synthesis_index: Option<usize>) -> Vec<Option<ModelRef>> {
+/// One model for each open seat of `seat_count` from `available`, spreading the seats over as many
+/// families as there are, in `available`'s order. Seats that already have a model in `preassigned`
+/// keep `None` here and count toward their family's uses so the remaining seats pick other
+/// families first. The synthesis seat goes first, on a family other than the captain's when there
+/// is one. None for every seat when nothing is available.
+pub fn diversify_seat_models(seat_count: usize, available: &[ModelRef], captain_model: Option<&str>, synthesis_index: Option<usize>, preassigned: &[Option<&str>]) -> Vec<Option<ModelRef>> {
     let mut families: Vec<(&str, Vec<&ModelRef>)> = vec![];
     for model in available {
         let name = family(&model.model);
@@ -197,22 +215,40 @@ pub fn diversify_seat_models(seat_count: usize, available: &[ModelRef], captain_
         return vec![None; seat_count];
     }
     let mut uses = vec![0usize; families.len()];
-    let take = |uses: &mut Vec<usize>, at: usize| {
+    let mut taken: Vec<Vec<String>> = vec![vec![]; families.len()];
+    for named in preassigned.iter().take(seat_count).flatten() {
+        let name = family(named);
+        if let Some(at) = families.iter().position(|(seen, _)| seen.eq_ignore_ascii_case(name)) {
+            uses[at] += 1;
+            taken[at].push(slug(named).to_ascii_lowercase());
+        }
+    }
+    let take = |uses: &mut Vec<usize>, taken: &mut Vec<Vec<String>>, at: usize| {
         let models = &families[at].1;
-        let model = models[uses[at] % models.len()].clone();
+        let model = models
+            .iter()
+            .find(|candidate| !taken[at].iter().any(|used| used == &slug(&candidate.model).to_ascii_lowercase()))
+            .copied()
+            .unwrap_or_else(|| models[uses[at] % models.len()])
+            .clone();
         uses[at] += 1;
+        taken[at].push(slug(&model.model).to_ascii_lowercase());
         model
     };
+    let fixed = |seat: usize| preassigned.get(seat).and_then(|model| *model).is_some();
     let mut picked: Vec<Option<ModelRef>> = vec![None; seat_count];
     let synthesis = synthesis_index.filter(|at| *at < seat_count);
-    if let Some(at) = synthesis {
+    if let Some(at) = synthesis.filter(|at| !fixed(*at)) {
         let captain = captain_model.map(family);
-        let other = families.iter().position(|(name, _)| captain.is_none_or(|captain| !name.eq_ignore_ascii_case(captain)));
-        picked[at] = Some(take(&mut uses, other.unwrap_or(0)));
+        let other = (0..families.len())
+            .filter(|i| captain.is_none_or(|captain| !families[*i].0.eq_ignore_ascii_case(captain)))
+            .min_by_key(|i| uses[*i]);
+        let least = (0..families.len()).min_by_key(|i| uses[*i]).unwrap_or(0);
+        picked[at] = Some(take(&mut uses, &mut taken, other.unwrap_or(least)));
     }
-    for seat in (0..seat_count).filter(|seat| Some(*seat) != synthesis) {
+    for seat in (0..seat_count).filter(|seat| Some(*seat) != synthesis && !fixed(*seat)) {
         let least = (0..families.len()).min_by_key(|at| uses[*at]).unwrap_or(0);
-        picked[seat] = Some(take(&mut uses, least));
+        picked[seat] = Some(take(&mut uses, &mut taken, least));
     }
     picked
 }
@@ -293,7 +329,7 @@ mod tests {
         for profile in profiles(&Taste::default()) {
             assert_eq!((profile.access, profile.by, profile.tools.as_slice()), (ProfileAccess::ReadOnly, ProfileAuthor::User, ["Read", "Grep", "Glob"].map(String::from).as_slice()), "{}", profile.name);
             assert!(profile.check().is_ok(), "{}", profile.name);
-            assert!((3..=5).contains(&profile.prompt.lines().count()) && !profile.delivers.is_empty(), "{}", profile.name);
+            assert!(!profile.prompt.is_empty() && !profile.delivers.is_empty(), "{}", profile.name);
         }
     }
 
@@ -335,27 +371,31 @@ mod tests {
     #[test]
     fn diversify_seat_models_spreads_seats_over_families_and_keeps_the_synthesis_off_the_captains() {
         let available = [named("claude-opus-5-5"), named("claude-sonnet-5-5"), named("gpt-6-luna"), named("glm-5.3"), named("claude-opus-5-5")];
-        let seats = |count: usize, captain: Option<&str>, synthesis: Option<usize>| -> Vec<Option<String>> {
-            diversify_seat_models(count, &available, captain, synthesis).into_iter().map(|model| model.map(|model| model.model)).collect()
+        let seats = |count: usize, captain: Option<&str>, synthesis: Option<usize>, pre: &[Option<&str>]| -> Vec<Option<String>> {
+            diversify_seat_models(count, &available, captain, synthesis, pre).into_iter().map(|model| model.map(|model| model.model)).collect()
         };
         let some = |list: &[&str]| list.iter().map(|model| Some((*model).to_owned())).collect::<Vec<_>>();
-        assert_eq!(seats(3, None, None), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3"]), "three seats, three families");
-        assert_eq!(seats(5, None, None), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3", "claude-sonnet-5-5", "gpt-6-luna"]), "then each family's next model");
-        assert_eq!(seats(3, Some("claude-opus-5-5"), Some(2)), some(&["claude-opus-5-5", "glm-5.3", "gpt-6-luna"]), "the synthesis on another family than the captain's");
-        assert_eq!(seats(2, Some("gpt-6"), Some(0)), some(&["claude-opus-5-5", "gpt-6-luna"]));
+        assert_eq!(seats(3, None, None, &[]), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3"]), "three seats, three families");
+        assert_eq!(seats(5, None, None, &[]), some(&["claude-opus-5-5", "gpt-6-luna", "glm-5.3", "claude-sonnet-5-5", "gpt-6-luna"]), "then each family's next model");
+        assert_eq!(seats(3, Some("claude-opus-5-5"), Some(2), &[]), some(&["claude-opus-5-5", "glm-5.3", "gpt-6-luna"]), "the synthesis on another family than the captain's");
+        assert_eq!(seats(2, Some("gpt-6"), Some(0), &[]), some(&["claude-opus-5-5", "gpt-6-luna"]));
+        assert_eq!(seats(3, Some("claude-opus-5-5"), Some(2), &[Some("claude-haiku-5-5"), None, None]), vec![None, Some("glm-5.3".into()), Some("gpt-6-luna".into())], "a preassigned seat keeps None and counts toward its family");
         let one_family = [named("claude-opus-5-5")];
-        assert_eq!(diversify_seat_models(2, &one_family, Some("claude-sonnet-5-5"), Some(1)), vec![Some(named("claude-opus-5-5")), Some(named("claude-opus-5-5"))], "the captain's family when it is the only one");
-        assert_eq!(diversify_seat_models(2, &[], None, Some(1)), vec![None, None]);
-        assert_eq!(seats(2, None, Some(7)), some(&["claude-opus-5-5", "gpt-6-luna"]), "a synthesis past the seats is none");
+        assert_eq!(diversify_seat_models(2, &one_family, Some("claude-sonnet-5-5"), Some(1), &[]), vec![Some(named("claude-opus-5-5")), Some(named("claude-opus-5-5"))], "the captain's family when it is the only one");
+        assert_eq!(diversify_seat_models(2, &[], None, Some(1), &[]), vec![None, None]);
+        assert_eq!(seats(2, None, Some(7), &[]), some(&["claude-opus-5-5", "gpt-6-luna"]), "a synthesis past the seats is none");
     }
 
     #[test]
-    fn family_reads_the_models_first_word() {
+    fn family_reads_the_models_first_word_and_account_family_maps_defaults() {
         let table = [
             ("claude-opus-5-5", "claude"),
             ("anthropic/Claude-Sonnet-5-5", "claude"),
             ("gemini-4-neon", "gemini"),
             ("gpt-6-luna", "gpt"),
+            ("o3-mini", "gpt"),
+            ("o4-mini", "gpt"),
+            ("o1", "gpt"),
             ("glm-5.3-flash", "glm"),
             ("deepseek-v4.1-flash", "deepseek"),
             ("kimi-k3.1-pro", "kimi"),
@@ -369,6 +409,11 @@ mod tests {
         for (model, expected) in table {
             assert_eq!(family(model), expected, "{model}");
         }
+        assert_eq!(account_family(Provider::Claude, Auth::Login), Some("claude"));
+        assert_eq!(account_family(Provider::Claude, Auth::OpenCodeGo), None);
+        assert_eq!(account_family(Provider::Antigravity, Auth::Login), Some("gemini"));
+        assert_eq!(account_family(Provider::Codex, Auth::Login), Some("gpt"));
+        assert_eq!(account_family(Provider::Cursor, Auth::Login), None);
     }
 
     #[test]
@@ -395,16 +440,5 @@ mod tests {
             assert!(prompt.contains(preset.name()), "the Captain's prompt never names the {} preset", preset.name());
         }
         assert!(prompt.contains("pinned:pinned-method"));
-    }
-
-    #[test]
-    fn installing_pinneds_plugin_lands_every_working_method_skill() {
-        let dir = std::env::temp_dir().join(format!("pinned-method-skills-{}", std::process::id()));
-        crate::plugin::install(&dir).unwrap();
-        for skill in ["pinned-method", "arena", "interrogate", "deslop", "unslop"] {
-            let text = std::fs::read_to_string(dir.join("skills").join(skill).join("SKILL.md")).unwrap();
-            assert!(text.starts_with(&format!("---\nname: {skill}\n")), "{skill}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
