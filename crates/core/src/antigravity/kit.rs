@@ -58,6 +58,12 @@ impl Kit {
         self.commands.iter().filter(|f| f.command.skill).filter_map(|f| f.file.parent())
     }
 
+    /// The folders the model may read without asking: the skills' and the plugins' whole roots,
+    /// so a read-only session reads a plugin's files beside its skills.
+    pub fn readable(&self) -> impl Iterator<Item = &Path> {
+        self.skill_dirs().chain(self.plugins.iter().map(PathBuf::as_path))
+    }
+
     /// What the model is told for `/name args`, as Claude Code tells it.
     pub fn expand(&self, name: &str, args: &str) -> Option<String> {
         let found = self.commands.iter().find(|f| f.command.name == name)?;
@@ -224,6 +230,28 @@ mod tests {
         write(cwd.join(".claude/skills/test/SKILL.md"), "---\nname: test\ndescription: Tests it\n---\nRun the tests.\n");
         assert!(kit.reload(home.path(), &cwd).is_some_and(|told| told.contains("\n- test: Tests it (")));
         assert!(kit.system().contains("\n- test: Tests it (") && kit.skill_names().contains("test"));
+    }
+
+    #[test]
+    fn a_plan_mode_session_reads_any_file_of_its_plugins_without_asking() {
+        use super::super::flags::Mode;
+        use super::super::policy::{Said, Settings, Verdict};
+        use super::super::tools::Call;
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("app");
+        let plugin = home.path().join("p");
+        write(plugin.join(".claude-plugin/plugin.json"), r#"{"name":"pinned"}"#);
+        write(plugin.join("skills/arena/SKILL.md"), "---\nname: arena\ndescription: Bakes off\n---\nRun it.\n");
+        write(plugin.join("README.md"), "pinned's plugin");
+        let flags = Flags { plugins: vec![plugin.clone()], ..Flags::default() };
+        let kit = Kit::read(home.path(), &cwd, &Map::new(), &flags);
+        let mut settings = Settings::read(home.path(), &cwd, true, &flags);
+        settings.read_freely(kit.readable());
+        let read = |file: PathBuf| settings.verdict(&Call { id: "t".into(), agent: None, name: "Read".into(), input: json!({ "file_path": file.display().to_string() }) }, &cwd, Mode::Plan, &[], Said::default());
+        assert_eq!(read(plugin.join("README.md")), Verdict::Allow, "the plugin's root");
+        assert_eq!(read(plugin.join(".claude-plugin/plugin.json")), Verdict::Allow);
+        assert_eq!(read(plugin.join("skills/arena/SKILL.md")), Verdict::Allow);
+        assert_eq!(read(home.path().join("other/notes.md")), Verdict::Ask, "a folder outside the plugins");
     }
 
     #[cfg(unix)]

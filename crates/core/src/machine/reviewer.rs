@@ -226,8 +226,9 @@ mod tests {
             m.set_local_reviewer(ReviewerPatch { project: Some(REPO.into()), switch: Some(switch), ..ReviewerPatch::default() }).unwrap();
         }
 
-        fn change(dir: &Path) {
-            std::fs::write(dir.join("app/a.rs"), "fn a() { b().unwrap(); }\n").unwrap();
+        /// The worker of `task` changes `a.rs` in its own folder, a worktree of `app`.
+        fn change(m: &Machine, task: &str) {
+            std::fs::write(m.delegates.get(task).unwrap().cwd.join("a.rs"), "fn a() { b().unwrap(); }\n").unwrap();
         }
 
         fn done(tab: &str, reply: &str) -> AgentEvent {
@@ -267,7 +268,7 @@ mod tests {
             };
             assert!(!held(&worker), "an empty change");
             assert_eq!(m.delegates.get(&task).unwrap().ended_by, None, "an empty change says nothing");
-            change(&dir);
+            change(&m, &task);
             set_review(&m, Switch::Off, &["No unwrap."]);
             assert!(!held(&worker), "Off");
             set_review(&m, Switch::Auto, &["No unwrap."]);
@@ -290,7 +291,7 @@ mod tests {
         #[test]
         fn a_worker_with_a_change_is_held_by_a_read_only_reviewer_whose_findings_reach_the_notice() {
             let (m, dir, captain, task, worker) = worker_task("review-found", Switch::On, &["No unwrap in the hub."]);
-            change(&dir);
+            change(&m, &task);
             let reviewer = under_review(&m, &worker);
             let (env, read_only, spawned_by, has_task) = m.tab(&reviewer, |t| (t.env.clone(), t.read_only, t.spawned_by.clone(), t.task.is_some())).unwrap();
             assert!(env.contains(&("PINNED_ROLE".into(), "reviewer".into())), "{env:?}");
@@ -323,7 +324,7 @@ mod tests {
             let (m, dir, captain, task, worker) = worker_task("review-passed", Switch::On, &["No unwrap."]);
             let nova = ModelRef { provider: None, model: "claude-nova-9-9".into() };
             m.set_local_reviewer(ReviewerPatch { model: Some(Some(nova)), ..ReviewerPatch::default() }).unwrap();
-            change(&dir);
+            change(&m, &task);
             let reviewer = under_review(&m, &worker);
             m.record_event(done(&reviewer, "```json\n{\"findings\":[]}\n```"));
             let line = notice(&m, &captain);
@@ -338,7 +339,7 @@ mod tests {
         #[test]
         fn auto_reviews_against_the_method_rules_on_a_family_other_than_the_workers() {
             let (m, dir, captain, task, worker) = worker_task_on("review-auto", Switch::Auto, &[], Some("claude-opus-5-5"));
-            change(&dir);
+            change(&m, &task);
             let reviewer = under_review(&m, &worker);
             let args = dir.join(format!("claude.{reviewer}"));
             wait_for("the reviewer's start", || args.exists());
@@ -355,7 +356,7 @@ mod tests {
         /// A task whose review `end` stops without a round ends anyway, its notice saying `reason`.
         fn ends_unreviewed(name: &str, end: impl Fn(&Machine, &str), reason: &str) {
             let (m, dir, captain, task, worker) = worker_task(name, Switch::On, &["No unwrap."]);
-            change(&dir);
+            change(&m, &task);
             m.record_event(done(&worker, "Fixed it."));
             end(&m, &reviewer_tab(&m).unwrap_or_default());
             let line = notice(&m, &captain);
@@ -381,7 +382,7 @@ mod tests {
         #[test]
         fn with_no_account_to_run_the_reviewer_the_task_ends_unreviewed() {
             let (m, dir, captain, task, worker) = worker_task("review-no-account", Switch::On, &["No unwrap."]);
-            change(&dir);
+            change(&m, &task);
             m.delegates.limits().mark("work", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             m.record_event(done(&worker, "Fixed it."));
             assert_eq!(reviewer_tab(&m), None);
@@ -394,7 +395,7 @@ mod tests {
         #[test]
         fn cancelling_a_task_under_review_closes_its_reviewer() {
             let (m, dir, captain, task, worker) = worker_task("review-cancel", Switch::On, &["No unwrap."]);
-            change(&dir);
+            change(&m, &task);
             let reviewer = under_review(&m, &worker);
             m.delegates.cancel(&Caller { tab: Some(captain), task: None }, &task, "not needed", None).unwrap();
             m.end_reviews_of_ended_tasks();

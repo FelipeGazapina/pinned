@@ -2,6 +2,7 @@
 //! against, which models review a worker's change, and the profiles, presets and defaults that
 //! put the method into a session's delegations.
 
+use crate::delegate::{Interaction, Isolation, Request};
 use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::review_run;
 use crate::reviewer::{Reviewer, Rule, Switch};
@@ -127,6 +128,17 @@ pub fn profiles(taste: &Taste) -> Vec<WorkerProfile> {
     ]
 }
 
+/// Gives a worker that may change files its own worktree, when a session with a role asked for no
+/// isolation. Whether the placement policy calls it heavy is fixed first, from the request as
+/// asked, so the worktree moves no worker to another machine.
+pub fn settle_isolation(request: &mut Request, caller_has_role: bool, heavy_as_asked: bool) {
+    if request.isolation_asked || !caller_has_role || request.interaction == Interaction::Plan {
+        return;
+    }
+    request.heavy.get_or_insert(heavy_as_asked);
+    request.isolation = Isolation::Worktree;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +217,30 @@ mod tests {
             assert!(profile.check().is_ok(), "{}", profile.name);
             assert!((3..=5).contains(&profile.prompt.lines().count()) && !profile.delivers.is_empty(), "{}", profile.name);
         }
+    }
+
+    #[test]
+    fn settle_isolation_gives_a_role_s_writer_a_worktree_and_keeps_what_placement_saw() {
+        let parse = |args: serde_json::Value| crate::delegate::parse_request(&args).unwrap();
+        let settled = |args: serde_json::Value, role: bool, heavy: bool| {
+            let mut request = parse(args);
+            settle_isolation(&mut request, role, heavy);
+            (request.isolation, request.heavy)
+        };
+        let plain = serde_json::json!({ "task": "Fix it." });
+        assert_eq!(settled(plain.clone(), true, false), (Isolation::Worktree, Some(false)));
+        assert_eq!(settled(plain.clone(), true, true), (Isolation::Worktree, Some(true)));
+        assert_eq!(settled(plain.clone(), false, false), (Isolation::Shared, None), "no role");
+        assert_eq!(settled(serde_json::json!({ "task": "Fix it.", "isolation": "shared" }), true, false), (Isolation::Shared, None), "asked shared");
+        assert_eq!(settled(serde_json::json!({ "task": "Fix it.", "isolation": "worktree" }), true, true), (Isolation::Worktree, None), "asked worktree");
+        assert_eq!(settled(serde_json::json!({ "task": "Read it.", "interactionMode": "plan" }), true, false), (Isolation::Shared, None), "read-only");
+        assert_eq!(settled(serde_json::json!({ "task": "Fix it.", "heavy": true }), true, false), (Isolation::Worktree, Some(true)), "a heavy the call named stays");
+
+        let policy = crate::placement::Placement { heavy: crate::placement::HeavyRule::Worktree, ..crate::placement::Placement::default() };
+        let mut request = parse(plain);
+        let as_asked = policy.is_heavy(&request);
+        settle_isolation(&mut request, true, as_asked);
+        assert_eq!((request.isolation, policy.is_heavy(&request)), (Isolation::Worktree, false), "a worktree pinned chose does not make the worker heavy");
     }
 
     #[test]

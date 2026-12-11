@@ -172,6 +172,12 @@ impl Delegates {
         }
     }
 
+    /// The oldest task still at work that may change files in `cwd` itself, outside a worktree.
+    pub fn working_shared_editor_in(&self, cwd: &Path) -> Option<String> {
+        let tasks = self.tasks.lock().unwrap();
+        tasks.iter().find(|task| !task.state.terminal() && task.cwd == cwd && !task.isolated && task.access != Access::ReadOnly).map(|task| task.id.clone())
+    }
+
     pub fn working_in(&self, project: &Path) -> usize {
         self.tasks.lock().unwrap().iter().filter(|task| !task.state.terminal() && crate::history::project_of(&task.cwd) == project).count()
     }
