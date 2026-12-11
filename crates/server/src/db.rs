@@ -317,6 +317,8 @@ pub struct HeldEnd {
 
 /// A box row of the account, as the Usage page joins it to what Upstash lists.
 pub struct OpenedBox {
+    /// The hub's row id, which names the fixed box.
+    pub id: String,
     pub upstash: String,
     pub folder: Option<String>,
     pub repo: Option<String>,
@@ -2874,7 +2876,7 @@ impl Db {
             .client()
             .await?
             .query(
-                "select b.upstash, b.spec->>'folder', b.spec->>'repo', a.role, coalesce(m.name, a.machine::text) \
+                "select b.id, b.upstash, b.spec->>'folder', b.spec->>'repo', a.role, coalesce(m.name, a.machine::text) \
                  from boxes b left join agent_boxes a on a.box = b.id and a.account = b.account \
                  left join machines m on m.id = a.machine and m.account = b.account \
                  where b.account = $1 and b.upstash is not null",
@@ -2882,7 +2884,7 @@ impl Db {
             )
             .await
             .map_err(err)?;
-        Ok(rows.iter().map(|r| OpenedBox { upstash: r.get(0), folder: r.get(1), repo: r.get(2), role: r.get(3), machine: r.get(4) }).collect())
+        Ok(rows.iter().map(|r| OpenedBox { id: r.get(0), upstash: r.get(1), folder: r.get(2), repo: r.get(3), role: r.get(4), machine: r.get(5) }).collect())
     }
 
     /// The box time already billed to the other tasks of `machine`, in milliseconds.

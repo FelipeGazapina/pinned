@@ -59638,6 +59638,10 @@
                   }
                 ],
                 "default": null
+              },
+              "keep_alive": {
+                "description": "The account's fixed box, which Upstash keeps running and bills by the hour it exists, not\nby its CPU time.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -59934,6 +59938,10 @@
                   }
                 ],
                 "default": null
+              },
+              "keep_alive": {
+                "description": "The account's fixed box, which Upstash keeps running and bills by the hour it exists, not\nby its CPU time.",
+                "type": "boolean"
               }
             },
             "required": [
