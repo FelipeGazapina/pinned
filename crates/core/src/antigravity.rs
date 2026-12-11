@@ -120,7 +120,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Resul
     trust.admits(&cwd)?;
     let kit = Kit::read(&profile.home, &cwd, &trust.servers, flags);
     let mut settings = Settings::read(&profile.home, &cwd, trust.folder, flags);
-    settings.read_freely(kit.skill_dirs());
+    settings.read_freely(kit.readable());
     let from_agent = events.clone();
     let Running { agent, child } = profile.start(agy, &cwd, move |message| drop(from_agent.send(Event::Agent(message)))).map_err(|e| e.to_string())?;
     let start = Start {

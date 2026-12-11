@@ -125,6 +125,9 @@ pub struct RoomOpen {
     /// The seat that writes the synthesis after the last round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesis: Option<String>,
+    /// The method's shape for the room, which fills in what the call leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<crate::method::RoomPreset>,
 }
 
 /// `room_post`: say something in the room. `to` names seats, or `captain`. Empty wakes every other seat.
@@ -361,7 +364,8 @@ pub fn definition(name: &str) -> Option<Value> {
                 } } },
                 "postCap": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The room closes after this many posts. 40 when left out." },
                 "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS, "description": "Run the room as a debate of this many rounds, each seat posting once a round. Leave it out for free talk." },
-                "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." }
+                "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." },
+                "preset": { "type": "string", "enum": ["architect", "arena", "interrogate"], "description": "A shape from pinned's method, which fills in what you leave out. architect: seats sketch competing designs read-only over 2 rounds. arena: seats build competing candidates, each in its own worktree, over 1 round. interrogate: seats review a change read-only from different angles over 2 rounds. Each defaults the synthesis to the last seat, which runs read-only and compares or judges the rest, and gives seats without a model models of different families." }
             }),
             &["brief", "seats"],
         ),
@@ -453,7 +457,11 @@ mod tests {
         let debate = request("room_open", &json!({ "brief": "Fix it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }], "rounds": 2, "synthesis": "Ana" })).unwrap();
         assert!(matches!(debate, TeamTool::RoomOpen(RoomOpen { rounds: Some(2), synthesis: Some(ref seat), .. }) if seat == "Ana"));
         let plain = request("room_open", &json!({ "brief": "Fix it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
-        assert!(matches!(plain, TeamTool::RoomOpen(RoomOpen { rounds: None, synthesis: None, .. })));
+        assert!(matches!(plain, TeamTool::RoomOpen(RoomOpen { rounds: None, synthesis: None, preset: None, .. })));
+        assert_eq!(open["inputSchema"]["properties"]["preset"]["enum"], json!(["architect", "arena", "interrogate"]));
+        let arena = request("room_open", &json!({ "brief": "Build it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }], "preset": "arena" })).unwrap();
+        assert!(matches!(arena, TeamTool::RoomOpen(RoomOpen { preset: Some(crate::method::RoomPreset::Arena), .. })));
+        assert_eq!(request("room_open", &json!({ "brief": "Build it.", "seats": [{ "name": "Ana" }], "preset": "swarm" })).unwrap_err(), "room_open: unknown variant `swarm`, expected one of `architect`, `arena`, `interrogate`");
     }
 
     #[test]

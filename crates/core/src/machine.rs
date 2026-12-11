@@ -6013,6 +6013,10 @@ impl Machine {
                 self.sole_holder(&session)?;
                 let now = unix_millis();
                 let facts = self.plan_facts();
+                let closed_plan = match &tool {
+                    ProjectTool::PlanClose(call) => Some(call.plan.clone()),
+                    _ => None,
+                };
                 let written = self.plans.lock().unwrap().write(&session, |plans| match tool {
                     ProjectTool::PlanSet(call) => crate::plan::set(plans, call, now, &facts, now),
                     ProjectTool::PlanStep(call) => crate::plan::step(plans, call, &facts, now),
@@ -6022,6 +6026,18 @@ impl Machine {
                 });
                 // The Captain's glance rides on its tab, so the account's clients read it in the next tabs.
                 let (answer, changed) = written?;
+                if let Some(plan_id) = closed_plan {
+                    let tasks = self
+                        .plans
+                        .lock()
+                        .unwrap()
+                        .get(&session)
+                        .map(|cp| crate::plan::linked_tasks_of(cp, &plan_id))
+                        .unwrap_or_default();
+                    for task_id in tasks {
+                        self.cleanup_task_worktree(&task_id);
+                    }
+                }
                 if changed {
                     self.emit_tabs();
                 }
@@ -7824,8 +7840,37 @@ impl Machine {
         let caller = Self::require_caller(tab, task)?;
         let verdict = crate::delegate::Verdict::parse(verdict)?;
         let answer = self.delegates.review(&caller, id, verdict, note)?;
+        if verdict == crate::delegate::Verdict::Accepted {
+            self.cleanup_task_worktree(id);
+        }
         self.send_records();
         Ok(answer.to_string())
+    }
+
+    /// Removes a completed task's temporary pinned worktree and its regenerable build folders when
+    /// `cleanup_worktrees` is on for the project and no non-terminal task is still running there.
+    fn cleanup_task_worktree(&self, task_id: &str) {
+        let Some(info) = self.delegates.get(task_id) else { return };
+        let cwd = info.cwd;
+        if !branches::is_pinned_worktree(&cwd) {
+            return;
+        }
+        let project = history::project_of(&cwd);
+        if !self.tastes().resolve(&captain_scope(&project)).cleanup_worktrees {
+            return;
+        }
+        if self.delegates.has_working_in_cwd(&cwd) {
+            return;
+        }
+        {
+            let mut tabs = self.tabs.lock().unwrap();
+            for tab in tabs.values_mut() {
+                if tab.made.as_deref() == Some(cwd.as_path()) {
+                    tab.made = None;
+                }
+            }
+        }
+        branches::cleanup_worktree(&cwd, self.launch.path_env.as_deref());
     }
 
     /// The account's delegation totals when the hub keeps them, else this machine's own.
@@ -8340,7 +8385,13 @@ impl Machine {
     fn start_delegate(&self, tab: Option<String>, parent_task: Option<String>, tool: Option<String>, request: crate::delegate::Request) -> Result<String, String> {
         let caller = Self::require_caller(tab, parent_task)?;
         let request = self.profile_request(&caller, request)?;
-        let request = self.chain_request(&caller, request)?;
+        let mut request = self.chain_request(&caller, request)?;
+        let from_origin = caller.tab.as_deref().is_some_and(|tab| crate::delegate::Origin::of_key(tab).is_some());
+        if !from_origin && self.delegates.requested(&caller.key(), request.client_request_id.as_deref()).is_none() {
+            let caller_has_role = caller.task.is_some() || caller.tab.as_deref().is_some_and(|tab| self.tab(tab, |t| role_of(&t.env).is_some()).unwrap_or(false));
+            let heavy_as_asked = self.tastes().placement.is_heavy(&request);
+            crate::method::settle_isolation(&mut request, caller_has_role, heavy_as_asked);
+        }
         // A replayed request answers with the task it started, which is already linked.
         let link = match request.plan_step.clone() {
             Some(step) if self.delegates.requested(&caller.key(), request.client_request_id.as_deref()).is_none() => {
@@ -8633,7 +8684,24 @@ impl Machine {
                 return Err(short);
             }
         }
-        let isolated = request.isolation == Isolation::Worktree;
+        let mut isolated = request.isolation == Isolation::Worktree;
+        let branchable = workspace::run(&cwd, self.launch.path_env.as_deref(), "git", &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+        if isolated && !request.isolation_asked && origin.is_none() && !branchable {
+            isolated = false;
+        }
+        let parent_has_role = matches!(parent, crate::delegate::Parent::Task(_))
+            || parent_tab.as_deref().is_some_and(|tab| self.tab(tab, |t| role_of(&t.env).is_some()).unwrap_or(false));
+        let parent_task_id = match &parent {
+            crate::delegate::Parent::Task(id) => Some(id.clone()),
+            crate::delegate::Parent::Tab(tab) => self.tab(tab, |t| t.task.clone()).ok().flatten(),
+        };
+        let same_room = client_request_id.as_deref().and_then(crate::room::seat_of).map(|(id, _)| id.to_owned());
+        let is_shared_editor = !isolated && access != crate::delegate::Access::ReadOnly && origin.is_none();
+        if is_shared_editor && parent_has_role && branchable && self.delegates.requested(&caller_key, client_request_id.as_deref()).is_none() {
+            if let Some(other) = self.delegates.working_shared_editor_in(&cwd, None, parent_task_id.as_deref(), same_room.as_deref()) {
+                return Err(format!("{other} is already editing {} without a worktree. Pass isolation \"worktree\" so this worker gets its own checkout, or wait for {other} to end. Nothing started.", cwd.display()));
+            }
+        }
         let task = match self.delegates.claim(NewTask {
             parent,
             tool,
@@ -8654,6 +8722,9 @@ impl Machine {
             Claim::Full(working) => return Err(workers_full(working)),
             Claim::Fresh(task) => *task,
         };
+        if is_shared_editor {
+            self.delegates.mark_shared_editor(&task.id);
+        }
         if let Some(placed) = placed {
             self.delegates.set_placement(&task.id, placed);
         }
@@ -8724,6 +8795,7 @@ impl Machine {
                 sock: &self.launch.sock,
                 task_id: &task.id,
                 reminders: self.launch.reminders,
+                plugin_dir: Some(&self.launch.plugin_dir),
             },
         )]
         .concat();
@@ -21449,7 +21521,7 @@ Review each worker's diff before you accept its work.";
         assert_eq!(tool(&chat, r#""name":"taste_set","scope":"captains","patch":{"parallel":2,"review_diffs":false,"second_opinion":true}"#), Err(both.into()));
         assert_eq!(tool(&chat, r#""name":"taste_reset","scope":"captains","field":"review_diffs""#), Err(one.into()));
         assert_eq!(tool(&chat, r#""name":"taste_reset","scope":"project:github.com/acme/site","field":"second_opinion""#), Err(other.into()));
-        for (name, value) in [("escalate_breaking_change", "false"), ("escalate_process_failure", "false"), ("escalate_over_lines", "750"), ("escalate_areas", r#"["Billing"]"#), ("manage_only", "true"), ("claude_memory", "false"), ("worker_claude_memory", "false")] {
+        for (name, value) in [("escalate_breaking_change", "false"), ("escalate_process_failure", "false"), ("escalate_over_lines", "750"), ("escalate_areas", r#"["Billing"]"#), ("manage_only", "true"), ("claude_memory", "false"), ("worker_claude_memory", "false"), ("cleanup_worktrees", "false")] {
             let refused = Err(format!("{name} is changed only by the user, on the Way of working page; nothing changed"));
             for scope in ["captains", "project:github.com/acme/site"] {
                 assert_eq!(tool(&chat, &format!(r#""name":"taste_set","scope":"{scope}","patch":{{"{name}":{value}}}"#)), refused, "{name} alone on {scope}");
@@ -27227,6 +27299,120 @@ Review each worker's diff before you accept its work.";
             started["placement"],
             json!({ "machine": "m-book", "machineName": "MacBook", "by": "here", "reason": "light work stays on the machine that asked; pass heavy: true or target.machine \"auto\" to place it" })
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captains_writer_gets_its_own_worktree_where_git_can_branch_and_never_shares_one_with_another_writer() {
+        let (m, dir, captain) = limited_captain("isolation-default", TastePatch::default());
+        let app = dir.join("app");
+        let cwd_of = |reply: &Value| m.delegates.get(reply["taskId"].as_str().unwrap()).unwrap().cwd;
+        let first = delegate_task(&m, &captain, work(None, None));
+        let second = delegate_task(&m, &captain, work(None, None));
+        assert_eq!((cwd_of(&first), cwd_of(&second)), (app.clone(), app.clone()), "a folder git cannot branch keeps its writers, as before");
+        for args in [&["init", "-q"][..], &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]] {
+            git(&app, args);
+        }
+        let own = delegate_task(&m, &captain, work(None, None));
+        let worktree = cwd_of(&own);
+        assert!(worktree.starts_with(app.join(".claude/worktrees")), "{}", worktree.display());
+        assert_eq!(started(&dir.join("claude"), own["tabId"].as_str().unwrap())[0], worktree.display().to_string(), "the worker runs in its worktree");
+        let helper = delegate_task(&m, own["tabId"].as_str().unwrap(), with(work(None, None), json!({ "isolation": "shared" })));
+        assert_eq!(cwd_of(&helper), worktree, "a worker in its own worktree may start a shared helper there");
+        let reader = delegate_task(&m, &captain, with(work(None, None), json!({ "interactionMode": "plan" })));
+        assert_eq!(cwd_of(&reader), app, "a read-only worker reads the Captain's folder");
+
+        let before = m.delegates.records().len();
+        let shared = crate::delegate::parse_request(&with(work(None, None), json!({ "isolation": "shared" }))).unwrap();
+        let refused = m.start_delegate(Some(captain.clone()), None, None, shared).unwrap_err();
+        let first = first["taskId"].as_str().unwrap();
+        assert_eq!(refused, format!("{first} is already editing {} without a worktree. Pass isolation \"worktree\" so this worker gets its own checkout, or wait for {first} to end. Nothing started.", app.display()));
+        assert_eq!(m.delegates.records().len(), before, "the refused worker left no task");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completing_a_task_or_closing_a_plan_cleans_up_its_worktree_and_builds_unless_disabled() {
+        let (m, dir, captain) = limited_captain("cleanup-worktree", TastePatch::default());
+        let app = dir.join("app");
+        for args in [&["init", "-q"][..], &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]] {
+            git(&app, args);
+        }
+        let finish = |reply: &Value| {
+            let id = reply["taskId"].as_str().unwrap().to_owned();
+            let tab = reply["tabId"].as_str().unwrap().to_owned();
+            let cwd = m.delegates.get(&id).unwrap().cwd;
+            std::fs::create_dir_all(cwd.join("target/debug")).unwrap();
+            std::fs::write(cwd.join("target/debug/bin"), "x").unwrap();
+            std::fs::create_dir_all(cwd.join("node_modules/pkg")).unwrap();
+            std::fs::write(cwd.join("node_modules/pkg/a.js"), "x").unwrap();
+            m.record_event(AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(tab), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: Some("Done.".into()) });
+            (id, cwd)
+        };
+
+        // 1. Accepting a task cleans up its worktree and build folders by default.
+        let (task_a, wt_a) = finish(&delegate_task(&m, &captain, work(None, None)));
+        assert!(wt_a.exists() && wt_a.join("target/debug/bin").exists());
+        m.task_review(Some(captain.clone()), None, &task_a, "accepted", None).unwrap();
+        assert!(!wt_a.exists(), "accepted task's worktree and builds are deleted");
+
+        // 2. Closing a plan cleans up linked tasks' worktrees by default.
+        let (task_b, wt_b) = finish(&delegate_task(&m, &captain, work(None, None)));
+        m.tab(&captain, |t| t.claude_session = Some("cap-session".into())).unwrap();
+        let set_plan = ProjectTool::PlanSet(crate::plan::SetCall {
+            plan: None,
+            new: true,
+            title: Some("Ship".into()),
+            lists: vec![crate::plan::ListInput {
+                id: None,
+                name: "Work".into(),
+                steps: vec![crate::plan::StepInput { id: None, name: "Build".into(), what: Some("Build it".into()) }],
+            }],
+        });
+        m.project_tool(&captain, set_plan).unwrap();
+        let (plan_id, step_id) = {
+            let plans = m.plans.lock().unwrap();
+            let cp = plans.get("cap-session").unwrap();
+            (cp.plans[0].id.clone(), cp.plans[0].lists[0].steps[0].id.clone())
+        };
+        let facts = m.plan_facts();
+        m.plans.lock().unwrap().write("cap-session", |cp| crate::plan::link(cp, &step_id, &task_b, "Build", &facts, unix_millis())).unwrap();
+        assert!(wt_b.exists());
+        m.project_tool(&captain, ProjectTool::PlanClose(crate::plan::CloseCall { plan: plan_id, reason: "done".into(), dropped: false })).unwrap();
+        assert!(!wt_b.exists(), "plan_close removes linked worktrees and builds");
+
+        // 3. Turning cleanup_worktrees off in Way of working keeps the worktree and builds.
+        m.set_local_taste(&taste::TasteScope::Captains, TastePatch { cleanup_worktrees: Some(false), ..TastePatch::default() }).unwrap();
+        let (task_c, wt_c) = finish(&delegate_task(&m, &captain, work(None, None)));
+        m.task_review(Some(captain.clone()), None, &task_c, "accepted", None).unwrap();
+        assert!(wt_c.exists() && wt_c.join("target/debug/bin").exists(), "cleanup_worktrees=false keeps worktree and builds");
+
+        // 4. An active worker still running in the same worktree prevents cleanup even when on.
+        m.set_local_taste(&taste::TasteScope::Captains, TastePatch { cleanup_worktrees: Some(true), ..TastePatch::default() }).unwrap();
+        let (task_d, wt_d) = finish(&delegate_task(&m, &captain, work(None, None)));
+        let active = crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(captain.clone()),
+            tool: None,
+            title: "Still running".into(),
+            account: "claude".into(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: wt_d.clone(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{captain}"),
+            client_request_id: None,
+            role: None,
+        };
+        assert!(matches!(m.delegates.claim(active, None), crate::delegate::Claim::Fresh(_)));
+        m.task_review(Some(captain.clone()), None, &task_d, "accepted", None).unwrap();
+        assert!(wt_d.exists(), "active worker in the same worktree blocks cleanup");
+
+        m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
 
