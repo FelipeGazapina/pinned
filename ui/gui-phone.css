@@ -29,21 +29,28 @@ body:is([data-phone-screen="thread"], [data-phone-screen="orchestrator"]) #expan
   background-size: 100% env(safe-area-inset-bottom), 256px 256px; background-position: bottom, 0 0; background-repeat: no-repeat, repeat; }
 
 /* One screen at a time. The thread underneath only turns invisible, so it keeps its scroll. */
-body[data-phone-screen="threads"] #sidebar { grid-column: 1 / -1; grid-row: 1 / -1; z-index: 3; visibility: visible; border-right: 0; background: var(--g-bg);
+body:is([data-phone-screen="threads"], [data-phone-screen="team"][data-sidebar="open"]) #sidebar { grid-column: 1 / -1; grid-row: 1 / -1; z-index: 3; visibility: visible; border-right: 0; background: var(--g-bg);
   font-size: 16px; line-height: 1.35; color: var(--g-fg); }
-body[data-phone-screen="threads"] :is(#chat, #page-view, #panel) { visibility: hidden; }
-body[data-phone-screen]:not([data-phone-screen="threads"]) #sidebar { visibility: hidden; }
-body:is([data-phone-screen="needs-you"], [data-phone-screen="more"]) #panel { visibility: hidden; }
+body:is([data-phone-screen="threads"], [data-phone-screen="team"][data-sidebar="open"]) :is(#chat, #page-view, #panel) { visibility: hidden; }
+body[data-phone-screen]:not([data-phone-screen="threads"]):not([data-phone-screen="team"][data-sidebar="open"]) #sidebar { visibility: hidden; }
+body:is([data-phone-screen="needs-you"], [data-phone-screen="more"], [data-phone-screen="calls"], [data-phone-screen="board"], [data-phone-screen="team"]) #panel { visibility: hidden; }
 
 /* An undo or a notice stays in sight off the Threads screen: over the tab bar, or under a thread's header. */
-body[data-phone-screen]:not([data-phone-screen="threads"]) #side-notice:not([hidden]) { visibility: visible; position: fixed; left: 12px; right: 12px; bottom: calc(var(--phone-tabs-h) + 8px);
+body[data-phone-screen]:not([data-phone-screen="threads"]):not([data-phone-screen="team"][data-sidebar="open"]) #side-notice:not([hidden]) { visibility: visible; position: fixed; left: 12px; right: 12px; bottom: calc(var(--phone-tabs-h) + 8px);
   z-index: 80; margin: 0; padding: 12px 14px; border-radius: 12px; background: var(--g-raised); color: var(--g-fg); font-size: 14px; box-shadow: 0 12px 28px -12px var(--g-shadow); }
 body[data-phone-screen]:not([data-phone-tabs]) #side-notice:not([hidden]) { top: calc(env(safe-area-inset-top) + 60px); bottom: auto; }
 
-/* Threads: the large title with Search and New thread, the project chips, then the list. */
-body[data-phone-screen="threads"] #sidebar :is(.brand, #side-nav, .threads-head, footer, #sidebar-resize) { display: none; }
+/* Threads: the large title with Workspace switch, Search and New thread, the project chips, then the list. */
+body:is([data-phone-screen="threads"], [data-phone-screen="team"][data-sidebar="open"]) #sidebar :is(.brand, #side-nav, .threads-head, footer, #sidebar-resize) { display: none; }
+body[data-phone-screen="team"][data-sidebar="open"] #phone-head { display: none; }
 body[data-phone-screen="threads"] #phone-head { display: flex; flex: none; align-items: center; gap: 8px; padding: calc(var(--phone-top) + 4px) 16px 10px; }
 #phone-head h1 { flex: 1; min-width: 0; margin: 0; font-size: 28px; font-weight: 700; line-height: 1.35; letter-spacing: -0.01em; }
+#phone-head .phone-space { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 34px; max-width: 128px; padding: 0 10px; border: 1px solid rgb(var(--g-ink-rgb) / 0.12); border-radius: 17px;
+  background: rgb(var(--g-ink-rgb) / 0.05); color: var(--g-fg); font-size: 13px; font-weight: 500; }
+#phone-head .phone-space[hidden] { display: none; }
+#phone-head .phone-space .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#phone-head .phone-space .chev { flex: none; width: 14px; height: 14px; color: var(--phone-dim); }
+#phone-head .phone-space:active { background: rgb(var(--g-ink-rgb) / 0.12); }
 #phone-head .phone-round { display: flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; border-radius: 22px;
   background: rgb(var(--g-ink-rgb) / 0.07); color: var(--g-fg); }
 #phone-head .phone-round.new { background: var(--g-primary); color: var(--g-on-primary); }
@@ -116,12 +123,18 @@ body[data-phone-screen="threads"] #thread-list .thread-row.swiping { z-index: 1;
 .swipe-under.armed { opacity: 1; }
 .swipe-under .i { width: 18px; height: 18px; }
 
-/* Pages under the tab bar: the boards' status bar on top and no sidebar toggle; a page opened from
-   More has a way back to it. */
+/* Pages under the tab bar: the boards' status bar on top and no sidebar toggle; subpages show Back. */
 body[data-phone-screen] #page-view .page-head .side-toggle { display: none; }
-body[data-phone-screen="more"]:not([data-page="more"]) #page-view .page-head .page-back { display: grid; }
+body[data-phone-screen="more"]:not([data-page="more"]) #page-view .page-head .page-back,
+body[data-phone-screen="calls"][data-page="team-run"] #page-view .page-head .page-back,
+body[data-phone-screen="team"]:is([data-page="team-bot"], [data-page="team-bot-new"], [data-page="team-group"], [data-page="team-invites"]) #page-view .page-head .page-back { display: grid; }
 body:is([data-phone-screen="needs-you"], [data-phone-screen="more"][data-page="more"]) #page-view .page-head { flex-wrap: nowrap; height: var(--phone-top); min-height: 0; padding: 0; border: 0; }
+body:is([data-phone-screen="calls"][data-page="team-calls"], [data-phone-screen="board"][data-page="team-board"]) #page-view .page-head { padding-top: calc(var(--phone-top) + 4px); height: auto; }
 body[data-phone-screen="more"][data-page="more"] #page-view .page-head h1 { display: none; }
+
+/* Workspace switcher bottom sheet on mobile */
+.sheet-panel.phone-where-sheet { --sheet-pad-x: 12px; --sheet-gap: 10px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+.sheet-panel.phone-where-sheet .more-list { border-radius: 14px; }
 
 /* More: the usage card, then the work and setup lists. */
 .more-wrap { max-width: 390px; margin: 0 auto; padding: 0 0 24px; color: var(--g-fg); font-size: 16px; line-height: 1.4; }
