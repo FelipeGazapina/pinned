@@ -274,11 +274,11 @@ test("the web UI on Linux keeps dictation enabled for the browser's engine", () 
   assert.equal(button.title, "Dictate with your voice");
 });
 
-/** The whole module against a textarea stand-in: results arrive through onDictationResult and
- * typing fires the prompt's real input listener. */
+/** The whole module against a textarea stand-in: results arrive through onDictationResult, and the
+ * user acts through the prompt's real listeners, one key at a time. */
 function loadComposer(initial = "") {
   const src = readFileSync(new URL("./gui-dictation.js", import.meta.url), "utf8");
-  const listeners = { beforeinput: [], input: [] };
+  const listeners = {};
   const prompt = {
     text: initial,
     selectionStart: initial.length,
@@ -297,9 +297,12 @@ function loadComposer(initial = "") {
       this.selectionEnd = end;
     },
     addEventListener(type, listener) {
-      listeners[type]?.push(listener);
+      (listeners[type] ??= []).push(listener);
     },
     focus() {},
+  };
+  const fire = (type, event = {}) => {
+    for (const listener of listeners[type] ?? []) listener(event);
   };
   const context = {
     navigator: { language: "en-US" },
@@ -318,26 +321,48 @@ function loadComposer(initial = "") {
   vm.createContext(context);
   vm.runInContext(`${src}\ndictationState.want = true; dictationState.locale = "en-US";`, context);
   const heard = (text, final = false) => context.onDictationResult(text, final);
-  /** Puts the caret at `at` (the end by default) and types `text` there, as a keyboard would. */
-  const type = (text, at = prompt.value.length) => {
-    prompt.setSelectionRange(at, at);
-    for (const listener of listeners.beforeinput) listener({});
-    const value = prompt.value;
-    prompt.value = value.slice(0, at) + text + value.slice(at);
-    prompt.setSelectionRange(at + text.length, at + text.length);
-    for (const listener of listeners.input) listener({});
+  /** A click that puts the caret at `start`, or selects up to `end`. */
+  const click = (start, end = start) => {
+    fire("pointerdown");
+    prompt.setSelectionRange(start, end);
   };
-  return { prompt, heard, type };
+  /** The caret moved with the arrow keys to `at`. */
+  const arrow = (at) => {
+    fire("keydown", { key: at < prompt.selectionStart ? "ArrowLeft" : "ArrowRight" });
+    prompt.setSelectionRange(at, at);
+  };
+  /** One edit as the textarea makes it: the selection, or `[start, end]` when nothing is selected,
+   * becomes `text`, and the caret lands after it. */
+  const edit = (text, start, end) => {
+    fire("beforeinput");
+    const value = prompt.value;
+    prompt.value = value.slice(0, start) + text + value.slice(end);
+    prompt.setSelectionRange(start + text.length, start + text.length);
+    fire("input");
+  };
+  /** Types `text` at the caret, one key at a time, the first key replacing any selection. */
+  const type = (text) => {
+    for (const key of text) edit(key, prompt.selectionStart, prompt.selectionEnd);
+  };
+  /** Backspace: deletes the selection, or the character before the caret. */
+  const backspace = () => {
+    const { selectionStart: start, selectionEnd: end } = prompt;
+    edit("", start === end ? start - 1 : start, end);
+  };
+  const caret = () => [prompt.selectionStart, prompt.selectionEnd];
+  return { prompt, heard, click, arrow, type, backspace, caret };
 }
 
 test("typing after the provisional phrase keeps the typed text and the final phrase replaces the provisional one", () => {
-  const { prompt, heard, type } = loadComposer();
+  const { prompt, heard, type, caret } = loadComposer();
   heard("hello wor");
   type(" and more");
   assert.equal(prompt.value, "hello wor and more");
   heard("hello world", true);
   assert.equal(prompt.value, "hello world and more");
-  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [20, 20]);
+  assert.deepEqual(caret(), [20, 20]);
+  heard("next", true);
+  assert.equal(prompt.value, "hello world and more next");
 });
 
 test("typing after the provisional phrase lets the growing interim results keep replacing it", () => {
@@ -354,39 +379,42 @@ test("typing after the provisional phrase lets the growing interim results keep 
 });
 
 test("typing before the provisional phrase stays where it was typed while the phrase grows", () => {
-  const { prompt, heard, type } = loadComposer("note:");
+  const { prompt, heard, click, type, caret } = loadComposer("note:");
   heard("please check");
   assert.equal(prompt.value, "note: please check");
-  type("A ", 0);
+  click(0);
+  type("A ");
   heard("please check the logs");
   assert.equal(prompt.value, "A note: please check the logs");
-  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [2, 2]);
+  assert.deepEqual(caret(), [2, 2]);
   heard("please check the logs now", true);
   assert.equal(prompt.value, "A note: please check the logs now");
-  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [2, 2]);
+  assert.deepEqual(caret(), [2, 2]);
 });
 
-test("typing inside the provisional phrase keeps the edit and writes only the words not yet shown", () => {
-  const { prompt, heard, type } = loadComposer();
+test("typing inside the provisional phrase keeps the edit, and the rest of the phrase and the next one follow it", () => {
+  const { prompt, heard, click, type } = loadComposer();
   heard("hello wor");
-  type(",", 5);
+  click(5);
+  type(",");
   assert.equal(prompt.value, "hello, wor");
   heard("hello world how");
   assert.equal(prompt.value, "hello, world how");
   heard("hello world how are you", true);
   assert.equal(prompt.value, "hello, world how are you");
   heard("next");
-  assert.equal(prompt.value, "hello, next world how are you");
+  assert.equal(prompt.value, "hello, world how are you next");
 });
 
-test("after an edit inside the phrase, a reworded transcript adds only the words past the kept ones", () => {
-  const { prompt, heard, type } = loadComposer();
+test("after an edit inside the phrase, a reworded transcript still replaces the words the user did not touch", () => {
+  const { prompt, heard, click, type } = loadComposer();
   heard("hello wor");
-  type(",", 5);
+  click(5);
+  type(",");
   heard("yellow world how");
-  assert.equal(prompt.value, "hello, wor how");
+  assert.equal(prompt.value, "hello, world how");
   heard("yellow world how are you", true);
-  assert.equal(prompt.value, "hello, wor how are you");
+  assert.equal(prompt.value, "hello, world how are you");
 });
 
 test("text the code put in the prompt drops the live phrase, so the next result lands at the caret", () => {
@@ -396,4 +424,184 @@ test("text the code put in the prompt drops the live phrase, so the next result 
   type(" here");
   heard("hello world");
   assert.equal(prompt.value, "a draft here hello world");
+});
+
+test("selecting a dictated word and retyping it key by key keeps the typed word whole", () => {
+  const { prompt, heard, click, type, caret } = loadComposer();
+  heard("hello wor");
+  click(6, 9);
+  type("wo");
+  heard("hello world how");
+  assert.equal(prompt.value, "hello wo how");
+  assert.deepEqual(caret(), [8, 8]);
+  type("rld");
+  heard("hello world how are you", true);
+  assert.equal(prompt.value, "hello world how are you");
+});
+
+test("deleting the provisional phrase writes no fragment of it back", () => {
+  const { prompt, heard, click, backspace } = loadComposer();
+  heard("hello wor");
+  click(0, 9);
+  backspace();
+  assert.equal(prompt.value, "");
+  heard("hello world");
+  assert.equal(prompt.value, "");
+  heard("hello world how are you", true);
+  assert.equal(prompt.value, "how are you");
+});
+
+test("backspacing into the provisional phrase writes no fragment of the word it cut", () => {
+  const { prompt, heard, backspace } = loadComposer();
+  heard("hello wor");
+  backspace();
+  backspace();
+  backspace();
+  assert.equal(prompt.value, "hello ");
+  heard("hello world");
+  assert.equal(prompt.value, "hello ");
+  heard("hello world how", true);
+  assert.equal(prompt.value, "hello how");
+});
+
+test("a sentence the engine ends after the user's edit stays spaced from it", () => {
+  const { prompt, heard, click, type } = loadComposer();
+  heard("hello world");
+  click(5);
+  type(",");
+  heard("hello world. How are you", true);
+  assert.equal(prompt.value, "hello, world. How are you");
+});
+
+test("a comma the engine adds after the words the user edited keeps the next word spaced", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello");
+  type("!");
+  heard("hello, how are you", true);
+  assert.equal(prompt.value, "hello! how are you");
+});
+
+test("a leftover word that alone sounds like silence is still written", () => {
+  const { prompt, heard, click, type } = loadComposer();
+  heard("hello there");
+  click(5);
+  type(",");
+  heard("hello there thanks", true);
+  assert.equal(prompt.value, "hello, there thanks");
+  const other = loadComposer();
+  other.heard("see");
+  other.type(",");
+  other.heard("see you", true);
+  assert.equal(other.prompt.value, "see, you");
+});
+
+test("typing right after a phrase dictated mid-text keeps the user's text and the words after it whole", () => {
+  const { prompt, heard, click, type } = loadComposer("say bar");
+  click(4);
+  heard("hello wor");
+  assert.equal(prompt.value, "say hello wor bar");
+  type(",");
+  assert.equal(prompt.value, "say hello wor, bar");
+  heard("hello world how");
+  assert.equal(prompt.value, "say hello wor, how bar");
+  heard("hello world how are you", true);
+  assert.equal(prompt.value, "say hello wor, how are you bar");
+});
+
+test("typing a new word right after a phrase dictated mid-text lets the phrase keep growing before it", () => {
+  const { prompt, heard, click, type } = loadComposer("say bar");
+  click(4);
+  heard("hello wor");
+  type(" ok");
+  assert.equal(prompt.value, "say hello wor ok bar");
+  heard("hello world", true);
+  assert.equal(prompt.value, "say hello world ok bar");
+});
+
+test("editing inside a phrase dictated mid-text keeps the text after it whole", () => {
+  const { prompt, heard, click, type } = loadComposer("say bar");
+  click(4);
+  heard("hello wor");
+  click(9);
+  type(",");
+  assert.equal(prompt.value, "say hello, wor bar");
+  heard("hello world how", true);
+  assert.equal(prompt.value, "say hello, world how bar");
+});
+
+test("deleting from inside the provisional phrase into the text after it writes only the new words", () => {
+  const { prompt, heard, click, backspace } = loadComposer("say bar");
+  click(4);
+  heard("hello wor");
+  click(10, 17);
+  backspace();
+  assert.equal(prompt.value, "say hello ");
+  heard("hello world how", true);
+  assert.equal(prompt.value, "say hello how");
+});
+
+test("deleting from before the provisional phrase into it leaves the words after the deletion live", () => {
+  const { prompt, heard, click, backspace } = loadComposer("say ");
+  heard("hello big wor");
+  click(2, 8);
+  backspace();
+  assert.equal(prompt.value, "sao big wor");
+  heard("hello big world", true);
+  assert.equal(prompt.value, "sao big world");
+});
+
+test("typing where the next phrase starts never splits the typed word", () => {
+  const { prompt, heard, type, caret } = loadComposer();
+  heard("hello", true);
+  type(" wor");
+  heard("next");
+  assert.equal(prompt.value, "hello wor next");
+  assert.deepEqual(caret(), [9, 9]);
+  type("ld");
+  heard("next one", true);
+  assert.equal(prompt.value, "hello world next one");
+});
+
+test("a click elsewhere and typing there sends the next phrase after the typed text", () => {
+  const { prompt, heard, click, type, caret } = loadComposer();
+  heard("hello world", true);
+  click(0);
+  type("so ");
+  assert.equal(prompt.value, "so hello world");
+  heard("next", true);
+  assert.equal(prompt.value, "so next hello world");
+  heard("again", true);
+  assert.equal(prompt.value, "so next again hello world");
+  assert.deepEqual(caret(), [13, 13]);
+});
+
+test("a click sends the next phrase to the caret", () => {
+  const { prompt, heard, click, caret } = loadComposer();
+  heard("hello world", true);
+  click(0);
+  heard("so", true);
+  assert.equal(prompt.value, "so hello world");
+  assert.deepEqual(caret(), [2, 2]);
+  heard("then");
+  assert.equal(prompt.value, "so then hello world");
+});
+
+test("an arrow key sends the next phrase to the caret, even one pressed while a phrase was provisional", () => {
+  const { prompt, heard, arrow } = loadComposer();
+  heard("hello wor");
+  arrow(0);
+  heard("hello world", true);
+  assert.equal(prompt.value, "hello world");
+  heard("so");
+  assert.equal(prompt.value, "so hello world");
+});
+
+test("a click inside the provisional phrase to fix it does not move where the next phrase goes", () => {
+  const { prompt, heard, click, type } = loadComposer();
+  heard("hello wor");
+  click(5);
+  type(",");
+  heard("hello world", true);
+  heard("next", true);
+  assert.equal(prompt.value, "hello, world next");
 });
