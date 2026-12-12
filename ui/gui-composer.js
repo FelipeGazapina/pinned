@@ -1715,11 +1715,10 @@ async function pickModel(tab, model, account) {
       .then(() => done(true), (e) => showComposerNote(String(e), true));
   };
   if (startsOver(tab, account)) {
-    const here = accountOf(tab.machine, tab.view.account);
-    const from = here?.provider === conversationProvider(tab) ? here : machines.get(tab.machine)?.accounts?.find((a) => a.provider === conversationProvider(tab));
+    const from = accountOf(tab.machine, tab.view.conversation_account ?? tab.view.account);
     const ok = await confirmAction(
       `Continue on ${esc(account.provider_name)}?`,
-      `${esc(account.provider_name)} can't resume a conversation of ${esc(from?.provider_name ?? "Claude Code")}. A new session starts there with ${esc(model.name)}. Its first prompt is the last 30,000 characters of this conversation, sent from ${companyOf(from)} to ${companyOf(account)}.`,
+      `${esc(account.provider_name)} can't resume a conversation of ${esc(from?.provider_name ?? "Claude Code")}. A new session starts there with ${esc(model.name)}. Its first prompt is what was said in this conversation, up to its last 30,000 characters, sent from ${companyOf(from)} to ${companyOf(account)}.`,
       "Continue there",
     );
     if (!ok) return focusInput();

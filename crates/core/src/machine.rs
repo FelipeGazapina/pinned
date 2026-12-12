@@ -1376,6 +1376,7 @@ impl Tab {
             conversation: Some(self.claude_session.clone().or_else(|| self.ended_session.clone()).or_else(|| self.left_session.clone()).or_else(|| self.child_session.clone())),
             holds_conversation: Some(self.conversation().is_some()),
             conversation_provider: self.conversation_on().map(|(_, on)| on.provider).filter(|provider| *provider != self.account.provider),
+            conversation_account: self.conversation_on().filter(|(_, on)| on.provider != self.account.provider).map(|(_, on)| on.id.clone()),
             interrupted: self.interrupted,
             cut_by_sleep: self.cut_by_sleep,
             stats: Some(self.tally.stats()).filter(|s| *s != ThreadStats::default()),
@@ -2740,7 +2741,7 @@ impl Machine {
     /// the conversation a move to another provider would carry, as the move itself finds it.
     fn shown(&self, mut view: TabView) -> TabView {
         if view.holds_conversation == Some(true) && !self.holds_kept_conversation(&view.id, Instant::now()) {
-            (view.holds_conversation, view.conversation_provider) = (Some(false), None);
+            (view.holds_conversation, view.conversation_provider, view.conversation_account) = (Some(false), None, None);
         }
         match self.questions.lock().unwrap().open_on(&view.id) {
             Some(open) => crate::questions::shown(view, open),
@@ -3310,10 +3311,18 @@ impl Machine {
         let reads_memory = self.tab(tab, |t| t.program == Program::Agent && t.account.provider == Provider::Claude && role_of(&t.env).is_some_and(|(role, _)| role != Role::Orchestrator))?;
         let tastes = (fresh.is_some() || orchestrates || reads_memory).then(|| self.tastes());
         let defaults = fresh.zip(tastes.as_ref()).map(|((account, cwd), tastes)| self.session_defaults(tastes, &account, &cwd));
+        // A start that names no conversation, after one on another provider failed before it named
+        // its own, tells the new session the conversation that move carried, as the move did.
+        let untold = |t: &Tab| t.launch.is_empty() && t.claude_session.is_none() && t.ended_session.is_none();
+        let carried = self.tab(tab, |t| t.carried.clone().filter(|(_, on)| untold(t) && on.provider != t.account.provider))?;
+        let retold = carried.and_then(|(carried, on)| Some((self.find_transcript(&on, &carried).and_then(|file| crate::antigravity::carried_over(&file, on.provider.spec().name))?, carried)));
         let mut dropped = None;
         let prepared = self.tab(tab, |t| {
             if idle(t) {
                 return None;
+            }
+            if let Some((said, _)) = retold.as_ref().filter(|(_, carried)| untold(t) && t.carried.as_ref().is_some_and(|(c, _)| c == carried)) {
+                t.launch = vec![said.clone()];
             }
             let slept = std::mem::take(&mut t.asleep);
             (t.starting, t.cleared) = (true, false);
@@ -4181,7 +4190,7 @@ impl Machine {
         }
         let dir = self.open_project(path.into());
         let account = self.account_for(None, &dir)?;
-        self.tab(tab, |t| (t.cwd, t.account, t.ended_session) = (dir.clone(), account, None))?;
+        self.tab(tab, |t| (t.cwd, t.account, t.ended_session, t.carried) = (dir.clone(), account, None, None))?;
         self.emit_tabs();
         Ok(dir.display().to_string())
     }
@@ -16517,6 +16526,72 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A thread on `work` that holds c1, moved to the Antigravity account `google`, where every session fails at once.
+    #[cfg(unix)]
+    fn failed_move_to_antigravity(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
+        let (m, dir, pinned) = antigravity_machine(name);
+        let script = std::fs::read_to_string(&pinned).unwrap().replace("exec sleep 30", "exit 1");
+        std::fs::write(&pinned, script).unwrap();
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        assert!(started(&pinned, &tab).contains(&carried("Claude Code", "Fix the form", "Fixed the form.")));
+        session_failed(&m, &tab);
+        (m, dir, pinned, tab)
+    }
+
+    #[cfg(unix)]
+    fn session_failed(m: &Machine, tab: &str) {
+        wait_for("the session to fail", || m.tab(tab, |t| t.session.is_none() && t.ended).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_after_a_session_on_another_provider_failed_before_naming_its_conversation_tells_the_one_it_carried_again() {
+        let (m, dir, pinned, tab) = failed_move_to_antigravity("switch-retry");
+        let told = carried("Claude Code", "Fix the form", "Fixed the form.");
+
+        // A message sent to the stopped thread starts it: the app asks the machine for a start and keeps the message for the session that comes up.
+        m.start_claude(&tab, 80, 24).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(!resumes(&args) && args.iter().filter(|a| **a == told).count() == 1, "Start tells it c1, once and as its only prompt: {args:?}");
+        session_failed(&m, &tab);
+        switch_model(&m, &tab, "gemini-3.8-flash", "google", false).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(args.contains(&told) && args.windows(2).any(|w| w == ["--model", "gemini-3.8-flash"]), "so does another model on the same account: {args:?}");
+        session_failed(&m, &tab);
+        m.restart_claude(&tab, 80, 24).unwrap();
+        assert!(started(&pinned, &tab).contains(&told), "and a restart");
+        session_failed(&m, &tab);
+
+        assert_eq!(m.tab(&tab, |t| (t.carried.clone().map(|(c, _)| c), t.left_session.clone())).unwrap(), (Some("c1".into()), Some("c1".into())));
+        switch_model(&m, &tab, "claude-opus-5-5", "work", false).unwrap();
+        let args = started(&dir.join("claude"), &tab);
+        assert!(args.windows(2).any(|w| w == ["--resume", "c1"]), "the move back still resumes c1: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_thread_moved_to_another_folder_leaves_the_conversation_a_failed_move_to_another_provider_carried() {
+        let (m, dir, pinned, tab) = failed_move_to_antigravity("switch-folder");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = m.open_project(other).display().to_string();
+        m.call(Call::SetProjectAccount { path: other.clone(), account: Some("google".into()) }).unwrap();
+        m.set_folder(&tab, &other).unwrap();
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.holds_conversation, view.conversation_provider, view.conversation_account), (Some(false), None, None));
+
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!started(&pinned, &tab).iter().any(|a| a.starts_with("This conversation goes on")), "the new folder's session is told nothing");
+        session_failed(&m, &tab);
+        switch_model(&m, &tab, "claude-opus-5-5", "work", false).unwrap();
+        let args = started(&dir.join("claude"), &tab);
+        assert!(!resumes(&args), "Claude Code resumes no conversation of the old folder: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn the_conversation_a_move_carried_is_left_once_the_new_session_names_its_own() {
@@ -16525,7 +16600,8 @@ pub(crate) mod tests {
         hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1", "Fix the form", "Fixed the form.");
         switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
         started(&pinned, &tab);
-        assert_eq!(m.view(&tab).unwrap().conversation_provider, Some(Provider::Claude), "until a hook names the new one");
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.conversation_provider, view.conversation_account.as_deref()), (Some(Provider::Claude), Some("work")), "until a hook names the new one");
         m.record_session(&tab, "g1".into(), None);
         let view = m.view(&tab).unwrap();
         assert_eq!((view.session.as_deref(), view.holds_conversation, view.conversation_provider), (Some("g1"), Some(true), None));

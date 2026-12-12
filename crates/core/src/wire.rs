@@ -143,6 +143,9 @@ pub struct TabView {
     /// it named its own. A move to an account of this provider resumes it, and asks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_provider: Option<Provider>,
+    /// The account whose home keeps that conversation, with `conversation_provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_account: Option<String>,
     /// A turn was running when pinned quit, so the tab has work left to continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -2292,6 +2295,7 @@ mod tests {
             conversation: Some(Some("s1".into())),
             holds_conversation: Some(true),
             conversation_provider: None,
+            conversation_account: None,
             interrupted: false,
             cut_by_sleep: None,
             stats: Some(ThreadStats { active_ms: Some(4_320_000), cost_usd: Some(3.42) }),

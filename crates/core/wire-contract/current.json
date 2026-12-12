@@ -33297,6 +33297,13 @@
                   }
                 ]
               },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -46546,6 +46553,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "interrupted": {
@@ -79234,6 +79248,13 @@
               }
             ]
           },
+          "conversation_account": {
+            "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -79944,6 +79965,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "conversation_account": {
+            "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "interrupted": {
@@ -85441,6 +85469,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "interrupted": {
@@ -91415,6 +91450,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "interrupted": {

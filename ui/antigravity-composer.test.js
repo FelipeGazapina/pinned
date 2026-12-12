@@ -21,6 +21,7 @@ const accounts = () => [
   { id: "claude", provider: "claude", auth: "login", name: "Claude Code", provider_name: "Claude Code", builtin: true, signed_in: true, models: [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5", menu: "Opus", efforts: ["low"] }, { slug: "claude-opus-4", name: "Claude Opus 4", efforts: ["low"], legacy: true }] },
   { id: "antigravity", provider: "antigravity", auth: "login", name: "Antigravity", provider_name: "Antigravity", builtin: true, signed_in: true, models: GEMINI },
   { id: "spare", provider: "antigravity", auth: "login", name: "Spare", provider_name: "Antigravity", builtin: false, signed_in: false, models: [] },
+  { id: "go", provider: "claude", auth: "opencode-go", name: "Go", provider_name: "Claude Code", builtin: false, signed_in: false, models: [] },
 ];
 
 /** The composer's model and effort controls on `view`'s thread. `sent` is what reaches its machine,
@@ -84,7 +85,7 @@ test("a Captain's pick of Antigravity asks first, then starts a new session ther
   await settled();
   assert.deepEqual(asked, [{
     title: "Continue on Antigravity?",
-    about: "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.1 Pro. Its first prompt is the last 30,000 characters of this conversation, sent from Anthropic to Google.",
+    about: "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.1 Pro. Its first prompt is what was said in this conversation, up to its last 30,000 characters, sent from Anthropic to Google.",
     verb: "Continue there",
   }]);
   assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
@@ -97,7 +98,7 @@ test("the pick back to Claude Code asks the same, and a pick the user declines s
   await back.settled();
   assert.deepEqual(back.asked[0], {
     title: "Continue on Claude Code?",
-    about: "Claude Code can't resume a conversation of Antigravity. A new session starts there with Claude Opus 5.5. Its first prompt is the last 30,000 characters of this conversation, sent from Google to Anthropic.",
+    about: "Claude Code can't resume a conversation of Antigravity. A new session starts there with Claude Opus 5.5. Its first prompt is what was said in this conversation, up to its last 30,000 characters, sent from Google to Anthropic.",
     verb: "Continue there",
   });
   assert.deepEqual(back.sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude", new_conversation: true }]);
@@ -152,6 +153,14 @@ test("a conversation whose session on another provider failed goes back to its o
   await settled();
   assert.deepEqual(asked, []);
   assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude" }]);
+});
+
+test("a conversation an OpenCode key keeps, whose session on Antigravity failed, names OpenCode when it is carried again", async () => {
+  const view = { account: "antigravity", running: false, conversation: "c1", holds_conversation: true, conversation_provider: "claude", conversation_account: "go" };
+  const { run, asked, settled } = thread(view);
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[1], accountOf("mac", "spare"))`);
+  await settled();
+  assert.equal(asked[0]?.about, "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.8 Flash. Its first prompt is what was said in this conversation, up to its last 30,000 characters, sent from OpenCode to Google.");
 });
 
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {

@@ -19830,6 +19830,7 @@ mod tests {
             conversation: Some(session.map(str::to_owned)),
             holds_conversation: Some(session.is_some()),
             conversation_provider: None,
+            conversation_account: None,
             interrupted: false,
             cut_by_sleep: None,
             stats: None,
