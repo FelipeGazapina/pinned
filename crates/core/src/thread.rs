@@ -737,6 +737,10 @@ enum Spoken {
 /// `<pasted_content>`, whose text is the user's.
 fn spoken(text: &str) -> Option<Spoken> {
     let text = text.trim();
+    // A conversation carried from another provider is the user's prompt whole, whatever tags it quotes.
+    if crate::antigravity::carried(text).is_some() {
+        return Some(Spoken::Prompt(text.to_owned()));
+    }
     if let Some(name) = tag(text, "command-name") {
         let args = tag(text, "command-args").unwrap_or_default();
         return Some(Spoken::Prompt(if args.is_empty() { name.to_owned() } else { format!("{name} {args}") }));

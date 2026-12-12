@@ -1667,14 +1667,20 @@ const modelOf = (tab) => {
   const name = modelName(tab);
   return modelsFor(tab).find((m) => m.name === name || m.slug === name || m.name === `Claude ${name}`) ?? null;
 };
-/** The signed-in accounts the model picker can run under: every one before the thread's first
- * prompt, and then those that can resume its conversation. */
+/** The signed-in accounts the model picker can run under: every one, where one of another provider
+ * starts a new session told the conversation (`startsOver`). The global Orchestrator keeps to its own,
+ * and so does a conversation on an older machine, which starts no new session for it. */
 function modelAccounts(tab) {
-  const targets = switchTargets(tab);
+  const targets = switchTargets(tab, tab.view.holds_conversation !== undefined);
   const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.id === tab.view.account || targets.includes(a));
   if (!accounts.length) return [{ id: DEFAULT_ACCOUNT, name: "Claude Code", auth: "login", provider: "claude", provider_name: "Claude Code", signed_in: true }];
   return accounts.sort((a, b) => Number(b.id === tab.view.account) - Number(a.id === tab.view.account));
 }
+/** Whether a pick of `account` leaves the thread's conversation: another provider can't resume it, so
+ * it starts a new session there that is told the conversation as text. */
+const startsOver = (tab, account) => holdsConversation(tab) && account.provider !== conversationProvider(tab);
+/** The company whose servers get what `account`'s sessions are told. */
+const companyOf = (account) => (account?.auth === "opencode-go" ? "OpenCode" : account?.provider === "antigravity" ? "Google" : "Anthropic");
 const providerLabel = (account) => {
   if (account.auth === "opencode-go") return "OpenCode Go";
   const provider = account.provider === "antigravity" ? "Antigravity" : "Claude";
@@ -1692,7 +1698,7 @@ function modelMenuOn(lines) {
 /** A model T3 Code lists is picked from claude's /model menu with "s", for this session alone,
  * since Enter there saves it as every session's default. The machine sets a model no such menu
  * names, or one from another account. */
-function pickModel(tab, model, account) {
+async function pickModel(tab, model, account) {
   if (!model || !account) return;
   composerMenu.hidden = true;
   const same = account.id === tab.view.account;
@@ -1702,13 +1708,24 @@ function pickModel(tab, model, account) {
     threadOf(tab).picked = account.auth === "opencode-go" ? model.name : model.name.replace(/^Claude /, "");
     if (tab === active) renderComposer(tab);
   };
-  if (!same || !model.menu) {
+  const setModel = (extra) => {
     refit(tab);
-    return whenIdle(tab, () =>
-      callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id })
-        .then(() => refreshTabs(tab.machine))
-        .then(() => done(true), (e) => showComposerNote(String(e), true)));
+    return callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id, ...extra })
+      .then(() => refreshTabs(tab.machine))
+      .then(() => done(true), (e) => showComposerNote(String(e), true));
+  };
+  if (startsOver(tab, account)) {
+    const from = accountOf(tab.machine, tab.view.conversation_account ?? tab.view.account);
+    const ok = await confirmAction(
+      `Continue on ${esc(account.provider_name)}?`,
+      `${esc(account.provider_name)} can't resume a conversation of ${esc(from?.provider_name ?? "Claude Code")}. A new session starts there with ${esc(model.name)}. Its first prompt is what was said in this conversation, up to its last 30,000 characters, sent from ${companyOf(from)} to ${companyOf(account)}.`,
+      "Continue there",
+    );
+    if (!ok) return focusInput();
+    // Sent now, not when the turn ends: the machine refuses it while the agent works, and the note says so.
+    return setModel({ new_conversation: true });
   }
+  if (!same || !model.menu) return whenIdle(tab, () => setModel({}));
   whenIdle(tab, async () =>
     done(await throughMenu(tab, "/model", modelMenuOn, async (menu) => {
       const option = menu.options.find((o) => o.head.split(/\s/)[0] === model.menu);

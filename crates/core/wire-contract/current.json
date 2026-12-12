@@ -361,6 +361,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -16887,6 +16891,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -33271,6 +33279,31 @@
                   "null"
                 ]
               },
+              "holds_conversation": {
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -33568,6 +33601,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -42655,16 +42698,6 @@
               "outcome"
             ]
           },
-          "Provider": {
-            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "cursor",
-              "antigravity"
-            ]
-          },
           "RunTarget": {
             "description": "Where the task ran, from its delegator's side.",
             "oneOf": [
@@ -46504,6 +46537,31 @@
                   "null"
                 ]
               },
+              "holds_conversation": {
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -46793,6 +46851,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -55617,16 +55685,6 @@
               "ended",
               "usage",
               "outcome"
-            ]
-          },
-          "Provider": {
-            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "cursor",
-              "antigravity"
             ]
           },
           "RunTarget": {
@@ -79172,6 +79230,31 @@
               "null"
             ]
           },
+          "holds_conversation": {
+            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "conversation_provider": {
+            "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Provider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conversation_account": {
+            "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -79469,6 +79552,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -79856,6 +79949,31 @@
               "null"
             ]
           },
+          "holds_conversation": {
+            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "conversation_provider": {
+            "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Provider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conversation_account": {
+            "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -80145,6 +80263,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -85325,6 +85453,31 @@
                   "null"
                 ]
               },
+              "holds_conversation": {
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -85622,6 +85775,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -91271,6 +91434,31 @@
                   "null"
                 ]
               },
+              "holds_conversation": {
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "conversation_account": {
+                "description": "The account whose home keeps that conversation, with `conversation_provider`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -91560,6 +91748,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -97088,6 +97286,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -103264,6 +103466,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "new_conversation": {
+                    "description": "The user confirmed that a move to an account of another provider, which can't resume\nthe conversation, leaves it for a new session there that is told it as text.",
+                    "type": "boolean"
                   }
                 },
                 "required": [

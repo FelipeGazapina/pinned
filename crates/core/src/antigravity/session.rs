@@ -13,7 +13,7 @@ use super::profile::{self, Profile};
 use super::prompt::{self, reminder, Prompt};
 use super::screen::{Line, Screen, DIM, ERROR};
 use super::tools::{self, Call, Outcome};
-use super::transcript::{Tokens, Transcript};
+use super::transcript::{self, Tokens, Transcript};
 use super::trust::Trust;
 use super::{tty, view};
 use crate::claude_models::CLAUDE_EFFORT;
@@ -1218,7 +1218,7 @@ impl Session {
         if !self.admitted() {
             return;
         }
-        let before = self.history.take().map(|said| format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}"));
+        let before = self.history.take().map(|said| transcript::goes_on(&said));
         let context: Vec<String> = std::mem::take(&mut self.context).into_iter().chain(said.context).chain(before).collect();
         self.send(prompt.blocks(&context), Sent::Turn);
         self.take_queued();

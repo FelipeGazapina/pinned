@@ -1,7 +1,7 @@
 //! What the user typed, as the transcript shows it and as `agy` is told it.
 
 use super::kit::Kit;
-use super::transcript::Picture;
+use super::transcript::{carried, Picture};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -20,6 +20,11 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn read(typed: String, kit: &Kit) -> Prompt {
+        // A conversation carried from another provider goes as text: the paths it quotes are no
+        // pictures the user sends, and the consent to carry it named none.
+        if carried(&typed).is_some() {
+            return Prompt { shown: typed.clone(), pictures: vec![], told: None, typed };
+        }
         if let Some((name, args)) = command(&typed) {
             let (args, pictures) = pictures(args);
             if let Some(told) = kit.expand(name, &args) {
@@ -121,6 +126,21 @@ mod tests {
         let prompt = Prompt::read(format!("/fix what {escaped} shows"), &kit);
         let picture = json!({ "type": "image", "mimeType": "image/png", "data": "aGk=" });
         assert_eq!(prompt.blocks(&[]), json!([{ "type": "text", "text": "Fix what [Image #1] shows." }, picture]), "also one a command is about");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_carried_from_another_provider_attaches_no_picture_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bank.png");
+        std::fs::write(&file, b"hi").unwrap();
+        let mut log = super::super::transcript::Transcript::open(dir.path(), Path::new("/w"), "s-1");
+        log.user(&format!("Read {}", file.display()), &[]);
+        let told = super::super::carried_over(log.file(), "Claude Code").unwrap();
+        let kit = Kit::read(&dir.path().join("home"), dir.path(), &Default::default(), &Default::default());
+        let prompt = Prompt::read(told.clone(), &kit);
+        assert_eq!(prompt.blocks(&[]), json!([{ "type": "text", "text": told }]));
+        assert!(told.contains(&format!("User: Read {}", file.display())));
     }
 
     #[test]
