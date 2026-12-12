@@ -4,8 +4,11 @@
  * or the mic is tapped again — never on a pause. While it runs:
  * - interim results show as provisional text at the caret,
  * - each final result confirms one phrase there and the caret moves past it,
- * - typing or editing confirms the provisional text on the spot, and a click
- *   or a typed edit moves where the next phrase goes.
+ * - typing before or after the provisional text moves it along and it keeps
+ *   growing; a word the user edits stays theirs, and the rest of the phrase
+ *   goes after it,
+ * - the next phrase goes after the last one, or after what the user typed
+ *   right there; a click or a caret key sends it to the caret instead.
  *
  * The transcript is cleaned with the same ideas as the speech-to-text app:
  * a developer glossary steers spelling (kubectl, useState, async/await…),
@@ -155,10 +158,11 @@ const DICTATION_HALLUCINATIONS = new Set([
 const dictationState = {
   want: false, // the session the user asked for; only send or the mic ends it
   engine: null, // 'native' | 'web' | null while starting
-  live: null, // the interim phrase on screen: { text, span: [from, to], value } while prompt.value === value
+  live: null, // while prompt.value === value: { value, next, moved, span, raw, frozen }, see writeDictation
+  editing: null, // `live` as a user edit began, for the input event that ends it
+  typed: false, // the user typed since dictation last wrote
   session: null, // the running session's final phrases: { raw: [], cleaned: [], startedAt }
   feedback: null, // the badge: { step: "rate" | "consent" | "saving" | "saved" | "failed", record, rating, thread, sent, error }
-  rendering: false, // our own prompt.value writes, not the user's typing
   rec: null, // web SpeechRecognition instance
   locale: null, // what the running engine listens in; cleanup follows it, not the button
   noted: false, // a dictation note is up and the next transcript clears it
@@ -208,14 +212,15 @@ function webMicBlockedMessage(errorName) {
 }
 
 /** Deterministic cleanup for one confirmed phrase, ported from the
- * speech-to-text app's basic_cleanup + glossary. Never translates. */
-function dictationCleanup(raw, locale = dictationLocale()) {
+ * speech-to-text app's basic_cleanup + glossary. Never translates. The silence filter only
+ * judges a whole phrase, never the `part` of one written after words the user edited. */
+function dictationCleanup(raw, locale = dictationLocale(), part = false) {
   let text = ` ${raw} `;
   // Filler sounds only ("um" is a real word in Portuguese, so it stays there).
   const fillers = locale.startsWith("pt") ? /\s+(a+h+n+|e+r+m+|h+m+|m+h*m+)[,.]?\s+/gi : /\s+(u+m+|u+h+|a+h+n*|e+r+m+|h+m+|m+h*m+)[,.]?\s+/gi;
   text = text.replace(fillers, " ");
   text = text.replace(/\s+/g, " ").trim().replace(/\s+([,.!?;:])/g, "$1").replace(/^[,.;:]\s*/, "");
-  if (DICTATION_HALLUCINATIONS.has(text.trim().replace(/[^\w\s.]/g, "").trim().toLowerCase().replace(/\s+/g, " ").replace(/[.]+$/, ""))) return "";
+  if (!part && DICTATION_HALLUCINATIONS.has(text.trim().replace(/[^\w\s.]/g, "").trim().toLowerCase().replace(/\s+/g, " ").replace(/[.]+$/, ""))) return "";
   // Spoken code shapes with explicit instruction words (safe: the instruction is dropped).
   text = dictationCodeShapes(text);
   // Glossary: whole-word fixes that keep the speaker's wording otherwise.
@@ -286,7 +291,7 @@ function renderDictationButton() {
     lang.setAttribute("aria-label", lang.title);
   }
   composer.dataset.dictating = dictationActive();
-  composer.dataset.provisional = !!(dictationActive() && liveDictation());
+  composer.dataset.provisional = !!(dictationActive() && liveDictation()?.span);
 }
 
 function dictationShow(note, error = false) {
@@ -305,22 +310,36 @@ function dictationClearNotice() {
   dictationShow("");
 }
 
-/** The interim phrase, while the prompt still holds what dictation last wrote. Any edit,
- * typed or not, freezes it where it is. */
+/** Where dictation stands, while the prompt still holds what it last wrote or what a user edit
+ * turned that into. A change made by code drops it, and the next phrase goes to the caret. */
 function liveDictation() {
   const live = dictationState.live;
   return live && live.value === prompt.value ? live : null;
 }
 
-/** Writes `text` over the live phrase, or at the caret when none shows. A final phrase
- * stays where it landed and the next one goes wherever the caret is then. */
-function writeDictation(text, final) {
-  const placed = placeDictation(prompt.value, liveDictation()?.span ?? null, [prompt.selectionStart, prompt.selectionEnd], text);
-  dictationState.rendering = true;
+function resetDictationLive() {
+  dictationState.live = null;
+  dictationState.typed = false;
+}
+
+/** Writes the transcript `raw` of the utterance on screen over its provisional words, or starts a
+ * new utterance at `next`, or at the caret after a click or arrow key. Words the user touched are
+ * theirs, so only the transcript's words past them are written. The caret follows the text unless
+ * the user put it elsewhere or is typing where the text goes. */
+function writeDictation(raw, final) {
+  const live = liveDictation();
+  const open = live?.span ? live : null;
+  const frozen = open?.frozen ?? 0;
+  const rest = raw.trim().split(/\s+/).filter(Boolean).slice(frozen).join(" ");
+  const text = final ? dictationCleanup(rest, dictationState.locale, frozen > 0) : rest;
+  const span = open ? open.span : live && !live.moved ? [live.next, live.next] : null;
+  const value = prompt.value;
+  const placed = placeDictation(value, span, [prompt.selectionStart, prompt.selectionEnd], text, dictationState.typed);
+  const next = !span || (live.next >= span[0] && live.next <= span[1]) ? placed.end : live.next + (live.next > span[1] ? placed.value.length - value.length : 0);
   prompt.value = placed.value;
   prompt.setSelectionRange(...placed.selection);
-  dictationState.rendering = false;
-  dictationState.live = final ? null : { text, span: placed.span, value: placed.value };
+  dictationState.typed = false;
+  dictationState.live = { value: placed.value, next, moved: !!open?.moved, span: final ? null : placed.span, raw: raw.trim(), frozen };
   autosize();
   revealPromptCaret();
   if (active) saveDraft(active, prompt.value);
@@ -332,12 +351,14 @@ function revealPromptCaret() {
   const { value, selectionStart: start, selectionEnd: end, scrollTop } = prompt;
   if (end >= value.length) return void (prompt.scrollTop = prompt.scrollHeight);
   // The text up to the caret, in a box too short to hold it, is as tall as the caret is low.
-  const height = prompt.style.height;
+  const { height, minHeight } = prompt.style;
   prompt.style.height = "0px";
+  prompt.style.minHeight = "0px";
   prompt.value = value.slice(0, end);
   const caretBottom = prompt.scrollHeight;
   prompt.value = value;
   prompt.style.height = height;
+  prompt.style.minHeight = minHeight;
   prompt.setSelectionRange(start, end);
   const line = parseFloat(getComputedStyle(prompt).lineHeight) || 20;
   prompt.scrollTop = Math.min(Math.max(scrollTop, caretBottom - prompt.clientHeight), Math.max(0, caretBottom - line));
@@ -345,15 +366,49 @@ function revealPromptCaret() {
 
 function dictationConfirmProvisional() {
   const live = liveDictation();
-  if (live) confirmDictation(live.text);
+  if (live?.span) confirmDictation(live.raw);
 }
 
 /** A phrase the recognizer finished: cleaned, written in place, and kept for the feedback badge. */
 function confirmDictation(raw) {
-  const cleaned = dictationCleanup(raw, dictationState.locale);
   dictationState.session?.raw.push(raw);
-  dictationState.session?.cleaned.push(cleaned);
-  writeDictation(cleaned, true);
+  dictationState.session?.cleaned.push(dictationCleanup(raw, dictationState.locale));
+  writeDictation(raw, true);
+}
+
+/** The one change that turned `old` into `value`, read around the caret it left: `old` from `at`
+ * to `end` became `inserted`. */
+function promptEdit(old, value, caret) {
+  const delta = value.length - old.length;
+  const limit = Math.max(0, Math.min(old.length, value.length, caret - Math.max(delta, 0)));
+  let at = 0;
+  while (at < limit && old[at] === value[at]) at++;
+  let same = 0;
+  while (same < Math.min(old.length, value.length) - at && old[old.length - 1 - same] === value[value.length - 1 - same]) same++;
+  return { at, end: old.length - same, inserted: value.slice(at, value.length - same), delta };
+}
+
+/** Dictation's state after the user turned the prompt from `live.value` into `value`, the caret
+ * at `caret`. `next`, where the next utterance starts, moves with typing at it. An edit before or
+ * after the provisional words moves them along. An edit that touches a word, or lands between
+ * two, makes that word and those before it the user's: the transcript's later results write only
+ * the words after them, so a word is never rewritten under the user or split. */
+function editedDictation(live, value, caret) {
+  const { at, end, inserted, delta } = promptEdit(live.value, value, caret);
+  const shift = (p) => (p < at ? p : p > end ? p + delta : at + inserted.length);
+  const edited = { ...live, value, next: shift(live.next) };
+  if (!live.span) return edited;
+  const [from, to] = live.span;
+  if (end <= from) return { ...edited, span: [from + delta, to + delta] };
+  const words = [...live.value.slice(from, to).matchAll(/\S+/g)].map((m) => [from + m.index, from + m.index + m[0].length]);
+  const touches = ([start, stop]) =>
+    at < end ? at <= stop && end >= start : (start < at && at < stop) || (at === stop && /^\S/.test(inserted)) || (at === start && /\S$/.test(inserted));
+  if (!words.some(touches) && at >= (words.at(-1)?.[1] ?? to)) return { ...edited, span: [from, Math.min(at, to)] };
+  const after = words.findIndex((word) => !touches(word) && word[0] >= end);
+  const kept = after < 0 ? words.length : after;
+  const start = Math.max(kept ? words[kept - 1][1] : from, end) + delta;
+  const stop = kept < words.length ? words.at(-1)[1] + delta : start;
+  return { ...edited, span: [start, stop], frozen: live.frozen + kept, moved: false };
 }
 
 function joinDictation(base, addition) {
@@ -363,19 +418,22 @@ function joinDictation(base, addition) {
   return `${base} ${addition}`;
 }
 
-/** Dictated `text` placed in `value` over `span` (the live phrase) or, without one, over the
- * selection, spaced against the characters on both sides. The caret follows the text unless
- * the user put it outside the live phrase. `span` comes back covering the text and any space
- * added around it, so the next interim result replaces exactly that. */
-function placeDictation(value, span, selection, text) {
+/** Dictated `text` placed in `value` over `span` (the provisional words, or an empty span where
+ * the next utterance starts) or, without one, over the selection, spaced against the characters
+ * on both sides. The caret follows the text unless the user put it outside the span, or `stay`
+ * says they are typing where an empty span starts. `span` comes back covering the text and any
+ * space added around it, so the next interim result replaces exactly that; `end` is where the
+ * text ends. */
+function placeDictation(value, span, selection, text, stay = false) {
   const [from, to] = span ?? selection;
   const before = joinDictation(value.slice(0, from), text);
   const after = value.slice(to);
   const glue = text && after && !/^[\s.,!?;:)\]}]/.test(after) && !/\s$/.test(text) ? " " : "";
   const next = before + glue + after;
-  const caret = before.length;
-  const follow = (at) => (!span || (at > from && at <= to) ? caret : at <= from ? at : at + next.length - value.length);
-  return { value: next, selection: selection.map(follow), span: [from, caret + glue.length] };
+  const end = before.length;
+  const inside = (at) => (at > from || (at === from && from === to && !stay)) && at <= to;
+  const follow = (at) => (!span || inside(at) ? end : at <= from ? at : at + next.length - value.length);
+  return { value: next, selection: selection.map(follow), span: [from, end + glue.length], end };
 }
 
 /** One transcript from either engine. Interim replaces the live phrase; final
@@ -387,7 +445,7 @@ function onDictationResult(text, isFinal) {
     dictationState.restarts = 0;
     confirmDictation(text);
   } else {
-    writeDictation(text.trim(), false);
+    writeDictation(text, false);
   }
 }
 
@@ -452,7 +510,7 @@ async function dictationAllowed() {
 async function startDictation() {
   if (dictationState.want || dictationUnavailable()) return;
   dictationState.want = true;
-  dictationState.live = null;
+  resetDictationLive();
   dictationState.session = { raw: [], cleaned: [], startedAt: Date.now() };
   dropDictationFeedback();
   if (composerNote.textContent === DICTATION_ALLOWED_NOTE) dictationShow("");
@@ -501,7 +559,7 @@ function stopDictation() {
   dictationState.session = null;
   dictationState.want = false;
   // Whatever is on screen is what the user keeps.
-  dictationState.live = null;
+  resetDictationLive();
   dictationClearNotice();
   if (dictationState.engine === "native" && TAURI) invoke("dictation_stop").catch(() => {});
   dropWebDictation();
@@ -693,7 +751,7 @@ function startWebDictation() {
 
 /** A new thread keeps the session: the mic stays on, the mirrors restart here. */
 function dictationRetarget() {
-  dictationState.live = null;
+  resetDictationLive();
   if (dictationState.feedback && dictationState.feedback.thread !== composer.dataset.tab) dropDictationFeedback();
 }
 
@@ -713,9 +771,23 @@ if (TAURI) listen("dictation://toggle", () => {
 });
 renderDictationButton();
 
-// Typing confirms the provisional text: what the user touches becomes final.
+// Only a user edit fires beforeinput, while the prompt still holds the text before it.
+prompt.addEventListener("beforeinput", () => {
+  dictationState.editing = liveDictation();
+});
 prompt.addEventListener("input", () => {
-  if (dictationState.rendering || !dictationState.want) return;
-  dictationState.live = null;
+  if (!dictationState.want) return;
+  const live = dictationState.editing;
+  dictationState.editing = null;
+  dictationState.typed = true;
+  dictationState.live = live && live === dictationState.live ? editedDictation(live, prompt.value, prompt.selectionEnd) : null;
   renderDictationButton();
+});
+// A click or a caret key sends the next utterance to the caret.
+const moveDictation = () => {
+  if (dictationState.live) dictationState.live.moved = true;
+};
+prompt.addEventListener("pointerdown", moveDictation);
+prompt.addEventListener("keydown", (e) => {
+  if (/^(Arrow|Home$|End$|Page)/.test(e.key)) moveDictation();
 });
