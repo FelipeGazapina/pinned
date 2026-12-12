@@ -651,7 +651,7 @@ impl Session {
             "reload-skills" => {
                 let told = self.kit.reload(&self.profile.home, &self.cwd).map(|skills| format!("The skills changed. {skills}"));
                 self.context.extend(told);
-                Arc::make_mut(&mut self.settings).read_freely(self.kit.skill_dirs());
+                Arc::make_mut(&mut self.settings).read_freely(self.kit.readable());
                 format!("Reloaded skills: {}", self.kit.skill_names())
             }
             _ if self.own.iter().any(|own| own == name) || self.kit.commands.iter().any(|f| f.command.name == name) => return Some(format!("/{name} {args}").trim_end().to_owned()),

@@ -12,7 +12,7 @@ const TASTE_ESCALATION = ["escalate_breaking_change", "escalate_process_failure"
 /** `manage_only` starts the Captain without the file-editing tools. `claude_memory` and `worker_claude_memory` turn Claude Code's
  * own memory (MEMORY.md) off for the scope's session and for its workers. Only the user sets these, and no profile does.
  * `default_model` is the model a new session starts on when it names none; no profile sets it. */
-const TASTE_FIELDS = [...TASTE_KNOBS, "skills", "context", ...TASTE_LIMITS, ...TASTE_ESCALATION, "manage_only", "claude_memory", "worker_claude_memory", "default_model", "auto_merge", "auto_merge_limits"];
+const TASTE_FIELDS = [...TASTE_KNOBS, "skills", "context", ...TASTE_LIMITS, ...TASTE_ESCALATION, "manage_only", "claude_memory", "worker_claude_memory", "cleanup_worktrees", "default_model", "auto_merge", "auto_merge_limits"];
 /** The base rule's fields a save clears with a reset, since a null in a patch means "not set". */
 const TASTE_CAPTAINS_CLEARED = ["box_size", "default_model"];
 const TASTE_FIELD_LABELS = {
@@ -42,6 +42,7 @@ const TASTE_FIELD_LABELS = {
   manage_only: "Manage only",
   claude_memory: "Claude Code memory",
   worker_claude_memory: "Claude Code memory for workers",
+  cleanup_worktrees: "Clean up worktrees and builds",
   auto_merge: "Merge by itself",
   auto_merge_limits: "Up to what, per type",
 };
@@ -445,6 +446,7 @@ const TASTE_VALUE_WORDS = {
   manage_only: tasteOnOff,
   claude_memory: tasteOnOff,
   worker_claude_memory: tasteOnOff,
+  cleanup_worktrees: tasteOnOff,
   auto_merge: tasteOnOff,
   auto_merge_limits: (v) =>
     v && typeof v === "object" && Object.keys(TASTE_MERGE_KINDS).every((kind) => tasteIsMergeLimit(v[kind] ?? null))

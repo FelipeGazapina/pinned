@@ -53,7 +53,7 @@ function tcNavHtml(team, page) {
   const importBot = tcNavOpens("team-bot-new")
     ? `<button type="button" class="nav-row tc-row" data-tc-nav="team-bot-import"><span class="label">Import a bot</span></button>`
     : "";
-  return `<div class="tc-team"><span class="tc-mark tc-team-mark" aria-hidden="true">${esc(tcInitials(team.name))}</span><span class="tc-team-name">${esc(team.name)}</span></div>
+  return `<div class="tc-team"><span class="tc-mark tc-team-mark" aria-hidden="true">${esc(tcInitials(team.name))}</span><span class="tc-team-name">${esc(team.name)}</span><button type="button" class="tc-team-switch" data-phone-space aria-label="Switch workspace"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg></button></div>
     ${held}
     ${calls}
     ${board}

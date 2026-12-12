@@ -187,12 +187,16 @@ pub struct Taste {
     /// write to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base
     /// rule's reaches the Orchestrator and every Captain, a project's its own Captain.
     /// pinned's own project memory is a different thing and stays. Only the user sets it.
-    #[serde(default = "claude_memory_on")]
+    #[serde(default = "default_true")]
     pub claude_memory: bool,
     /// The same for the project's workers, resolved from its project scope like its other worker
     /// limits. Only the user sets it.
-    #[serde(default = "claude_memory_on")]
+    #[serde(default = "default_true")]
     pub worker_claude_memory: bool,
+    /// Whether pinned deletes a task's worktree and regenerable build folders once the task is
+    /// accepted or its plan is closed. On by default. Only the user sets it.
+    #[serde(default = "default_true")]
+    pub cleanup_worktrees: bool,
     /// Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its
     /// workers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by
     /// default. The global orchestrator's Auto-merge must be on too. Only the user sets it.
@@ -202,7 +206,7 @@ pub struct Taste {
     pub auto_merge_limits: AutoMergeLimits,
 }
 
-fn claude_memory_on() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -331,6 +335,8 @@ pub struct TastePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_claude_memory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_worktrees: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_merge: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_merge_limits: Option<AutoMergeLimits>,
@@ -378,6 +384,7 @@ pub enum TasteField {
     ManageOnly,
     ClaudeMemory,
     WorkerClaudeMemory,
+    CleanupWorktrees,
     AutoMerge,
     AutoMergeLimits,
 }
@@ -398,6 +405,7 @@ impl TasteField {
             TasteField::ManageOnly => Some("manage_only"),
             TasteField::ClaudeMemory => Some("claude_memory"),
             TasteField::WorkerClaudeMemory => Some("worker_claude_memory"),
+            TasteField::CleanupWorktrees => Some("cleanup_worktrees"),
             TasteField::AutoMerge => Some("auto_merge"),
             TasteField::AutoMergeLimits => Some("auto_merge_limits"),
             _ => None,
@@ -604,6 +612,7 @@ fn balanced() -> Taste {
         manage_only: true,
         claude_memory: true,
         worker_claude_memory: true,
+        cleanup_worktrees: true,
         auto_merge: false,
         auto_merge_limits: AutoMergeLimits::default(),
     }
@@ -759,6 +768,7 @@ impl Taste {
             TasteField::ManageOnly => self.manage_only = default.manage_only,
             TasteField::ClaudeMemory => self.claude_memory = default.claude_memory,
             TasteField::WorkerClaudeMemory => self.worker_claude_memory = default.worker_claude_memory,
+            TasteField::CleanupWorktrees => self.cleanup_worktrees = default.cleanup_worktrees,
             TasteField::AutoMerge => self.auto_merge = default.auto_merge,
             TasteField::AutoMergeLimits => self.auto_merge_limits = default.auto_merge_limits,
         }
@@ -919,6 +929,7 @@ impl TastePatch {
             ("manage_only", self.manage_only.is_some()),
             ("claude_memory", self.claude_memory.is_some()),
             ("worker_claude_memory", self.worker_claude_memory.is_some()),
+            ("cleanup_worktrees", self.cleanup_worktrees.is_some()),
             ("auto_merge", self.auto_merge.is_some()),
             ("auto_merge_limits", self.auto_merge_limits.is_some()),
         ]
@@ -967,6 +978,7 @@ impl TastePatch {
         put(&self.manage_only, &mut taste.manage_only);
         put(&self.claude_memory, &mut taste.claude_memory);
         put(&self.worker_claude_memory, &mut taste.worker_claude_memory);
+        put(&self.cleanup_worktrees, &mut taste.cleanup_worktrees);
         put(&self.auto_merge, &mut taste.auto_merge);
         put(&self.auto_merge_limits, &mut taste.auto_merge_limits);
     }
@@ -1005,6 +1017,7 @@ impl TastePatch {
         take(newer.manage_only, &mut self.manage_only);
         take(newer.claude_memory, &mut self.claude_memory);
         take(newer.worker_claude_memory, &mut self.worker_claude_memory);
+        take(newer.cleanup_worktrees, &mut self.cleanup_worktrees);
         take(newer.auto_merge, &mut self.auto_merge);
         take(newer.auto_merge_limits, &mut self.auto_merge_limits);
     }
@@ -1048,6 +1061,7 @@ impl TastePatch {
         drop_same(&mut self.manage_only, &base.manage_only);
         drop_same(&mut self.claude_memory, &base.claude_memory);
         drop_same(&mut self.worker_claude_memory, &base.worker_claude_memory);
+        drop_same(&mut self.cleanup_worktrees, &base.cleanup_worktrees);
         drop_same(&mut self.auto_merge, &base.auto_merge);
         drop_same(&mut self.auto_merge_limits, &base.auto_merge_limits);
     }
@@ -1093,6 +1107,7 @@ impl TastePatch {
             TasteField::ManageOnly => self.manage_only = None,
             TasteField::ClaudeMemory => self.claude_memory = None,
             TasteField::WorkerClaudeMemory => self.worker_claude_memory = None,
+            TasteField::CleanupWorktrees => self.cleanup_worktrees = None,
             TasteField::AutoMerge => self.auto_merge = None,
             TasteField::AutoMergeLimits => self.auto_merge_limits = None,
         }
@@ -1422,7 +1437,7 @@ pub fn chat_prompt(scope: &TasteScope) -> String {
     format!(
         "Help me adjust the way of working of {who} in pinned (scope {name}).
 
-You have three tools for it. taste_get(scope) reads a scope: the settings its sessions get (effective), what the scope sets itself (own), and the brief text they start with. taste_set(scope, patch) changes the fields the patch names and keeps the rest; a project's field set to the base rule's value goes back to inheriting it. taste_reset(scope, field) makes a project inherit the field again, or gives the base rule its default back. A scope is captains, the base rule the global orchestrator, every Captain and every project use (orchestrator names it too), or project: followed by the project's repo, as in project:github.com/acme/site. The fields are strategy (cheap_with_guidance, escalate_on_failure or strongest_first), ladder (models, cheapest first), hard_model, parallel (workers at once, 1 to 100), autonomy (ask_first, decide_and_tell or report_at_end), skills ({{name, enabled}}), context (notes every turn carries) and default_model (a model, with its provider when that matters: the model new sessions start on when they name none, on a Claude Code or OpenCode Go account that lists it), and the delegation limits pinned enforces: tier (low, mid or high), default_effort and max_effort (low, medium, high, xhigh or max; default_effort is the effort of a worker whose call names none and of new sessions that name none), budget_cents (per worker, 0 for no cap), time_limit_min (1 to 10080) and box_budget_cents (per box, 0 for none), and box_size (small, medium or large: the size of a box opened with none named; the base rule holds the account's, a project overrides it, small when neither does). Leave review_diffs, second_opinion, boxes_at_once, keep_free_memory, manage_only, claude_memory, worker_claude_memory and the escalation settings (escalate_breaking_change, escalate_process_failure, escalate_over_lines and escalate_areas) alone: taste_set and taste_reset refuse them, and only the user sets them, on the Way of working page. The Way of working page shows each change as soon as it lands. New sessions start with it, and a running Captain or global orchestrator whose way of working changed is told the new one.
+You have three tools for it. taste_get(scope) reads a scope: the settings its sessions get (effective), what the scope sets itself (own), and the brief text they start with. taste_set(scope, patch) changes the fields the patch names and keeps the rest; a project's field set to the base rule's value goes back to inheriting it. taste_reset(scope, field) makes a project inherit the field again, or gives the base rule its default back. A scope is captains, the base rule the global orchestrator, every Captain and every project use (orchestrator names it too), or project: followed by the project's repo, as in project:github.com/acme/site. The fields are strategy (cheap_with_guidance, escalate_on_failure or strongest_first), ladder (models, cheapest first), hard_model, parallel (workers at once, 1 to 100), autonomy (ask_first, decide_and_tell or report_at_end), skills ({{name, enabled}}), context (notes every turn carries) and default_model (a model, with its provider when that matters: the model new sessions start on when they name none, on a Claude Code or OpenCode Go account that lists it), and the delegation limits pinned enforces: tier (low, mid or high), default_effort and max_effort (low, medium, high, xhigh or max; default_effort is the effort of a worker whose call names none and of new sessions that name none), budget_cents (per worker, 0 for no cap), time_limit_min (1 to 10080) and box_budget_cents (per box, 0 for none), and box_size (small, medium or large: the size of a box opened with none named; the base rule holds the account's, a project overrides it, small when neither does). Leave review_diffs, second_opinion, boxes_at_once, keep_free_memory, manage_only, claude_memory, worker_claude_memory, cleanup_worktrees and the escalation settings (escalate_breaking_change, escalate_process_failure, escalate_over_lines and escalate_areas) alone: taste_set and taste_reset refuse them, and only the user sets them, on the Way of working page. The Way of working page shows each change as soon as it lands. New sessions start with it, and a running Captain or global orchestrator whose way of working changed is told the new one.
 
 Start with taste_get(\"{name}\"). Then interview me: one short question at a time, each with two or three answers to pick from, and change nothing yet. When you know what to change, list the changes in plain words, apply them with taste_set or taste_reset once I agree, and read the scope again to show me the new brief.",
         who = scope.label(),
@@ -1718,6 +1733,7 @@ mod tests {
             manage_only: true,
             claude_memory: true,
             worker_claude_memory: true,
+            cleanup_worktrees: true,
             auto_merge: false,
             auto_merge_limits: AutoMergeLimits::default(),
         };
@@ -1882,7 +1898,7 @@ Deploys go through the VPS."
             "review_diffs": false, "second_opinion": true, "skills": [], "context": [],
             "tier": "high", "default_model": null, "default_effort": null, "max_effort": "max", "budget_cents": 0, "time_limit_min": 480, "box_budget_cents": 0,
             "box_size": null, "escalate_breaking_change": true, "escalate_process_failure": true, "escalate_over_lines": 500, "escalate_areas": areas,
-            "manage_only": true, "claude_memory": true, "worker_claude_memory": true, "auto_merge": false,
+            "manage_only": true, "claude_memory": true, "worker_claude_memory": true, "cleanup_worktrees": true, "auto_merge": false,
             "auto_merge_limits": {
                 "bug": { "size": "small", "severity": "low" }, "chore": { "size": "small", "severity": "low" },
                 "docs": { "size": "medium", "severity": "low" }, "test": { "size": "medium", "severity": "low" }, "feature": null, "refactor": null,
@@ -2591,6 +2607,33 @@ Deploys go through the VPS."
         assert_eq!(refuse_review_settings(TasteField::WorkerClaudeMemory.review_setting()), Err("worker_claude_memory is changed only by the user, on the Way of working page; nothing changed".to_owned()));
         assert_eq!(serde_json::to_value(TasteField::ClaudeMemory).unwrap(), json!("claude_memory"));
         assert_eq!(serde_json::to_value(TasteField::WorkerClaudeMemory).unwrap(), json!("worker_claude_memory"));
+    }
+
+    #[test]
+    fn cleanup_worktrees_is_on_by_default_user_only_and_inherits_like_the_memory_switches() {
+        assert!(Taste::default().cleanup_worktrees);
+        let old: Taste = serde_json::from_value(json!({ "parallel": 3 })).unwrap();
+        assert!(old.cleanup_worktrees, "a taste saved before cleanup_worktrees defaults to on");
+
+        let mut tastes = Tastes::default();
+        let api = TasteScope::Project { repo: "github.com/acme/api".into() };
+        tastes.set(&site(), TastePatch { cleanup_worktrees: Some(false), ..TastePatch::default() }).unwrap();
+        assert_eq!((tastes.resolve(&site()).cleanup_worktrees, tastes.resolve(&api).cleanup_worktrees), (false, true));
+        tastes.reset(&site(), TasteField::CleanupWorktrees);
+        assert!(tastes.resolve(&site()).cleanup_worktrees);
+
+        let mut taste = preset(Profile::Balanced);
+        let brief = taste.brief();
+        taste.cleanup_worktrees = false;
+        assert_eq!((taste.profile(), taste.brief()), (Profile::Balanced, brief));
+        taste.apply(Profile::Aggressive);
+        assert_eq!((taste.profile(), taste.cleanup_worktrees), (Profile::Aggressive, false));
+
+        let patch = TastePatch { cleanup_worktrees: Some(false), ..TastePatch::default() };
+        let refused = Err("cleanup_worktrees is changed only by the user, on the Way of working page; nothing changed".to_owned());
+        assert_eq!(refuse_review_settings(patch.review_settings()), refused);
+        assert_eq!(refuse_review_settings(TasteField::CleanupWorktrees.review_setting()), refused);
+        assert_eq!(serde_json::to_value(TasteField::CleanupWorktrees).unwrap(), json!("cleanup_worktrees"));
     }
 
     #[test]

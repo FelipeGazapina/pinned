@@ -148,3 +148,29 @@ test("a notification's tap on a phone lands on its thread's screen, not behind t
   vm.runInContext(`openNotified({ type: "activate-tab", tab: "gone" })`, s.context);
   assert.deepEqual(s.shown(), { screen: "thread", tabs: false }, "a thread no longer open changes nothing");
 });
+
+test("in a Team workspace on a phone, Calls, Board, Team menu and More each land on their tab screen with the tab bar", () => {
+  const s = shell();
+  s.body.dataset.team = "on";
+  s.context.toggleSidebar(false);
+  s.go("calls");
+  assert.deepEqual(s.shown(), { screen: "calls", tabs: true });
+  assert.equal(s.body.dataset.page, "team-calls");
+  s.context.openPage("team-run");
+  assert.deepEqual(s.shown(), { screen: "calls", tabs: true });
+  s.go("board");
+  assert.deepEqual(s.shown(), { screen: "board", tabs: true });
+  assert.equal(s.body.dataset.page, "team-board");
+  s.go("team");
+  assert.deepEqual(s.shown(), { screen: "team", tabs: true });
+  assert.equal(s.context.ui.sidebarOpen, true);
+  s.context.openPage("team-bot");
+  assert.deepEqual(s.shown(), { screen: "team", tabs: true });
+  assert.equal(s.context.ui.sidebarOpen, false);
+  s.go("more");
+  assert.deepEqual(s.shown(), { screen: "more", tabs: true });
+  // Returning to personal switches back to the personal shell cleanly.
+  delete s.body.dataset.team;
+  s.go("threads");
+  assert.deepEqual(s.shown(), { screen: "threads", tabs: true });
+});

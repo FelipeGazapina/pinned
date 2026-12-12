@@ -125,6 +125,9 @@ pub struct RoomOpen {
     /// The seat that writes the synthesis after the last round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesis: Option<String>,
+    /// The method's shape for the room, which fills in what the call leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<crate::method::RoomPreset>,
 }
 
 /// `room_post`: say something in the room. `to` names seats, or `captain`. Empty wakes every other seat.
@@ -348,7 +351,7 @@ pub fn definition(name: &str) -> Option<Value> {
             &["taskId", "question"],
         ),
         "room_open" => (
-            "Open one room: a shared thread where 2 to 12 workers, called seats, work on one brief and read each other's posts while they work. Use it when the work needs more than one mind talking: a decision with several options to weigh (one seat per option, with rounds and a synthesis seat to compare them); a cross-review (one seat builds, another reviews, and they go back and forth); or a task whose parts depend on each other, such as an API and its client or a schema and its migration, so the workers must agree as they go. Not for work one worker can finish alone, or for parts that never need to talk: call delegate_task once per part instead. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room. A seat with a profile runs as one of the user's worker profiles. You are not woken on every post: you hear when a seat finishes, when someone addresses captain, when the user writes in the room, and when the room closes.",
+            "Open one room: a shared thread where 2 to 12 workers, called seats, work on one brief and read each other's posts while they work. Use it when the work needs more than one mind talking: a decision with several options to weigh (one seat per option, with rounds and a synthesis seat to compare them); a cross-review (one seat builds, another reviews, and they go back and forth); a task whose parts depend on each other, such as an API and its client or a schema and its migration, so the workers must agree as they go; or a verification sweep or bug bash where one seat's finding changes what the others do, such as a fact about the environment, a way to sign in, or a scope decision. Not for work one worker can finish alone, or for parts that never need to talk: call delegate_task once per part instead. A sweep where no finding changes another seat's work is separate delegate_task calls too. Do not use a room as a board of independent tasks, or with one seat per file. A room costs more than the same work done as separate delegate_task calls: each seat is a worker on its own model, and each post wakes the other seats. Use few seats, and a low postCap or few rounds, unless the work needs more. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room. A seat with a profile runs as one of the user's worker profiles. You are not woken on every post: you hear when a seat finishes, when someone addresses captain, when the user writes in the room, and when the room closes.",
             json!({
                 "brief": { "type": "string", "description": "What the room must deliver, written so it stands alone: the goal, the options or parts, the files, and how to tell it is done. Every seat reads it." },
                 "seats": { "type": "array", "description": "The workers to seat, 2 to 12. Give each a role in its name or in the brief, such as one option each, or builder and reviewer.", "items": { "type": "object", "properties": {
@@ -361,7 +364,8 @@ pub fn definition(name: &str) -> Option<Value> {
                 } } },
                 "postCap": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The room closes after this many posts. 40 when left out." },
                 "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS, "description": "Run the room as a debate of this many rounds, each seat posting once a round. Leave it out for free talk." },
-                "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." }
+                "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." },
+                "preset": { "type": "string", "enum": ["architect", "arena", "interrogate"], "description": "A shape from pinned's method, which fills in what you leave out. architect: seats sketch competing designs read-only over 2 rounds. arena: seats build competing candidates, each in its own worktree, over 1 round. interrogate: seats review a change read-only from different angles over 2 rounds. Each defaults the synthesis to the last seat, which runs read-only and compares or judges the rest, and gives seats without a model models of different families." }
             }),
             &["brief", "seats"],
         ),
@@ -453,7 +457,11 @@ mod tests {
         let debate = request("room_open", &json!({ "brief": "Fix it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }], "rounds": 2, "synthesis": "Ana" })).unwrap();
         assert!(matches!(debate, TeamTool::RoomOpen(RoomOpen { rounds: Some(2), synthesis: Some(ref seat), .. }) if seat == "Ana"));
         let plain = request("room_open", &json!({ "brief": "Fix it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
-        assert!(matches!(plain, TeamTool::RoomOpen(RoomOpen { rounds: None, synthesis: None, .. })));
+        assert!(matches!(plain, TeamTool::RoomOpen(RoomOpen { rounds: None, synthesis: None, preset: None, .. })));
+        assert_eq!(open["inputSchema"]["properties"]["preset"]["enum"], json!(["architect", "arena", "interrogate"]));
+        let arena = request("room_open", &json!({ "brief": "Build it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }], "preset": "arena" })).unwrap();
+        assert!(matches!(arena, TeamTool::RoomOpen(RoomOpen { preset: Some(crate::method::RoomPreset::Arena), .. })));
+        assert_eq!(request("room_open", &json!({ "brief": "Build it.", "seats": [{ "name": "Ana" }], "preset": "swarm" })).unwrap_err(), "room_open: unknown variant `swarm`, expected one of `architect`, `arena`, `interrogate`");
     }
 
     #[test]
