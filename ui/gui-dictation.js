@@ -319,7 +319,6 @@ function liveDictation() {
 
 function resetDictationLive() {
   dictationState.live = null;
-  dictationState.editing = null;
   dictationState.typed = false;
 }
 
@@ -339,7 +338,6 @@ function writeDictation(raw, final) {
   const next = !span || (live.next >= span[0] && live.next <= span[1]) ? placed.end : live.next + (live.next > span[1] ? placed.value.length - value.length : 0);
   prompt.value = placed.value;
   prompt.setSelectionRange(...placed.selection);
-  dictationState.editing = null;
   dictationState.typed = false;
   dictationState.live = { value: placed.value, next, moved: !!open?.moved, span: final ? null : placed.span, raw: raw.trim(), frozen };
   autosize();

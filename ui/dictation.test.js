@@ -618,7 +618,7 @@ test("a click inside the provisional phrase to fix it does not move where the ne
   assert.equal(prompt.value, "hello, world next");
 });
 
-test("stopping and restarting dictation clears any stale beforeinput snapshot", async () => {
+test("after stopping and restarting dictation, an input with a stale beforeinput from before the restart writes the whole next phrase at the caret", async () => {
   const { prompt, heard, fire, stopDictation, startDictation } = loadComposer();
   heard("hello");
   fire("beforeinput");
@@ -631,7 +631,7 @@ test("stopping and restarting dictation clears any stale beforeinput snapshot", 
   assert.equal(prompt.value, "hello! new phrase");
 });
 
-test("retargeting dictation clears any stale beforeinput snapshot", () => {
+test("after retargeting dictation, an input with a stale beforeinput from before the retarget writes the next phrase at the caret without overwriting earlier text", () => {
   const { prompt, heard, fire, retarget } = loadComposer();
   heard("hello");
   fire("beforeinput");
@@ -643,7 +643,7 @@ test("retargeting dictation clears any stale beforeinput snapshot", () => {
   assert.equal(prompt.value, "hello new phrase");
 });
 
-test("a dictation result replacing the live phrase clears any earlier beforeinput snapshot", () => {
+test("after a dictation result replaces the live phrase, an input with an earlier beforeinput writes the next phrase at the caret without overwriting earlier text", () => {
   const { prompt, heard, fire } = loadComposer();
   heard("hello");
   fire("beforeinput");
