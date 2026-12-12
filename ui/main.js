@@ -805,8 +805,8 @@ async function setBypass(tab, on) {
 }
 
 /** Whether the thread holds a conversation that a move to another provider tells the new session,
- * as its machine decides it. */
-const holdsConversation = (tab) => !!tab.view.holds_conversation;
+ * as its machine decides it. An older machine says nothing, and keeps a running one to its provider. */
+const holdsConversation = (tab) => tab.view.holds_conversation ?? !!tab.view.session;
 
 /** The other accounts signed in on the tab's machine that can take it over. Only one of the same
  * provider can take over a conversation, unless `startsOver`: then one of another provider starts a

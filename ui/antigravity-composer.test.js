@@ -124,13 +124,19 @@ test("a conversation that ended asks first too, and Move to offers it no account
 
 test("a thread whose machine says it holds no conversation, as one /clear left or one a fresh start left, moves to another provider without asking", async () => {
   for (const view of [{ session: "s1" }, { running: false, conversation: "s0" }]) {
-    const { run, sent, asked, settled } = thread({ account: "claude", ...view });
+    const { run, sent, asked, settled } = thread({ account: "claude", holds_conversation: false, ...view });
     assert.deepEqual(Array.from(run("switchTargets(tab).map((a) => a.id)")), ["antigravity"]);
     run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
     await settled();
     assert.deepEqual(asked, []);
     assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity" }]);
   }
+});
+
+test("on an older machine, which says nothing of the conversation, a running one keeps to its provider", () => {
+  assert.equal(thread({ account: "claude", session: "s1" }).run("holdsConversation(tab)"), true);
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1" }).run("switchTargets(tab).map((a) => a.id)")), []);
+  assert.equal(thread({ account: "claude", running: false, conversation: "s0" }).run("holdsConversation(tab)"), false, "it started a new session for one that ended");
 });
 
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {

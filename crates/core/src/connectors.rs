@@ -19828,7 +19828,7 @@ mod tests {
             updated: None,
             session: session.map(str::to_owned),
             conversation: Some(session.map(str::to_owned)),
-            holds_conversation: session.is_some(),
+            holds_conversation: Some(session.is_some()),
             interrupted: false,
             cut_by_sleep: None,
             stats: None,

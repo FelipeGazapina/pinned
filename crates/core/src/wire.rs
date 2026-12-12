@@ -134,9 +134,10 @@ pub struct TabView {
     pub conversation: Option<Option<String>>,
     /// The tab holds a conversation that a move to an account of another provider tells the new
     /// session there, with the user's consent: the one that runs unless `/clear` left it, the one
-    /// that ended, or a finished headless child's.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub holds_conversation: bool,
+    /// that ended while its transcript is kept, or a finished headless child's. Sent as false too;
+    /// an older machine sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_conversation: Option<bool>,
     /// A turn was running when pinned quit, so the tab has work left to continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -2284,7 +2285,7 @@ mod tests {
             updated: Some(1792400000),
             session: Some("s1".into()),
             conversation: Some(Some("s1".into())),
-            holds_conversation: true,
+            holds_conversation: Some(true),
             interrupted: false,
             cut_by_sleep: None,
             stats: Some(ThreadStats { active_ms: Some(4_320_000), cost_usd: Some(3.42) }),

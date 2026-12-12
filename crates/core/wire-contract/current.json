@@ -33251,8 +33251,11 @@
                 ]
               },
               "holds_conversation": {
-                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-                "type": "boolean"
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
@@ -46473,8 +46476,11 @@
                 ]
               },
               "holds_conversation": {
-                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-                "type": "boolean"
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
@@ -79131,8 +79137,11 @@
             ]
           },
           "holds_conversation": {
-            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-            "type": "boolean"
+            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
@@ -79819,8 +79828,11 @@
             ]
           },
           "holds_conversation": {
-            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-            "type": "boolean"
+            "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
@@ -85265,8 +85277,11 @@
                 ]
               },
               "holds_conversation": {
-                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-                "type": "boolean"
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
@@ -91215,8 +91230,11 @@
                 ]
               },
               "holds_conversation": {
-                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended, or a finished headless child's.",
-                "type": "boolean"
+                "description": "The tab holds a conversation that a move to an account of another provider tells the new\nsession there, with the user's consent: the one that runs unless `/clear` left it, the one\nthat ended while its transcript is kept, or a finished headless child's. Sent as false too;\nan older machine sends none.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
