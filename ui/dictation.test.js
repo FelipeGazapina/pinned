@@ -283,10 +283,15 @@ function loadComposer(initial = "") {
     text: initial,
     selectionStart: initial.length,
     selectionEnd: initial.length,
-    style: {},
-    scrollHeight: 0,
-    clientHeight: 0,
+    style: { height: "", minHeight: "" },
+    clientHeight: 208,
     scrollTop: 0,
+    get scrollHeight() {
+      const lines = this.text.split("\n").length;
+      const min = this.style.minHeight === "0px" ? 0 : 78;
+      const height = this.style.height === "0px" ? 0 : this.clientHeight;
+      return Math.max(lines * 20, min, height);
+    },
     get value() { return this.text; },
     set value(next) {
       this.text = next;
@@ -309,12 +314,16 @@ function loadComposer(initial = "") {
     localStorage: memoryStorage(),
     document: { getElementById: () => null },
     composer: { dataset: {} },
+    composerNote: { textContent: "" },
     prompt,
     TAURI: null,
     IS_MAC: true,
     active: null,
+    account: null,
+    window: { SpeechRecognition: class { start() {} stop() {} } },
     autosize() {},
     saveDraft() {},
+    showComposerNote() {},
     addEventListener() {},
     getComputedStyle: () => ({ lineHeight: "20px" }),
   };
@@ -350,7 +359,10 @@ function loadComposer(initial = "") {
     edit("", start === end ? start - 1 : start, end);
   };
   const caret = () => [prompt.selectionStart, prompt.selectionEnd];
-  return { prompt, heard, click, arrow, type, backspace, caret };
+  const startDictation = () => context.startDictation();
+  const stopDictation = () => context.stopDictation();
+  const retarget = () => context.dictationRetarget();
+  return { prompt, heard, click, arrow, type, backspace, caret, fire, startDictation, stopDictation, retarget };
 }
 
 test("typing after the provisional phrase keeps the typed text and the final phrase replaces the provisional one", () => {
@@ -604,4 +616,70 @@ test("a click inside the provisional phrase to fix it does not move where the ne
   heard("hello world", true);
   heard("next", true);
   assert.equal(prompt.value, "hello, world next");
+});
+
+test("stopping and restarting dictation clears any stale beforeinput snapshot", async () => {
+  const { prompt, heard, fire, stopDictation, startDictation } = loadComposer();
+  heard("hello");
+  fire("beforeinput");
+  stopDictation();
+  await startDictation();
+  prompt.value = "hello!";
+  prompt.setSelectionRange(6, 6);
+  fire("input");
+  heard("new phrase", true);
+  assert.equal(prompt.value, "hello! new phrase");
+});
+
+test("retargeting dictation clears any stale beforeinput snapshot", () => {
+  const { prompt, heard, fire, retarget } = loadComposer();
+  heard("hello");
+  fire("beforeinput");
+  retarget();
+  prompt.value = "hello ";
+  prompt.setSelectionRange(6, 6);
+  fire("input");
+  heard("new phrase", true);
+  assert.equal(prompt.value, "hello new phrase");
+});
+
+test("a dictation result replacing the live phrase clears any earlier beforeinput snapshot", () => {
+  const { prompt, heard, fire } = loadComposer();
+  heard("hello");
+  fire("beforeinput");
+  heard("hello world", true);
+  prompt.value = "hello world!";
+  prompt.setSelectionRange(12, 12);
+  fire("input");
+  heard("next phrase", true);
+  assert.equal(prompt.value, "hello world! next phrase");
+});
+
+test("dictating on an upper line of a scrolled-down prompt scrolls that line into view", () => {
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
+  const { prompt, heard, click } = loadComposer(lines);
+
+  prompt.scrollTop = prompt.scrollHeight - prompt.clientHeight;
+  click(6);
+  heard("here", true);
+  let caretBottom = 20;
+  assert.ok(prompt.scrollTop <= caretBottom - 20, `expected scrollTop (${prompt.scrollTop}) <= ${caretBottom - 20}`);
+  assert.ok(prompt.scrollTop >= caretBottom - prompt.clientHeight, `expected scrollTop (${prompt.scrollTop}) >= ${caretBottom - prompt.clientHeight}`);
+  assert.equal(prompt.style.minHeight, "");
+
+  prompt.scrollTop = prompt.scrollHeight - prompt.clientHeight;
+  prompt.style.minHeight = "90px";
+  click(prompt.value.indexOf("\nline 3"));
+  heard("too", true);
+  caretBottom = 40;
+  assert.ok(prompt.scrollTop <= caretBottom - 20, `expected scrollTop (${prompt.scrollTop}) <= ${caretBottom - 20}`);
+  assert.ok(prompt.scrollTop >= caretBottom - prompt.clientHeight, `expected scrollTop (${prompt.scrollTop}) >= ${caretBottom - prompt.clientHeight}`);
+  assert.equal(prompt.style.minHeight, "90px");
+
+  prompt.scrollTop = 0;
+  click(prompt.value.indexOf("\nline 16"));
+  heard("mid", true);
+  caretBottom = 15 * 20;
+  assert.ok(prompt.scrollTop <= caretBottom - 20, `expected scrollTop (${prompt.scrollTop}) <= ${caretBottom - 20}`);
+  assert.ok(prompt.scrollTop >= caretBottom - prompt.clientHeight, `expected scrollTop (${prompt.scrollTop}) >= ${caretBottom - prompt.clientHeight}`);
 });

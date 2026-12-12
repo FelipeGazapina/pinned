@@ -163,7 +163,6 @@ const dictationState = {
   typed: false, // the user typed since dictation last wrote
   session: null, // the running session's final phrases: { raw: [], cleaned: [], startedAt }
   feedback: null, // the badge: { step: "rate" | "consent" | "saving" | "saved" | "failed", record, rating, thread, sent, error }
-  rendering: false, // our own prompt.value writes, not the user's typing
   rec: null, // web SpeechRecognition instance
   locale: null, // what the running engine listens in; cleanup follows it, not the button
   noted: false, // a dictation note is up and the next transcript clears it
@@ -318,6 +317,12 @@ function liveDictation() {
   return live && live.value === prompt.value ? live : null;
 }
 
+function resetDictationLive() {
+  dictationState.live = null;
+  dictationState.editing = null;
+  dictationState.typed = false;
+}
+
 /** Writes the transcript `raw` of the utterance on screen over its provisional words, or starts a
  * new utterance at `next`, or at the caret after a click or arrow key. Words the user touched are
  * theirs, so only the transcript's words past them are written. The caret follows the text unless
@@ -332,10 +337,9 @@ function writeDictation(raw, final) {
   const value = prompt.value;
   const placed = placeDictation(value, span, [prompt.selectionStart, prompt.selectionEnd], text, dictationState.typed);
   const next = !span || (live.next >= span[0] && live.next <= span[1]) ? placed.end : live.next + (live.next > span[1] ? placed.value.length - value.length : 0);
-  dictationState.rendering = true;
   prompt.value = placed.value;
   prompt.setSelectionRange(...placed.selection);
-  dictationState.rendering = false;
+  dictationState.editing = null;
   dictationState.typed = false;
   dictationState.live = { value: placed.value, next, moved: !!open?.moved, span: final ? null : placed.span, raw: raw.trim(), frozen };
   autosize();
@@ -349,12 +353,14 @@ function revealPromptCaret() {
   const { value, selectionStart: start, selectionEnd: end, scrollTop } = prompt;
   if (end >= value.length) return void (prompt.scrollTop = prompt.scrollHeight);
   // The text up to the caret, in a box too short to hold it, is as tall as the caret is low.
-  const height = prompt.style.height;
+  const { height, minHeight } = prompt.style;
   prompt.style.height = "0px";
+  prompt.style.minHeight = "0px";
   prompt.value = value.slice(0, end);
   const caretBottom = prompt.scrollHeight;
   prompt.value = value;
   prompt.style.height = height;
+  prompt.style.minHeight = minHeight;
   prompt.setSelectionRange(start, end);
   const line = parseFloat(getComputedStyle(prompt).lineHeight) || 20;
   prompt.scrollTop = Math.min(Math.max(scrollTop, caretBottom - prompt.clientHeight), Math.max(0, caretBottom - line));
@@ -506,7 +512,7 @@ async function dictationAllowed() {
 async function startDictation() {
   if (dictationState.want || dictationUnavailable()) return;
   dictationState.want = true;
-  dictationState.live = null;
+  resetDictationLive();
   dictationState.session = { raw: [], cleaned: [], startedAt: Date.now() };
   dropDictationFeedback();
   if (composerNote.textContent === DICTATION_ALLOWED_NOTE) dictationShow("");
@@ -555,7 +561,7 @@ function stopDictation() {
   dictationState.session = null;
   dictationState.want = false;
   // Whatever is on screen is what the user keeps.
-  dictationState.live = null;
+  resetDictationLive();
   dictationClearNotice();
   if (dictationState.engine === "native" && TAURI) invoke("dictation_stop").catch(() => {});
   dropWebDictation();
@@ -747,7 +753,7 @@ function startWebDictation() {
 
 /** A new thread keeps the session: the mic stays on, the mirrors restart here. */
 function dictationRetarget() {
-  dictationState.live = null;
+  resetDictationLive();
   if (dictationState.feedback && dictationState.feedback.thread !== composer.dataset.tab) dropDictationFeedback();
 }
 
@@ -772,11 +778,11 @@ prompt.addEventListener("beforeinput", () => {
   dictationState.editing = liveDictation();
 });
 prompt.addEventListener("input", () => {
-  if (dictationState.rendering || !dictationState.want) return;
+  if (!dictationState.want) return;
   const live = dictationState.editing;
   dictationState.editing = null;
   dictationState.typed = true;
-  dictationState.live = live && editedDictation(live, prompt.value, prompt.selectionEnd);
+  dictationState.live = live && live === dictationState.live ? editedDictation(live, prompt.value, prompt.selectionEnd) : null;
   renderDictationButton();
 });
 // A click or a caret key sends the next utterance to the caret.
