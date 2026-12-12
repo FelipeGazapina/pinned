@@ -807,13 +807,16 @@ async function setBypass(tab, on) {
 /** Whether the thread holds a conversation that a move to another provider tells the new session,
  * as its machine decides it. An older machine says nothing, and keeps a running one to its provider. */
 const holdsConversation = (tab) => tab.view.holds_conversation ?? !!tab.view.session;
+/** The provider that keeps the thread's conversation: the tab's own, unless a session on another
+ * provider it was carried to failed before it named its own. */
+const conversationProvider = (tab) => tab.view.conversation_provider ?? accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
 
-/** The other accounts signed in on the tab's machine that can take it over. Only one of the same
- * provider can take over a conversation, unless `startsOver`: then one of another provider starts a
- * new session, told the conversation. The global Orchestrator keeps to its provider. */
+/** The other accounts signed in on the tab's machine that can take it over. Only one of the
+ * conversation's provider can take over a conversation, unless `startsOver`: then one of another
+ * provider starts a new session, told the conversation. The global Orchestrator keeps to its provider. */
 const switchTargets = (tab, startsOver = false) => {
   if (tab.view.program === "sign-in" || terminalOnly(tab)) return [];
-  const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
+  const provider = conversationProvider(tab);
   const same = tab.view.orchestrator_global || (holdsConversation(tab) && !startsOver);
   const takes = (a) => (same ? a.provider === provider : HARNESS.has(a.provider));
   return (machines.get(tab.machine)?.accounts ?? []).filter((a) => takes(a) && a.signed_in && a.id !== tab.view.account);

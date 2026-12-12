@@ -1668,16 +1668,17 @@ const modelOf = (tab) => {
   return modelsFor(tab).find((m) => m.name === name || m.slug === name || m.name === `Claude ${name}`) ?? null;
 };
 /** The signed-in accounts the model picker can run under: every one, where one of another provider
- * starts a new session told the conversation (`startsOver`). The global Orchestrator keeps to its own. */
+ * starts a new session told the conversation (`startsOver`). The global Orchestrator keeps to its own,
+ * and so does a conversation on an older machine, which starts no new session for it. */
 function modelAccounts(tab) {
-  const targets = switchTargets(tab, true);
+  const targets = switchTargets(tab, tab.view.holds_conversation !== undefined);
   const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.id === tab.view.account || targets.includes(a));
   if (!accounts.length) return [{ id: DEFAULT_ACCOUNT, name: "Claude Code", auth: "login", provider: "claude", provider_name: "Claude Code", signed_in: true }];
   return accounts.sort((a, b) => Number(b.id === tab.view.account) - Number(a.id === tab.view.account));
 }
 /** Whether a pick of `account` leaves the thread's conversation: another provider can't resume it, so
  * it starts a new session there that is told the conversation as text. */
-const startsOver = (tab, account) => holdsConversation(tab) && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
+const startsOver = (tab, account) => holdsConversation(tab) && account.provider !== conversationProvider(tab);
 /** The company whose servers get what `account`'s sessions are told. */
 const companyOf = (account) => (account?.auth === "opencode-go" ? "OpenCode" : account?.provider === "antigravity" ? "Google" : "Anthropic");
 const providerLabel = (account) => {
@@ -1714,7 +1715,8 @@ async function pickModel(tab, model, account) {
       .then(() => done(true), (e) => showComposerNote(String(e), true));
   };
   if (startsOver(tab, account)) {
-    const from = accountOf(tab.machine, tab.view.account);
+    const here = accountOf(tab.machine, tab.view.account);
+    const from = here?.provider === conversationProvider(tab) ? here : machines.get(tab.machine)?.accounts?.find((a) => a.provider === conversationProvider(tab));
     const ok = await confirmAction(
       `Continue on ${esc(account.provider_name)}?`,
       `${esc(account.provider_name)} can't resume a conversation of ${esc(from?.provider_name ?? "Claude Code")}. A new session starts there with ${esc(model.name)}. Its first prompt is the last 30,000 characters of this conversation, sent from ${companyOf(from)} to ${companyOf(account)}.`,

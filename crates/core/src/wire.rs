@@ -138,6 +138,11 @@ pub struct TabView {
     /// an older machine sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds_conversation: Option<bool>,
+    /// The provider that keeps the conversation `holds_conversation` names, when not the one the
+    /// tab runs on: a move to another provider carried it, and the new session there failed before
+    /// it named its own. A move to an account of this provider resumes it, and asks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_provider: Option<Provider>,
     /// A turn was running when pinned quit, so the tab has work left to continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -2286,6 +2291,7 @@ mod tests {
             session: Some("s1".into()),
             conversation: Some(Some("s1".into())),
             holds_conversation: Some(true),
+            conversation_provider: None,
             interrupted: false,
             cut_by_sleep: None,
             stats: Some(ThreadStats { active_ms: Some(4_320_000), cost_usd: Some(3.42) }),

@@ -33286,6 +33286,17 @@
                   "null"
                 ]
               },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -33583,6 +33594,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -42670,16 +42691,6 @@
               "outcome"
             ]
           },
-          "Provider": {
-            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "cursor",
-              "antigravity"
-            ]
-          },
           "RunTarget": {
             "description": "Where the task ran, from its delegator's side.",
             "oneOf": [
@@ -46526,6 +46537,17 @@
                   "null"
                 ]
               },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -46815,6 +46837,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -55639,16 +55671,6 @@
               "ended",
               "usage",
               "outcome"
-            ]
-          },
-          "Provider": {
-            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "cursor",
-              "antigravity"
             ]
           },
           "RunTarget": {
@@ -79201,6 +79223,17 @@
               "null"
             ]
           },
+          "conversation_provider": {
+            "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Provider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -79498,6 +79531,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -79892,6 +79935,17 @@
               "null"
             ]
           },
+          "conversation_provider": {
+            "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Provider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -80181,6 +80235,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -85368,6 +85432,17 @@
                   "null"
                 ]
               },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -85665,6 +85740,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {
@@ -91321,6 +91406,17 @@
                   "null"
                 ]
               },
+              "conversation_provider": {
+                "description": "The provider that keeps the conversation `holds_conversation` names, when not the one the\ntab runs on: a move to another provider carried it, and the new session there failed before\nit named its own. A move to an account of this provider resumes it, and asks nothing.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Provider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -91610,6 +91706,16 @@
                   "thread"
                 ]
               }
+            ]
+          },
+          "Provider": {
+            "description": "One row per agent CLI pinned can host. A table, so adding a provider is one entry, not a\nbranch per call site.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor",
+              "antigravity"
             ]
           },
           "CutBySleep": {

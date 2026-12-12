@@ -62,7 +62,7 @@ function thread(view, items = [], { confirm = true, refuse = null } = {}) {
     },
   };
   vm.createContext(context);
-  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const holdsConversation", "const switchTargets", "async function switchAccount"];
+  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const holdsConversation", "const conversationProvider", "const switchTargets", "async function switchAccount"];
   const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const startsOver", "const companyOf", "const providerLabel", "function renderModels", "async function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
   vm.runInContext([...fromMain.map((d) => decl(main, d)), ...fromComposer.map((d) => decl(composer, d))].join("\n"), context);
   const run = (code) => vm.runInContext(code, Object.assign(context, { tab }));
@@ -137,6 +137,21 @@ test("on an older machine, which says nothing of the conversation, a running one
   assert.equal(thread({ account: "claude", session: "s1" }).run("holdsConversation(tab)"), true);
   assert.deepEqual(Array.from(thread({ account: "claude", session: "s1" }).run("switchTargets(tab).map((a) => a.id)")), []);
   assert.equal(thread({ account: "claude", running: false, conversation: "s0" }).run("holdsConversation(tab)"), false, "it started a new session for one that ended");
+});
+
+test("on an older machine, the model picker offers a running conversation no account of another provider, which it would refuse", () => {
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"]);
+  assert.deepEqual(Array.from(thread({ account: "claude" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "a new thread starts anywhere");
+});
+
+test("a conversation whose session on another provider failed goes back to its own provider without asking", async () => {
+  const view = { account: "antigravity", running: false, conversation: "c1", holds_conversation: true, conversation_provider: "claude" };
+  assert.deepEqual(Array.from(thread(view).run("switchTargets(tab).map((a) => a.id)")), ["claude"], "Move to offers the provider that keeps it");
+  const { run, sent, asked, settled } = thread(view);
+  run(`pickModel(tab, accountOf("mac", "claude").models[0], accountOf("mac", "claude"))`);
+  await settled();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude" }]);
 });
 
 test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {

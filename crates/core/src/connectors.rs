@@ -19829,6 +19829,7 @@ mod tests {
             session: session.map(str::to_owned),
             conversation: Some(session.map(str::to_owned)),
             holds_conversation: Some(session.is_some()),
+            conversation_provider: None,
             interrupted: false,
             cut_by_sleep: None,
             stats: None,
