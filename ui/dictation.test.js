@@ -273,3 +273,127 @@ test("the web UI on Linux keeps dictation enabled for the browser's engine", () 
   assert.equal(button.disabled, false);
   assert.equal(button.title, "Dictate with your voice");
 });
+
+/** The whole module against a textarea stand-in: results arrive through onDictationResult and
+ * typing fires the prompt's real input listener. */
+function loadComposer(initial = "") {
+  const src = readFileSync(new URL("./gui-dictation.js", import.meta.url), "utf8");
+  const listeners = { beforeinput: [], input: [] };
+  const prompt = {
+    text: initial,
+    selectionStart: initial.length,
+    selectionEnd: initial.length,
+    style: {},
+    scrollHeight: 0,
+    clientHeight: 0,
+    scrollTop: 0,
+    get value() { return this.text; },
+    set value(next) {
+      this.text = next;
+      this.selectionStart = this.selectionEnd = next.length;
+    },
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    addEventListener(type, listener) {
+      listeners[type]?.push(listener);
+    },
+    focus() {},
+  };
+  const context = {
+    navigator: { language: "en-US" },
+    localStorage: memoryStorage(),
+    document: { getElementById: () => null },
+    composer: { dataset: {} },
+    prompt,
+    TAURI: null,
+    IS_MAC: true,
+    active: null,
+    autosize() {},
+    saveDraft() {},
+    addEventListener() {},
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+  };
+  vm.createContext(context);
+  vm.runInContext(`${src}\ndictationState.want = true; dictationState.locale = "en-US";`, context);
+  const heard = (text, final = false) => context.onDictationResult(text, final);
+  /** Puts the caret at `at` (the end by default) and types `text` there, as a keyboard would. */
+  const type = (text, at = prompt.value.length) => {
+    prompt.setSelectionRange(at, at);
+    for (const listener of listeners.beforeinput) listener({});
+    const value = prompt.value;
+    prompt.value = value.slice(0, at) + text + value.slice(at);
+    prompt.setSelectionRange(at + text.length, at + text.length);
+    for (const listener of listeners.input) listener({});
+  };
+  return { prompt, heard, type };
+}
+
+test("typing after the provisional phrase keeps the typed text and the final phrase replaces the provisional one", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello wor");
+  type(" and more");
+  assert.equal(prompt.value, "hello wor and more");
+  heard("hello world", true);
+  assert.equal(prompt.value, "hello world and more");
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [20, 20]);
+});
+
+test("typing after the provisional phrase lets the growing interim results keep replacing it", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello");
+  type(" team");
+  heard("hello world");
+  assert.equal(prompt.value, "hello world team");
+  heard("hello world again", true);
+  assert.equal(prompt.value, "hello world again team");
+  heard("bye");
+  heard("bye now", true);
+  assert.equal(prompt.value, "hello world again team bye now");
+});
+
+test("typing before the provisional phrase stays where it was typed while the phrase grows", () => {
+  const { prompt, heard, type } = loadComposer("note:");
+  heard("please check");
+  assert.equal(prompt.value, "note: please check");
+  type("A ", 0);
+  heard("please check the logs");
+  assert.equal(prompt.value, "A note: please check the logs");
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [2, 2]);
+  heard("please check the logs now", true);
+  assert.equal(prompt.value, "A note: please check the logs now");
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [2, 2]);
+});
+
+test("typing inside the provisional phrase keeps the edit and writes only the words not yet shown", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello wor");
+  type(",", 5);
+  assert.equal(prompt.value, "hello, wor");
+  heard("hello world how");
+  assert.equal(prompt.value, "hello, world how");
+  heard("hello world how are you", true);
+  assert.equal(prompt.value, "hello, world how are you");
+  heard("next");
+  assert.equal(prompt.value, "hello, next world how are you");
+});
+
+test("after an edit inside the phrase, a reworded transcript adds only the words past the kept ones", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello wor");
+  type(",", 5);
+  heard("yellow world how");
+  assert.equal(prompt.value, "hello, wor how");
+  heard("yellow world how are you", true);
+  assert.equal(prompt.value, "hello, wor how are you");
+});
+
+test("text the code put in the prompt drops the live phrase, so the next result lands at the caret", () => {
+  const { prompt, heard, type } = loadComposer();
+  heard("hello");
+  prompt.value = "a draft";
+  type(" here");
+  heard("hello world");
+  assert.equal(prompt.value, "a draft here hello world");
+});
