@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.19.2 (2026-12-14)
+
+### Changed
+
+- Closing a tab now finishes immediately and cleans up its session and worktrees off the call queue, while cheap reads (`tabs`, settings, and clones) answer off the ordered lane (#766).
+- Session starts, wakes, and project script reads run off the desktop app's main thread, and plan saves write to disk after releasing the plans lock (#785).
+- Terminal resizes are skipped on thread switch when the machine already reports that size, and rapid resize bursts fold into a single tab-list update every 250 ms (#794).
+- Thread switches reuse the cached terminal measurement until the layout or font changes, and composer rest checks avoid reading layout when the composer cannot rest (#770).
+- Hub machine-list frames with several machines' tabs render once at the end, and bursts of pull request updates or window focus coalesce sidebar redraws to one frame (#767).
+- Thread and workspace reads are queued four at a time per machine with the shown tab prioritized first, freeing hung slots after ten seconds (#773).
+- Listing accounts reads from the cached sign-in status and refreshes in the background instead of spawning every CLI on each open (#771).
+- Single-session history reads skip parsing turns from other sessions in the same project (#772).
+- Thread reads scan subagent folders without holding one shared lock (#776).
+- Branch and pull request panel refreshes run `git` and `gh` queries in parallel (#775).
+
+### Fixed
+
+- The observability reporter now counts only waits caused by actual app lag and deduplicates in-flight incident triage so the same incident is not filed twice (#765).
+
 ## 0.19.1 (2026-12-11)
 
 ### Added
