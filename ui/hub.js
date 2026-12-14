@@ -89,7 +89,7 @@ class Hub {
       const frame = JSON.parse(e.data);
       const t1 = perf ? performance.now() : 0;
       this.receive(frame);
-      if (perf) perf.recordWsFrame(typeof e.data === "string" ? e.data.length : 0, t1 - t0, performance.now() - t1, frame?.type ?? "unknown");
+      if (perf) perf.recordWsFrame(typeof e.data === "string" ? e.data.length : 0, t1 - t0, performance.now() - t1, frame?.type === "event" ? `event:${frame.event?.kind ?? "unknown"}` : (frame?.type ?? "unknown"));
     };
     ws.onclose = (e) => ws === this.ws && this.lost(e.code);
     this.deadline = setTimeout(() => {
@@ -197,11 +197,11 @@ class Hub {
     const done = perf
       ? frame.type === "hub" && frame.call?.cmd === "team"
         ? frame.call.op?.op === "hub"
-          ? perf.startRpc("hub", frame.call.op.call?.cmd ?? "unknown")
+          ? perf.startRpc("hub", frame.call.op.call?.cmd ?? "unknown", frame.call.op.call)
           : perf.startRpc("team", frame.call.op?.op ?? "unknown")
         : frame.type === "hub"
-          ? perf.startRpc("hub", frame.call?.cmd ?? "unknown")
-          : perf.startRpc("remote", frame.call?.cmd ?? frame.type ?? "unknown")
+          ? perf.startRpc("hub", frame.call?.cmd ?? "unknown", frame.call)
+          : perf.startRpc("remote", frame.call?.cmd ?? frame.type ?? "unknown", { ...frame.call, machine: frame.machine })
       : null;
     return new Promise((resolve, reject) => {
       this.pending.set(id, {
