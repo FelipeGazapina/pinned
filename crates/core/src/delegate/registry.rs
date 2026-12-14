@@ -172,8 +172,37 @@ impl Delegates {
         }
     }
 
+    /// Marks task `id` as editing its checkout directly without a worktree.
+    pub fn mark_shared_editor(&self, id: &str) {
+        if let Some(task) = self.tasks.lock().unwrap().iter_mut().find(|task| task.id == id) {
+            task.shared_editor = true;
+        }
+    }
+
+    /// The oldest task still at work that may change files in `cwd` itself, outside a worktree,
+    /// excluding `except`, `parent_task`, and other seats of `same_room`.
+    pub fn working_shared_editor_in(&self, cwd: &Path, except: Option<&str>, parent_task: Option<&str>, same_room: Option<&str>) -> Option<String> {
+        let tasks = self.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .find(|task| {
+                !task.state.terminal()
+                    && task.shared_editor
+                    && task.cwd == cwd
+                    && except != Some(task.id.as_str())
+                    && parent_task != Some(task.id.as_str())
+                    && !same_room.is_some_and(|room| task.client_request_id.as_deref().and_then(crate::room::seat_of).is_some_and(|(id, _)| id == room))
+            })
+            .map(|task| task.id.clone())
+    }
+
     pub fn working_in(&self, project: &Path) -> usize {
         self.tasks.lock().unwrap().iter().filter(|task| !task.state.terminal() && crate::history::project_of(&task.cwd) == project).count()
+    }
+
+    /// Whether any non-terminal task is still running in the exact checkout `cwd`.
+    pub fn has_working_in_cwd(&self, cwd: &Path) -> bool {
+        self.tasks.lock().unwrap().iter().any(|task| !task.state.terminal() && task.cwd == cwd)
     }
 
     /// How many tasks the session `caller_key` (`Caller::key`) started are still at work.
@@ -1594,23 +1623,21 @@ impl Delegates {
     }
 
     /// Drops isolated worktrees that still have a conversation and whose root tab is `tab`,
-    /// except folders an opened tab already owns.
-    pub fn drop_kept_worktrees(&self, tab: &str, owned: &[PathBuf], path: Option<&str>) {
+    /// except folders an opened tab owns. `owned` is read before each removal: a tab may open in
+    /// one while git removes another.
+    pub fn drop_kept_worktrees(&self, tab: &str, owned: &dyn Fn() -> Vec<PathBuf>, path: Option<&str>) {
         let cwds: Vec<PathBuf> = {
             let tasks = self.tasks.lock().unwrap();
             tasks
                 .iter()
-                .filter(|task| {
-                    task.isolated
-                        && task.conversation.is_some()
-                        && root_tab(&tasks, task.parent.clone()).as_deref() == Some(tab)
-                        && !owned.iter().any(|dir| dir == &task.cwd)
-                })
+                .filter(|task| task.isolated && task.conversation.is_some() && root_tab(&tasks, task.parent.clone()).as_deref() == Some(tab))
                 .map(|task| task.cwd.clone())
                 .collect()
         };
         for cwd in cwds {
-            crate::branches::drop_worktree(&cwd, path);
+            if !owned().contains(&cwd) {
+                crate::branches::drop_worktree(&cwd, path);
+            }
         }
     }
 
@@ -2141,6 +2168,7 @@ fn fresh(new: NewTask) -> Task {
         claimed: false,
         delivered_at: None,
         isolated: new.isolated,
+        shared_editor: false,
         caller_key: new.caller_key,
         client_request_id: new.client_request_id,
         role: new.role,
@@ -2464,6 +2492,7 @@ impl SavedTask {
             claimed: false,
             delivered_at: self.delivered_at,
             isolated: self.isolated,
+            shared_editor: false,
             caller_key: self.caller_key,
             client_request_id: self.client_request_id,
             role: self.role,

@@ -186,6 +186,7 @@ impl Delegates {
                     cost: (rolled.unknown == 0).then_some(rolled.total_usd),
                     ended_at: task.ended,
                     by: task.thread.as_ref().and_then(|thread| tab_titles.get(&thread.tab)).cloned().or_else(|| task.model.clone()),
+                    open_findings: task.reviews.last().filter(|round| round.state == crate::reviewer::ReviewState::Limit).map_or(0, |round| round.findings.len()),
                 })
             })
             .collect()

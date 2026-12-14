@@ -17,15 +17,23 @@ function perTask(build) {
 /** The tag catalog the chat routes and paints sent messages with, as the composer reads it. */
 const laneCatalog = perTask(() => composerTagCatalog());
 
-/** When each project last reported to the orchestrator, by slug, read off the orchestrator's thread. */
-function lastReports() {
+/** When each project last reported to the orchestrator, and which user item carried that latest report. */
+const reportLedger = perTask(() => {
   const global = tabs.find(isGlobalOrchestratorTab);
   const at = new Map();
+  const latestId = new Map();
   for (const item of global ? threadOf(global).items : []) {
-    if (item.kind === "user") for (const block of reportBlocks(item.text)) at.set(tagSlug(block.project), item.at);
+    if (item.kind !== "user") continue;
+    for (const block of reportBlocks(item.text)) {
+      const slug = tagSlug(block.project);
+      at.set(slug, item.at);
+      latestId.set(slug, item.id);
+    }
   }
-  return at;
-}
+  return { at, latestId };
+});
+const lastReports = () => reportLedger().at;
+const latestReportIds = () => reportLedger().latestId;
 
 /** Every project as the rail and the report cards read it, in the sidebar's order. A project on
  * several machines is read on the one whose Captain works, else has a Captain, else is online.
@@ -76,17 +84,22 @@ function captainMonoHtml(name) {
 }
 
 /** What a report card shows of its Captain beside the report: the tile, the state after the machine
- * or as chips, and Review when one of the project's threads waits on the user. */
-function reportCaptainHtml(report) {
+ * or as chips, and Review when one of the project's threads waits on the user. When `userId` is given,
+ * Review and urgent chips appear only on the project's latest report so older reports stay calm. */
+function reportCaptainHtml(report, userId = null) {
   const mono = captainMonoHtml(report.project);
-  const fact = captainFacts().find((f) => f.slug === tagSlug(report.project));
-  if (!fact) return { mono, where: "", chips: "", review: "" };
-  const { chips, where } = reportCaptainState(fact);
+  const slug = tagSlug(report.project);
+  const fact = captainFacts().find((f) => f.slug === slug);
+  if (!fact) return { mono, where: "", chips: "", review: "", latest: true };
+  const latest = !userId || latestReportIds().get(slug) === userId;
+  const scoped = latest ? fact : { ...fact, needs: [] };
+  const { chips, where } = reportCaptainState(scoped);
   return {
     mono,
     where,
+    latest,
     chips: chips.map((c) => `<span class="captain-count ${c.tone}">${esc(c.text)}</span>`).join(""),
-    review: fact.needs.length ? `<button type="button" class="review" data-review-thread="${esc(fact.needs[0])}">Review</button>` : "",
+    review: latest && fact.needs.length ? `<button type="button" class="review" data-review-thread="${esc(fact.needs[0])}">Review</button>` : "",
   };
 }
 
@@ -96,11 +109,18 @@ function orchestratorTagsHtml(html) {
   return tagsInHtml(html, { project: new Set(catalog.projects.map((p) => p.slug)), machine: new Set(catalog.machines.map((m) => m.slug)) });
 }
 
-/** "Routed to Captain ..." under a sent message. Nothing records where the orchestrator sent it,
- * so it reads the message's tags against today's catalog, and drops out once a tag stops resolving. */
+/** "Routed to Captain ..." under a sent message. Quiet on single-machine messages whose tags already
+ * name the project without ambiguity; stays visible on multi-machine or ambiguous routes. */
 function orchestratorRoutedHtml(text) {
-  const line = routedLine(text, laneCatalog());
-  return line ? `<p class="routed">${esc(line)}</p>` : "";
+  const catalog = laneCatalog();
+  const line = routedLine(text, catalog);
+  if (!line) return "";
+  const onlineMachines = [...machines.values()].filter((m) => m.view.online).length;
+  if (onlineMachines <= 1 && typeof routePreview === "function") {
+    const routes = routePreview(text, catalog).filter((r) => r.kind !== "untagged");
+    if (routes.length && routes.every((r) => r.kind === "routed" && r.project)) return "";
+  }
+  return `<p class="routed">${esc(line)}</p>`;
 }
 
 /** Everything the orchestrator's chat draws from outside its own thread, for renderThread's key. */
@@ -112,21 +132,32 @@ threadView.addEventListener("click", (e) => {
   if (review) activate(review);
 });
 
-/** The Captains rail: a row per project with its Captain's state, opening that Captain, or starting
- * one where the project has none. */
+/** The Captains rail: a row per project sorted by urgency, opening that Captain, or starting one
+ * where the project has none. Single-machine setups omit the redundant machine name on each row. */
 function railHtml(facts) {
-  const rows = facts.map((f) => {
+  const rank = { needs_you: 0, fixing: 1, working: 2, idle: 3, finished: 4, none: 5, offline: 6 };
+  const singleMachine = typeof machines !== "undefined" && machines.size <= 1;
+  const entries = facts.map((f, index) => {
+    const captain = f.captain && f.state !== "offline" ? tabByKey(f.captain) : null;
+    const card = captain && isPlanCaptain(captain) ? captainCard(captain) : null;
+    const state = card?.state ?? f.state;
+    return { f, index, captain, card, state, order: rank[state] ?? 9 };
+  });
+  entries.sort((a, b) => a.order - b.order || a.index - b.index);
+  const rows = entries.map(({ f, captain, card, state }) => {
     const start = f.state === "none" && f.path;
     const label = f.captain ? `Open the Captain of ${f.name}` : start ? `Start a Captain for ${f.name} on ${f.machine.name}` : `${f.machine.name} is offline`;
     const data = [`data-captain-project="${esc(f.slug)}"`, `data-captain-machine="${esc(f.machine.id)}"`, f.captain && `data-captain-tab="${esc(f.captain)}"`, start && `data-captain-path="${esc(f.path)}"`].filter(Boolean).join(" ");
-    // A Captain that is here shows its card's state and word (gui-plan.js captainCard), the same as the Captains surface.
-    const captain = f.captain && f.state !== "offline" ? tabByKey(f.captain) : null;
-    const card = captain && isPlanCaptain(captain) ? captainCard(captain) : null;
-    return `<button type="button" class="captain-row" data-state="${card?.state ?? f.state}" ${data} title="${esc(label)}"${f.captain || start ? "" : " disabled"}>${captainMonoHtml(f.name)}<span class="text">
+    let sub = captainRailSub(f);
+    if (singleMachine && f.machine?.name) {
+      const prefix = `${f.machine.name} · `;
+      sub = sub.startsWith(prefix) ? sub.slice(prefix.length) : sub === f.machine.name ? "" : sub;
+    }
+    return `<button type="button" class="captain-row" data-state="${state}" ${data} title="${esc(label)}"${f.captain || start ? "" : " disabled"}>${captainMonoHtml(f.name)}<span class="text">
       <span class="top"><span class="name">${esc(f.name)}</span><span class="state">${card?.word ?? CAPTAIN_STATE_LABELS[f.state]}</span>${start ? `<span class="start">Start one</span>` : ""}</span>
-      <span class="sub">${esc(captainRailSub(f))}</span>${card ? planRailStripHtml(captain) : ""}</span></button>`;
+      ${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${card ? planRailStripHtml(captain) : ""}</span></button>`;
   });
-  return `<div class="rail-head"><h2>Captains</h2><button type="button" class="all" data-rail-projects>All projects</button></div>${rows.join("") || `<p class="rail-empty">No projects on the account's machines yet.</p>`}`;
+  return `<div class="rail-head"><h2>Captains</h2><button type="button" class="all" data-rail-projects>All projects</button><button type="button" class="rail-close" data-rail-close title="Hide Captains rail" aria-label="Hide Captains rail">&times;</button></div>${rows.join("") || `<p class="rail-empty">No projects on the account's machines yet.</p>`}`;
 }
 
 const chatEl = document.getElementById("chat");
@@ -134,13 +165,29 @@ const captainsRail = Object.assign(document.createElement("aside"), { id: "capta
 captainsRail.setAttribute("aria-label", "Captains");
 document.getElementById("chat-head").after(captainsRail);
 
+const RAIL_CLOSED_KEY = "gui-captains-rail-closed";
+const captainsRailClosed = () => {
+  try { return localStorage.getItem(RAIL_CLOSED_KEY) === "1"; } catch { return false; }
+};
+function toggleCaptainsRail(closed = !captainsRailClosed()) {
+  try {
+    if (closed) localStorage.setItem(RAIL_CLOSED_KEY, "1");
+    else localStorage.removeItem(RAIL_CLOSED_KEY);
+  } catch {}
+  renderRail();
+  if (active && typeof crumbEl !== "undefined" && typeof crumbHtml === "function" && !crumbEl.querySelector("input.rename")) {
+    crumbEl.innerHTML = crumbHtml(active, typeof subagentShown === "function" ? subagentShown() : null);
+  }
+}
+
 /** The board's rail width and the lane it leaves the chat; below that lane the rail steps aside. */
-const RAIL_WIDTH = 296;
+const RAIL_WIDTH = 280;
 const RAIL_LANE = 680;
 function renderRail() {
   const thread = getComputedStyle(threadView);
   const lane = chatEl.clientWidth - RAIL_WIDTH - parseFloat(thread.paddingLeft) - parseFloat(thread.paddingRight);
-  const on = guiOn() && !!active && isGlobalOrchestratorTab(active) && !narrow(768) && lane >= RAIL_LANE;
+  const fits = guiOn() && !!active && isGlobalOrchestratorTab(active) && !narrow(768) && lane >= RAIL_LANE;
+  const on = fits && !captainsRailClosed();
   chatEl.toggleAttribute("data-rail", on);
   captainsRail.hidden = !on;
   if (on) setHtml(captainsRail, railHtml(captainFacts()));
@@ -150,6 +197,7 @@ new ResizeObserver(renderRail).observe(chatEl);
 visibleInterval(renderRail, 30000);
 
 captainsRail.addEventListener("click", (e) => {
+  if (e.target.closest("[data-rail-close]")) return toggleCaptainsRail(true);
   if (e.target.closest("[data-rail-projects]")) return openGlobalProjects();
   const row = e.target.closest(".captain-row");
   if (!row || row.disabled) return;

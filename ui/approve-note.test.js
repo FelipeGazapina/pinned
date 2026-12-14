@@ -780,3 +780,57 @@ test("one frame without a menu while the menu is still coming down does not send
     ["prompt", "keep the old API"],
   ]);
 });
+
+/** `w` with the page's real renderSend and renderComposer, and the composer's other parts stubbed,
+ * so a test draws the composer the way the app does instead of calling renderApproval itself. */
+function withComposer(w) {
+  const nodes = {};
+  w.ctx.document.getElementById = (id) => (nodes[id] ??= { dataset: {}, innerHTML: "", setAttribute() {} });
+  const none = () => {};
+  Object.assign(w.ctx, {
+    switchDraft: none,
+    terminalMode: () => "chat",
+    traitsOn: () => ({}),
+    screenLines: () => [],
+    phaseOf: () => "needs-input",
+    setHtml: (node, html) => (node.innerHTML = html),
+    touchComposer: () => false,
+    needsMod: () => false,
+    SEND_MOD: "⌘",
+    formatTokens: String,
+    terminalOnly: () => false,
+    prOf: () => null,
+    workspaceHtml: () => "",
+    prBadge: () => "",
+    placeholderFor: () => "",
+    narrow: () => false,
+    fitPrompt: none,
+  });
+  for (const name of ["renderBanners", "renderTasks", "renderLimitNote", "renderPills", "rest", "renderAttachments", "renderMirror", "renderStash", "renderControls", "renderContext", "renderCompactPill", "renderGitAction", "renderScripts", "renderDetails", "renderDrawer", "drainIdle", "hostControls", "renderHero"]) {
+    w.ctx[name] = none;
+  }
+  w.run(
+    [
+      decl(composer, "function approvalChoices"),
+      decl(composer, "function renderPermission"),
+      // main draws Send inside renderComposer itself.
+      composer.includes("\nfunction renderSend(") ? decl(composer, "function renderSend") : "",
+      decl(composer, "function renderComposer"),
+    ].join("\n"),
+  );
+  return w;
+}
+
+test("drawing the composer shows the permission card while claude asks, and hides it once the menu is gone", () => {
+  const w = withComposer(page({ screen: PERMISSION }));
+  w.run("renderComposer(tab)");
+  assert.equal(w.ctx.approval.hidden, false, "the permission card is drawn");
+  assert.match(w.ctx.approval.innerHTML, /data-approval="accept">Approve</);
+  assert.equal(String(w.ctx.composer.dataset.asking), "true");
+
+  w.tab.term.show(WORKING);
+  w.tab.menu = null;
+  w.run("renderComposer(tab)");
+  assert.equal(w.ctx.approval.hidden, true, "the card is cleared once claude stops asking");
+  assert.equal(String(w.ctx.composer.dataset.asking), "false");
+});

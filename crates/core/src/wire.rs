@@ -239,6 +239,16 @@ pub struct TabView {
     /// `Call::Plan`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<crate::plan::PlanGlance>,
+    /// The size the tab's terminal was last given, by a start or by a resize from any client, so a
+    /// client sends its own only when it differs. An older node never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_size: Option<TermSize>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
@@ -978,8 +988,11 @@ impl Call {
         )
     }
 
-    /// Runs off the machine's call queue, which carries keystrokes in order: a run may clone a
-    /// repository for minutes, gh waits on GitHub, and the others read files or run git.
+    /// Runs off the machine's call queue, which carries keystrokes in order: a run or a clone may
+    /// clone a repository for minutes, gh waits on GitHub, and the others read files, run git or
+    /// read what changes nothing, which need not wait behind a session starting. The app's
+    /// `MAY_WAIT` in ui/transport.js lists the same calls, and runs all but `KEPT_WITH_KEYS` off
+    /// its main thread.
     pub fn may_wait(&self) -> bool {
         if let Call::ActFor { call, .. } = self {
             return serde_json::from_value::<Call>(call.clone()).is_ok_and(|call| call.may_wait());
@@ -1068,6 +1081,17 @@ impl Call {
                 | Call::McpImportable { .. }
                 | Call::EscalationRequest { .. }
                 | Call::EscalationDecision { .. }
+                | Call::Tabs
+                | Call::SyncStopped
+                | Call::SyncLimit
+                | Call::GlobalOrchestratorSettings
+                | Call::AutoArchiveSettings
+                | Call::CompactionSettings
+                | Call::SessionCosts { .. }
+                | Call::UsagePrices
+                | Call::GitRemote { .. }
+                | Call::Browse { .. }
+                | Call::Clone { .. }
         )
     }
 }
@@ -2309,6 +2333,7 @@ mod tests {
             questions: None,
             read_only: false,
             plans: vec![],
+            pty_size: None,
         }
     }
 
@@ -3122,6 +3147,28 @@ mod tests {
     #[test]
     fn list_projects_runs_off_the_sync_queue() {
         assert!(Call::ListProjects.may_wait());
+    }
+
+    #[test]
+    fn reads_that_change_nothing_and_a_clone_run_off_the_sync_queue() {
+        let path = || "/w/site".to_owned();
+        let off = [
+            Call::Tabs,
+            Call::SyncStopped,
+            Call::SyncLimit,
+            Call::GlobalOrchestratorSettings,
+            Call::AutoArchiveSettings,
+            Call::CompactionSettings,
+            Call::SessionCosts { since: 0 },
+            Call::UsagePrices,
+            Call::GitRemote { path: path() },
+            Call::Browse { path: path() },
+            Call::Clone { repo: "acme/site".into(), token: None, dest: None },
+        ];
+        let queued: Vec<&Call> = off.iter().filter(|call| !call.may_wait()).collect();
+        assert!(queued.is_empty(), "these still wait behind keystrokes: {queued:?}");
+        let typed = Call::WriteInput { tab: "tab-1".into(), data: "x".into() };
+        assert!(!typed.may_wait() && !Call::ResizePty { tab: "tab-1".into(), cols: 80, rows: 24 }.may_wait(), "keystrokes and a resize keep their order");
     }
 
     #[test]

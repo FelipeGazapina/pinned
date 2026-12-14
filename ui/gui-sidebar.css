@@ -64,8 +64,8 @@
 #hover-card .remote .name, #hover-card .remote .head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #hover-card .provider { display: flex; flex: none; }
 #hover-card .account { flex: none; max-width: 9em; padding: 0 5px; border-radius: 4px; background: var(--g-input); color: var(--g-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread-row .role { flex: none; padding: 0 5px; border-radius: 4px; background: rgb(var(--g-primary-rgb) / 0.2); color: var(--g-link); font-size: 10.5px; font-weight: 600; line-height: 16px; }
-.thread-row .role.worker { background: var(--g-input); color: var(--g-text); }
+.thread-row .role { flex: none; padding: 0 5px; border-radius: 4px; border: 1px solid rgb(var(--g-ink-rgb) / 0.08); background: rgb(var(--g-ink-rgb) / 0.03); color: var(--g-side-muted); font-size: 10px; font-weight: 500; line-height: 15px; }
+.thread-row .role.worker { background: transparent; color: var(--g-muted); }
 /* A worker sits under its Captain on a guide line, 16px further in for each level. */
 #thread-list :is(.thread-row, .settled-head).child { padding-left: calc(27px + (var(--depth) - 1) * 16px); }
 :is(.thread-row, .settled-head).child::before { content: ""; position: absolute; left: calc(12px + (var(--depth) - 1) * 16px); top: 0; bottom: 0; border-left: 1px solid rgb(var(--g-ink-rgb) / 0.12); }
@@ -292,14 +292,15 @@ body.dragging-row .settled-head.drop-target { color: var(--g-primary); }
   background: currentColor; box-shadow: 0 0 0 2px var(--g-control); }
 #side-update[data-state="downloading"] { box-shadow: inset 0 0 0 1.5px rgb(var(--g-side-fg-rgb) / 0.22); }
 
-/* The nav above the threads: one labelled row per place, its figure on the right. */
-#side-nav { flex: none; display: flex; flex-direction: column; gap: 1px; padding: 0 6px 8px; }
-.nav-row { display: flex; align-items: center; gap: 10px; width: 100%; height: 30px; padding: 0 8px; border-radius: 8px; font: inherit; color: var(--g-side-fg); text-align: left; }
-.nav-row:hover { background: var(--g-row-hover); }
-.nav-row.active { background: var(--g-row-active); }
-.nav-row .mark { display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; color: var(--g-side-muted); }
-.nav-row .mark .i { width: 15px; height: 15px; }
-.nav-row.global-row .mark { border-radius: 5px; background: var(--g-primary); color: var(--g-on-primary); }
+/* The nav above the threads: compact, low-contrast labelled rows so the thread list owns focus. */
+#side-nav { flex: none; display: flex; flex-direction: column; gap: 1px; padding: 0 6px 6px; }
+.nav-row { display: flex; align-items: center; gap: 9px; width: 100%; height: 27px; padding: 0 8px; border-radius: 7px; font: inherit; font-size: 12.5px; color: rgb(var(--g-side-fg-rgb) / 0.78); text-align: left; transition: background-color 0.12s ease, color 0.12s ease; }
+.nav-row:hover { background: var(--g-row-hover); color: var(--g-side-fg); }
+.nav-row.active { background: var(--g-row-active); color: var(--g-side-fg); font-weight: 500; }
+.nav-row .mark { display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; color: rgb(var(--g-side-muted-rgb) / 0.75); }
+.nav-row:is(:hover, .active) .mark { color: var(--g-side-fg); }
+.nav-row .mark .i { width: 14px; height: 14px; }
+.nav-row.global-row .mark { border-radius: 5px; background: rgb(var(--g-primary-rgb) / 0.16); color: var(--g-link); }
 .nav-row.global-row .mark .i { width: 12px; height: 12px; stroke-width: 2; }
 .nav-row .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-row .meta { display: flex; align-items: center; gap: 6px; flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--side-meta); }
@@ -414,13 +415,15 @@ body[data-hub="offline"] #chat-sidebar-toggle .running[data-remote] { opacity: 0
 #sidebar .brand .icon { width: 28px; height: 28px; border-radius: 6px; color: var(--g-side-muted); }
 #sidebar .side-head { padding: 0 10px 8px; }
 #sidebar .side-head .row { gap: 6px; margin: 0; }
-#sidebar .search { gap: 8px; padding: 0 10px; border: 1px solid var(--g-side-border); background: rgb(var(--g-ink-rgb) / 0.03); font-weight: 400; color: var(--g-side-muted); }
+#sidebar .search { gap: 8px; padding: 0 9px; border: 1px solid transparent; background: rgb(var(--g-ink-rgb) / 0.04); font-weight: 400; color: var(--g-side-muted); transition: border-color 0.12s ease, background-color 0.12s ease; }
+#sidebar .search:focus-within { border-color: rgb(var(--g-ink-rgb) / 0.14); background: rgb(var(--g-ink-rgb) / 0.055); }
 #sidebar .search .glyph { display: flex; flex: none; }
 #sidebar .search .glyph .i { width: 14px; height: 14px; color: inherit; }
 #sidebar .search input { padding: 0; }
-#sidebar .search kbd { flex: none; font: inherit; font-size: 11px; color: var(--side-meta); }
+#sidebar .search kbd { flex: none; font: inherit; font-size: 11px; color: var(--side-meta); opacity: 0.7; }
 #sidebar .search:has(input:not(:placeholder-shown)) kbd { display: none; }
-#sidebar #new-thread { width: 32px; height: 32px; border: 1px solid var(--g-side-border); background: rgb(var(--g-ink-rgb) / 0.03); color: var(--g-side-fg); }
+#sidebar #new-thread { width: 32px; height: 32px; border: 1px solid transparent; background: transparent; color: var(--g-side-muted); }
+#sidebar #new-thread:hover { background: var(--g-row-hover); color: var(--g-side-fg); }
 #new-thread .i { width: 15px; height: 15px; }
 
 /* "Threads in <project>", the project filter, with Add project at its end. */
@@ -436,7 +439,8 @@ body[data-hub="offline"] #chat-sidebar-toggle .running[data-remote] { opacity: 0
 /* The list: a status dot, then the title with its state and a second line, or one line for a worker. */
 #thread-list { padding: 8px 6px; }
 #thread-list .thread-row:is(.tall, .line, .slim) { flex-direction: row; justify-content: flex-start; gap: 9px; height: auto; margin: 0; border-radius: 8px; opacity: 1; }
-#thread-list .thread-row.tall { align-items: flex-start; padding: 6px 8px; }
+#thread-list .thread-row.tall { align-items: flex-start; padding: 7px 9px; }
+#thread-list .thread-row.active { background: rgb(var(--g-side-fg-rgb) / 0.085); box-shadow: inset 0 0 0 1px rgb(var(--g-ink-rgb) / 0.05); }
 #thread-list .thread-row.tall > .status-glyph { margin-top: 4px; }
 #thread-list .thread-row .lines { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 1px; }
 #thread-list .thread-row .l1 { display: flex; align-items: center; gap: 6px; height: auto; min-width: 0; font-size: inherit; color: inherit; }
@@ -447,7 +451,8 @@ body[data-hub="offline"] #chat-sidebar-toggle .running[data-remote] { opacity: 0
 #thread-list .thread-row .stamp.status.info { color: var(--g-blue); }
 #thread-list .thread-row .stamp.status:is(.warning, .limited, .input), #thread-list .thread-row .stamp.when.unread { color: var(--g-warning-fg); }
 #thread-list .thread-row .stamp.status.error { color: var(--g-error); }
-#thread-list .thread-row .l3 { display: flex; align-items: center; gap: 6px; height: auto; min-width: 0; margin: 0; overflow: hidden; white-space: nowrap; font-size: 11.5px; color: var(--side-meta); }
+#thread-list .thread-row .l3 { display: flex; align-items: center; gap: 6px; height: auto; min-width: 0; margin: 1px 0 0; overflow: hidden; white-space: nowrap; font-size: 11px; color: var(--side-meta); opacity: 0.56; transition: opacity 0.14s ease; }
+#thread-list .thread-row:is(:hover, .active, :focus-visible) .l3 { opacity: 0.92; }
 #thread-list .thread-row .l3 > * { flex: none; }
 #thread-list .thread-row .l3 > :is(.branch, .project) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: inherit; font-weight: 400; }
 #thread-list .thread-row .l3 .branch { display: flex; gap: 0; }

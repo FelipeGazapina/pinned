@@ -557,6 +557,25 @@ test("an agent's change of the Claude Code memory switches reads as their labels
   ]);
 });
 
+test("cleanup_worktrees saves, inherits, resets and leaves the profile alone", () => {
+  const { tasteSaveCalls, tasteSetField, tasteResetField, tasteResolve, tasteProfile, tasteApplyProfile, tasteProposal } = taste();
+  const cleaning = (projects = {}) => ({ ...defaults(projects), orchestrator: { ...fixture.presets.balanced, cleanup_worktrees: true }, captains: { ...fixture.presets.balanced, cleanup_worktrees: true } });
+  const saved = cleaning();
+  assert.deepEqual(here(tasteSaveCalls(saved, tasteSetField(saved, captains, "cleanup_worktrees", false))), [{ cmd: "set_taste", scope: { kind: "captains" }, patch: { cleanup_worktrees: false } }]);
+  const draft = tasteSetField(saved, site, "cleanup_worktrees", false);
+  assert.deepEqual(here(draft.projects), { [SITE]: { cleanup_worktrees: false } });
+  assert.equal(tasteResolve(draft, site).cleanup_worktrees, false);
+  const stored = cleaning({ [SITE]: { cleanup_worktrees: false } });
+  const back = tasteResetField(stored, site, "cleanup_worktrees");
+  assert.equal(tasteResolve(back, site).cleanup_worktrees, true);
+  assert.deepEqual(here(tasteSaveCalls(stored, back)), [{ cmd: "reset_taste_field", scope: site, field: "cleanup_worktrees" }]);
+  assert.equal(tasteProfile({ ...fixture.presets.balanced, cleanup_worktrees: false }), "balanced");
+  const applied = tasteApplyProfile({ ...cleaning(), captains: { ...fixture.presets.economical, cleanup_worktrees: false } }, captains, "aggressive");
+  assert.deepEqual([tasteProfile(applied.captains), applied.captains.cleanup_worktrees], ["aggressive", false]);
+  const proposal = tasteProposal(saved, "set_taste", { scope: captains, patch: { cleanup_worktrees: false } });
+  assert.deepEqual(here(proposal.rows), [{ field: "cleanup_worktrees", label: "Clean up worktrees and builds", now: "On", next: "Off" }]);
+});
+
 test("the box budget stepper goes from no cap up to US$ 0.20 first", () => {
   const { tasteStep } = taste();
   assert.equal(tasteStep("box_budget_cents", 0, 1), 20);

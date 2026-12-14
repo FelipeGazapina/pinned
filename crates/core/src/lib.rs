@@ -46,6 +46,7 @@ pub mod marks;
 pub mod mcp;
 pub mod memory;
 pub mod menu_watch;
+pub mod method;
 pub mod mirror;
 pub mod model2vec;
 pub mod observability;

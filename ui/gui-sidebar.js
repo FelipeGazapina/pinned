@@ -769,10 +769,11 @@ function projectHead(key, roots, kids) {
   const running = all.filter((t) => ["working", "delegating"].includes(phaseOf(t))).length;
   const names = [...new Set(all.map((t) => machineName(t.machine)))];
   const where = names.join(", ");
+  const multiMachine = machines.size > 1 || all.some((t) => t.machine !== LOCAL);
   const meta = [
     queued ? `<span class="state queued">${queued} queued</span>` : "",
     running ? `<span class="state running">${running} running</span>` : "",
-    `<span class="where" title="${esc(where)}">${projectMachinesHtml(names)}</span>`,
+    multiMachine ? `<span class="where" title="${esc(where)}">${projectMachinesHtml(names)}</span>` : "",
   ].filter(Boolean).join(`<span class="sep" aria-hidden="true">·</span>`);
   const spent = projectCostLabel(roots);
   const name = projectName(roots[0]);
@@ -2449,7 +2450,7 @@ function drawNav() {
   else orchestrator.removeAttribute("aria-disabled");
   orchestrator.title = away ? `${machineName(host)} is offline, so the orchestrator can't open` : "";
   setText(orchestrator.querySelector(".name"), globalSettings.name);
-  setText(orchestrator.querySelector(".host"), host ? `${machineName(host)}${away ? " · offline" : ""}` : "");
+  setText(orchestrator.querySelector(".host"), host && (away || machines.size > 1) ? `${machineName(host)}${away ? " · offline" : ""}` : "");
   drawCount(orchestrator.querySelector(".count"), counts.orchestrator, `${counts.orchestrator} ${counts.orchestrator === 1 ? "report" : "reports"} from the Captains you haven't read`);
   drawCount(navRow("needs-you").querySelector(".count"), counts.needsYou, `${counts.needsYou} waiting on you`);
   const reviews = navRow("pull-requests").querySelector(".meta");

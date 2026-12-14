@@ -132,6 +132,7 @@ pub fn parse_request(args: &Value) -> Result<Request, String> {
         plan_step: optional_str(&args["planStep"]),
         profile: optional_str(&args["profile"]),
         then,
+        isolation_asked: args.get("isolation").is_some_and(|isolation| !isolation.is_null()),
     };
     crate::chain::admit(&request)?;
     Ok(request)

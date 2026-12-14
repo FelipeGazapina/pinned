@@ -383,6 +383,10 @@ pub struct Request {
     /// `chain::admit` refuses it until U12.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub then: Vec<String>,
+    /// The call named `isolation`. pinned settles a request that did not, and a worktree it chose
+    /// falls back to the shared folder where none can be made.
+    #[serde(skip)]
+    pub isolation_asked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,6 +485,9 @@ pub struct Task {
     pub delivered_at: Option<u64>,
     /// This task's folder is a worktree `new_worktree` made.
     pub isolated: bool,
+    /// This task may edit `cwd` itself, outside a worktree. Set only for shared writers so a
+    /// worktree worker in flight or in a thread never blocks another checkout's writer.
+    pub(crate) shared_editor: bool,
     /// `tab:<id>` or `task:<id>` of the session that started it. Idempotency and ownership use it.
     pub caller_key: String,
     pub client_request_id: Option<String>,
@@ -667,6 +674,8 @@ pub struct SpawnSpec<'a> {
     pub sock: &'a Path,
     pub task_id: &'a str,
     pub reminders: bool,
+    /// pinned's own plugin, which a headless Claude Code child loads with `--plugin-dir`.
+    pub plugin_dir: Option<&'a Path>,
 }
 
 mod catalog;
@@ -774,6 +783,18 @@ mod tests {
             sock: Path::new("/tmp/pinned.sock"),
             task_id: "task-1",
             reminders: true,
+            plugin_dir: None,
+        }
+    }
+
+    #[test]
+    fn a_headless_claude_child_loads_pinneds_plugin_and_the_others_take_no_plugin_flag() {
+        let plugin = SpawnSpec { plugin_dir: Some(Path::new("/opt/pinned/plugin")), ..spec("do the thing", Access::Auto) };
+        let claude = driver_args(Provider::Claude, &plugin);
+        assert!(claude.windows(2).any(|pair| pair == ["--plugin-dir", "/opt/pinned/plugin"]), "{claude:?}");
+        assert!(!driver_args(Provider::Claude, &spec("do the thing", Access::Auto)).iter().any(|arg| arg == "--plugin-dir"));
+        for provider in [Provider::Codex, Provider::Cursor] {
+            assert!(!driver_args(provider, &plugin).concat().contains("/opt/pinned/plugin"), "{provider:?}");
         }
     }
 
@@ -1019,6 +1040,7 @@ mod tests {
                     boxed: None,
                 },
                 isolation: Isolation::Worktree,
+                isolation_asked: true,
                 mode: Mode::Wait,
                 timeout_ms: 5000,
                 budget_ms: Some(90_000),
@@ -1082,6 +1104,7 @@ mod tests {
                     boxed: None,
                 },
                 isolation: Isolation::Shared,
+                isolation_asked: false,
                 mode: Mode::Async,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 budget_ms: None,

@@ -205,6 +205,9 @@ pub struct NewStep {
 pub struct CloseCall {
     pub plan: String,
     pub reason: String,
+    /// The user dropped the request, so review findings left open do not hold the close.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
 }
 
 /// What a linked task looks like now. Built by the caller from the task registry; this module never looks one up.
@@ -223,6 +226,8 @@ pub struct TaskFacts {
     pub ended_at: Option<u64>,
     /// The worker's thread title, else its model. Text from outside: clipped when a step shows it.
     pub by: Option<String>,
+    /// The findings its last review round left open.
+    pub open_findings: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +420,11 @@ fn retry_name(title: &str) -> String {
 /// Every id a plan's lists and steps link to a task: the list's task and each step's own.
 pub fn linked_task_ids(plans: &CaptainPlans) -> Vec<String> {
     plans.plans.iter().flat_map(linked_tasks).collect()
+}
+
+/// Every task id linked to `plan_id` (its lists, steps, and fix steps).
+pub fn linked_tasks_of(plans: &CaptainPlans, plan_id: &str) -> Vec<String> {
+    plans.plans.iter().find(|p| p.id == plan_id).map(linked_tasks).unwrap_or_default()
 }
 
 /// Closes a plan. Returns the answer text.
@@ -651,7 +661,10 @@ fn fix_on(
         .into_iter()
         .find(|s| s.id == call.step)
         .map_or(State::Pending, |s| s.state);
-    if state != State::Failed {
+    let has_open_findings = find_step(&plans.plans[pi].lists, &call.step)
+        .and_then(|s| step_open_findings(s, facts))
+        .is_some();
+    if state != State::Failed && !has_open_findings {
         return Err(format!(
             "{} is not failed (it reads {}), so it cannot get a fix. Nothing changed.",
             call.step,
@@ -737,6 +750,29 @@ fn close_on(
                 "cannot close {} yet: cancel {task} first, or wait for it. Nothing changed.",
                 plan.id
             ));
+        }
+    }
+    if !call.dropped {
+        for list in &plan.lists {
+            for step in &list.steps {
+                if let Some((task, open)) = step_open_findings(step, facts) {
+                    return Err(format!(
+                        "cannot close {} yet: the review of {task} left {open} finding{} open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.",
+                        plan.id,
+                        if open == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            if let Some(task) = list.task.as_deref() {
+                let open = facts.iter().find(|f| f.id == task).map_or(0, |f| f.open_findings);
+                if open > 0 && !list_finding_cleared(list, task, facts) {
+                    return Err(format!(
+                        "cannot close {} yet: the review of {task} left {open} finding{} open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.",
+                        plan.id,
+                        if open == 1 { "" } else { "s" }
+                    ));
+                }
+            }
         }
     }
     let plan_id = plan.id.clone();
@@ -1626,6 +1662,51 @@ fn word(s: &StepView) -> String {
     }
 }
 
+/// The open review findings still blocking `step`, if any. Every step in the latest fix branch is
+/// checked so a clean trailing step cannot mask an earlier step's findings, and a fix branch only
+/// clears `step`'s own findings once at least one fix step finished cleanly.
+fn step_open_findings<'a>(step: &'a Step, facts: &[TaskFacts]) -> Option<(&'a str, usize)> {
+    if let Some(fix) = step.fixes.last() {
+        for sub in &fix.steps {
+            if let Some(found) = step_open_findings(sub, facts) {
+                return Some(found);
+            }
+        }
+        if fix.steps.iter().any(|sub| step_completed_clean(sub, facts)) {
+            return None;
+        }
+    }
+    let task = step.task.as_deref()?;
+    let open = facts.iter().find(|f| f.id == task).map_or(0, |f| f.open_findings);
+    (open > 0).then_some((task, open))
+}
+
+fn step_completed_clean(step: &Step, facts: &[TaskFacts]) -> bool {
+    if let Some(fix) = step.fixes.last() {
+        if fix.steps.iter().any(|sub| step_completed_clean(sub, facts)) {
+            return true;
+        }
+    }
+    step.task
+        .as_deref()
+        .and_then(|id| facts.iter().find(|f| f.id == id))
+        .is_some_and(|f| f.work == Work::ResultAvailable && f.review != Review::Redone && f.open_findings == 0)
+}
+
+/// Whether a step under `list` finished a clean follow-up task after `list_task` ended.
+fn list_finding_cleared(list: &List, list_task: &str, facts: &[TaskFacts]) -> bool {
+    let list_ended = facts.iter().find(|f| f.id == list_task).and_then(|f| f.ended_at).unwrap_or(0);
+    list.steps.iter().any(|step| {
+        step_completed_clean(step, facts)
+            && step
+                .task
+                .as_deref()
+                .and_then(|id| facts.iter().find(|f| f.id == id))
+                .is_some_and(|f| f.ended_at.unwrap_or(0) >= list_ended)
+            || step.fixes.last().is_some_and(|fix| fix.steps.iter().any(|sub| step_completed_clean(sub, facts)))
+    })
+}
+
 fn linked_tasks(plan: &Plan) -> Vec<String> {
     fn walk(steps: &[Step], out: &mut Vec<String>) {
         for s in steps {
@@ -1885,6 +1966,7 @@ mod tests {
             CloseCall {
                 plan: plan_id.into(),
                 reason: reason.into(),
+                dropped: false,
             },
             facts,
             now,
@@ -1977,6 +2059,7 @@ mod tests {
             cost: None,
             ended_at: None,
             by: None,
+            open_findings: 0,
         }
     }
 
@@ -2543,6 +2626,79 @@ mod tests {
             State::Pending,
             "a closed plan keeps its steps"
         );
+    }
+
+    fn with_findings(id: &str, open: usize) -> TaskFacts {
+        TaskFacts {
+            open_findings: open,
+            ..ended(id, Work::ResultAvailable, 4)
+        }
+    }
+
+    fn close_dropped(plans: &mut CaptainPlans, facts: &[TaskFacts]) -> Result<String, String> {
+        close(
+            plans,
+            CloseCall {
+                plan: "p1".into(),
+                reason: "The user dropped it.".into(),
+                dropped: true,
+            },
+            facts,
+            5,
+        )
+    }
+
+    #[test]
+    fn close_is_refused_while_the_latest_task_s_review_left_findings_open() {
+        let mut p = linked("t1");
+        let before = bytes(&p);
+        assert_eq!(
+            close_on(&mut p, "p1", "Done", &[with_findings("t1", 2)], 5),
+            Err("cannot close p1 yet: the review of t1 left 2 findings open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.".to_string())
+        );
+        assert_eq!(bytes(&p), before);
+
+        let mut list_task = three_steps();
+        list_task.plans[0].lists[0].task = Some("t2".into());
+        assert_eq!(
+            close_on(&mut list_task, "p1", "Done", &[with_findings("t2", 1)], 5),
+            Err("cannot close p1 yet: the review of t2 left 1 finding open. Delegate the fix again with planStep, add steps with plan_fix, or pass dropped: true if the user dropped the request. Nothing changed.".to_string())
+        );
+    }
+
+    #[test]
+    fn close_is_accepted_once_a_later_fix_passes_its_review() {
+        let mut p = linked("t1");
+        let open = [with_findings("t1", 2)];
+        // plan_fix works directly on a Done step whose review left findings open.
+        fix_on(&mut p, "s1", &["Patch", "Verify"], &open, 3).unwrap();
+        p.plans[0].lists[0].steps[0].fixes[0].steps[0].task = Some("t3".into());
+        p.plans[0].lists[0].steps[0].fixes[0].steps[1].task = Some("t4".into());
+        // A clean trailing step cannot mask an earlier fix step's open finding.
+        let still_open = [with_findings("t1", 2), with_findings("t3", 1), with_findings("t4", 0)];
+        assert!(close_on(&mut p, "p1", "Fixed", &still_open, 5).unwrap_err().contains("review of t3 left 1 finding open"));
+        // A cancelled retry does not clear the original finding.
+        let cancelled = [with_findings("t1", 2), ended("t3", Work::Cancelled, 4), ended("t4", Work::Cancelled, 4)];
+        assert!(close_on(&mut p, "p1", "Fixed", &cancelled, 5).unwrap_err().contains("review of t1 left 2 findings open"));
+        // Once all fix steps pass with zero findings, close succeeds.
+        let clean = [with_findings("t1", 2), with_findings("t3", 0), with_findings("t4", 0)];
+        let answer = close_on(&mut p, "p1", "Fixed", &clean, 5).unwrap();
+        assert!(answer.starts_with("Closed p1.\n"), "{answer}");
+
+        // A step-level follow-up clears a list-level finding without re-delegating the whole list.
+        let mut list_task = three_steps();
+        list_task.plans[0].lists[0].task = Some("t2".into());
+        list_task.plans[0].lists[0].steps[0].task = Some("t5".into());
+        let cleared = [with_findings("t2", 1), TaskFacts { ended_at: Some(6), ..with_findings("t5", 0) }];
+        assert!(close_on(&mut list_task, "p1", "Fixed", &cleared, 7).unwrap().starts_with("Closed p1.\n"));
+    }
+
+    #[test]
+    fn close_with_dropped_is_accepted_over_open_findings() {
+        let mut p = linked("t1");
+        let answer = close_dropped(&mut p, &[with_findings("t1", 3)]).unwrap();
+        assert!(answer.starts_with("Closed p1.\n"), "{answer}");
+        assert_eq!(plan_of(&p, "p1").closed.as_deref(), Some("The user dropped it."));
     }
 
     // ---- bounds ----

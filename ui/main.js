@@ -117,6 +117,8 @@ function setTabs(machine, views, { forget = true } = {}) {
   if (!m) return;
   views = views.filter((v) => !closing.has(keyOf(machine, v.id)));
   m.tabs = views;
+  // Tabs taken away and not forgotten went with their machine going offline: it has not listed them.
+  m.listed = forget;
   const keep = new Set(views.map((v) => keyOf(machine, v.id)));
   const shown = active;
   if (shown?.machine === machine && !keep.has(shown.key)) lost = { machine, key: shown.key, session: shown.view.session ?? null };
@@ -147,7 +149,22 @@ function setTabs(machine, views, { forget = true } = {}) {
  * comes back on screen, unless another thread was picked meanwhile. */
 let lost = null;
 
-const refreshTabs = async (machine) => setTabs(machine, await callOn(machine, { cmd: "tabs" }));
+// `tabs` calls run at once, so their replies can come back out of order: one asked before the
+// list on screen is older than it, and would bring back a tab closed since.
+let tabsAsked = 0;
+const tabsShown = new Map();
+const refreshTabs = async (machine) => {
+  const asked = ++tabsAsked;
+  const views = await callOn(machine, { cmd: "tabs" });
+  if (asked < (tabsShown.get(machine) ?? 0)) return;
+  tabsShown.set(machine, asked);
+  setTabs(machine, views);
+};
+// A list the machine or the hub pushes is newer than every reply asked before it.
+const showPushedTabs = (machine, views) => {
+  tabsShown.set(machine, ++tabsAsked);
+  setTabs(machine, views);
+};
 
 const tabListed = [];
 const TAB_LIST_WAIT_MS = 2000;
@@ -937,7 +954,11 @@ function withHistory(term, resize) {
   if (none) term.options.scrollback = 0;
 }
 
-// A hidden terminal can't measure itself, so each tab fits when it is shown.
+// A hidden terminal can't measure itself, so each tab fits when it is shown. Its session is told
+// the size unless its machine reports the pty at that size already and this client has not sent
+// another size since (or had a send fail): every device on the tab shares the pty, a program may
+// draw nothing when another device resizes it, and a quick resize out and back can beat the tab
+// list back from the machine. A machine that reports no size is always told.
 function refit(tab) {
   if (!tab || tab.el.hidden || document.body.dataset.view !== "expanded") return;
   // The app view lays the terminal out under its closed drawer, where nobody can see or scroll it.
@@ -948,7 +969,13 @@ function refit(tab) {
   const dims = tab.term.element ? tab.fit.proposeDimensions() : measured(tab);
   if (!dims || dims.cols < MIN_TERM_COLS || dims.rows < MIN_TERM_ROWS) return;
   withHistory(tab.term, () => (tab.term.element ? tab.fit.fit() : tab.term.resize(dims.cols, dims.rows)));
-  if (tab.view.running) callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {});
+  const pty = tab.view.pty_size;
+  const size = `${tab.term.cols}x${tab.term.rows}`;
+  if (!tab.view.running || (pty?.cols === tab.term.cols && pty?.rows === tab.term.rows && (tab.sent === undefined || tab.sent === size))) return;
+  tab.sent = size;
+  callOn(tab.machine, { cmd: "resize_pty", tab: tab.view.id, cols: tab.term.cols, rows: tab.term.rows }).catch(() => {
+    if (tab.sent === size) tab.sent = null;
+  });
 }
 
 function render() {
@@ -1351,7 +1378,7 @@ document.addEventListener("paste", (e) => {
 
 function onMachineEvent(machine, event) {
   if (!machines.has(machine)) return;
-  if (event.kind === "tabs") return setTabs(machine, event.tabs);
+  if (event.kind === "tabs") return showPushedTabs(machine, event.tabs);
   if (event.kind === "thread") return onThreadEvent(machine, event);
   if (event.kind === "skills-changed") return skillsChanged(machine);
   if (event.kind === "tastes-changed") return tastesChanged();
@@ -1714,7 +1741,7 @@ function showMachines(list, tabsByMachine) {
     if (known) known.view = view;
     else machines.set(view.id, { view, tabs: [], transport: hub.transport(view.id), usage: {} });
     if (!view.online) setTabs(view.id, [], { forget: false });
-    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) setTabs(view.id, tabsByMachine[view.id]);
+    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) showPushedTabs(view.id, tabsByMachine[view.id]);
     else if (!wasOnline) refreshTabs(view.id).catch(console.warn);
     if (view.online && !wasOnline) retryUploadImages();
     if (view.online && !wasOnline) refreshSyncStopped(view.id);

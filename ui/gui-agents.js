@@ -243,10 +243,12 @@ function workersBlockHtml(tab, t, home = true) {
   const working = s.working ? `<span class="workers-working">${s.working} working${s.since ? ` · ${tickerHtml(s.since, workersClock(tab, all))}` : ""}</span>` : "";
   const needs = s.needs ? `<span class="workers-needs">${s.needs} needs you</span>` : "";
   const open = !!t?.open.has("workers:finished");
+  const urgent = s.needs > 0 || rows.some((r) => r.state === "failed");
+  const expanded = urgent ? !t?.open.has("workers:open") : !!t?.open.has("workers:open");
   const fold = folded.length
     ? `<button type="button" class="workers-finished" data-toggle="workers:finished" aria-expanded="${open}">${icon("chevron-right", "chev")}<span>${folded.length} finished</span></button>${open ? folded.map((row) => workerRowHtml(tab, row, t)).join("") : ""}`
     : "";
-  return `<section class="workers" aria-label="Workers"><div class="workers-head">${icon("worker", "lead")}<span class="workers-title">Workers</span><span class="workers-count">${s.done} of ${s.total} done</span><span class="spacer"></span>${working}${needs}</div>
+  return `<section class="workers" data-expanded="${expanded}" aria-label="Workers"><div class="workers-head"><button type="button" class="workers-toggle" data-toggle="workers:open" aria-expanded="${expanded}" aria-label="${expanded ? "Collapse workers" : "Expand workers"}"></button>${icon("worker", "lead")}<span class="workers-title">Workers</span><span class="workers-count">${s.done} of ${s.total} done</span><span class="spacer"></span>${working}${needs}${icon("chevron-right", "chev")}</div>
     <div class="worker-rows">${rows.map((row) => workerRowHtml(tab, row, t)).join("")}${fold}</div></section>`;
 }
 

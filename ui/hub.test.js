@@ -11,7 +11,7 @@ const here = (value) => JSON.parse(JSON.stringify(value));
 
 /** hub.js signed in with login "login", on sockets the test plays the hub on. `passwords` are what
  * the user types at each prompt, null for Cancel. */
-function app(passwords) {
+function app(passwords, pinnedPerf) {
   const sockets = [];
   const asked = [];
   class WebSocket {
@@ -28,7 +28,7 @@ function app(passwords) {
   }
   const locked = passwords && (async (error) => (asked.push(error), passwords.shift()));
   // A reconnect runs at once; the 20 s deadline on each try never comes.
-  const context = { WebSocket, setTimeout: (run, ms) => (ms === 20000 ? 0 : run()), clearTimeout() {}, locked, atob };
+  const context = { WebSocket, setTimeout: (run, ms) => (ms === 20000 ? 0 : run()), clearTimeout() {}, locked, atob, pinnedPerf, performance };
   vm.createContext(context);
   vm.runInContext(`${hubSrc}\nthis.hub = new Hub("https://hub.example", "login", locked ? { locked } : {});`, context);
   const open = () => {
@@ -118,4 +118,32 @@ test("an attached tab's output reaches its terminal as the bytes the session wro
   ws.onmessage({ data: JSON.stringify({ type: "event", machine: "imac", event: { kind: "output", tab: "tab-3", data: Buffer.from(output).toString("base64") } }) });
   ws.onmessage({ data: JSON.stringify({ type: "event", machine: "imac", event: { kind: "output", tab: "tab-4", data: Buffer.from("other").toString("base64") } }) });
   assert.deepEqual(written, [[...Buffer.from(output)]]);
+});
+
+test("pinnedPerf sees each hub call with its target and each event frame under its kind", async () => {
+  const started = [];
+  const frames = [];
+  const perf = {
+    startRpc(transport, op, call) {
+      started.push([transport, op, call ?? null]);
+      return () => {};
+    },
+    recordWsFrame(bytes, parseMs, dispatchMs, frameType) {
+      frames.push(frameType);
+    },
+  };
+  const { hub, open, answer } = app(null, perf);
+  const ws = open();
+  hub.call("imac", { cmd: "thread", tab: "t-1" });
+  hub.call("mini", { cmd: "thread", tab: "t-1" });
+  hub.hub({ cmd: "pr_status", tab: "t-2", pr: "https://github.com/o/r/pull/3" });
+  answer(ws, { id: 1, ok: null });
+  ws.onmessage({ data: JSON.stringify({ type: "event", machine: "imac", event: { kind: "usage" } }) });
+  ws.onmessage({ data: JSON.stringify({ type: "machines", machines: [], tabs: {} }) });
+  assert.deepEqual(here(started), [
+    ["remote", "thread", { cmd: "thread", tab: "t-1", machine: "imac" }],
+    ["remote", "thread", { cmd: "thread", tab: "t-1", machine: "mini" }],
+    ["hub", "pr_status", { cmd: "pr_status", tab: "t-2", pr: "https://github.com/o/r/pull/3" }],
+  ]);
+  assert.deepEqual(frames, ["hello", "reply", "event:usage", "machines"]);
 });

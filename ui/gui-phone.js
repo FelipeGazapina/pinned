@@ -15,31 +15,57 @@ const PHONE_TABS = [
   { screen: "orchestrator", label: "Orchestrator", icon: "side-bot" },
   { screen: "more", label: "More", icon: "phone-more" },
 ];
+const PHONE_TEAM_TABS = [
+  { screen: "calls", label: "Calls", icon: "side-inbox" },
+  { screen: "board", label: "Board", icon: "phone-board" },
+  { screen: "team", label: "Team", icon: "phone-team" },
+  { screen: "more", label: "More", icon: "phone-more" },
+];
+const PHONE_TEAM_SUBPAGES = new Set(["team-bot", "team-bot-new", "team-group", "team-invites"]);
 Object.assign(ICON_PATHS, {
   "phone-threads": `<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>`,
   "phone-more": `<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>`,
+  "phone-board": `<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="14" rx="1.5"/>`,
+  "phone-team": `<circle cx="9" cy="8" r="3"/><path d="M3 19a6 6 0 0 1 12 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.5a4.5 4.5 0 0 1 5 4.5"/>`,
 });
 
 /** The screen for `phone` (at phone width in the app view), the `page` shown (a shell page's name or
- * "settings"), whether the thread `list` is up, and the open `tab`; null when not a phone. */
-function phoneScreenOf({ phone, page, list, tab }) {
+ * "settings"), whether the thread `list` is up, the open `tab`, and whether a `team` workspace is
+ * current; null when not a phone. */
+function phoneScreenOf({ phone, page, list, tab, team = false }) {
   if (!phone) return null;
+  if (team) {
+    if (list) return "team";
+    if (page === "team-calls" || page === "team-run") return "calls";
+    if (page === "team-board") return "board";
+    if (PHONE_TEAM_SUBPAGES.has(page)) return "team";
+    if (page) return "more";
+    return "calls";
+  }
   if (page === "needs-you") return "needs-you";
   if (page) return "more";
   if (list || !tab) return "threads";
   return isGlobalOrchestratorTab(tab) ? "orchestrator" : "thread";
 }
-/** The tab bar shows on the four tab screens, and not while the keyboard is up. */
-const phoneTabsShown = (screen, typing) => !typing && PHONE_TABS.some((t) => t.screen === screen);
+/** The tab bar shows on the four tab screens (personal or team), and not while the keyboard is up. */
+const phoneTabsShown = (screen, typing) => !typing && (PHONE_TABS.some((t) => t.screen === screen) || PHONE_TEAM_TABS.some((t) => t.screen === screen));
 
 const PHONE_TYPING = "textarea, [contenteditable]:not([contenteditable='false']), input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=range], [type=color], [type=file])";
 /** A touch screen raises its keyboard for a focused text field. */
 const phoneTyping = () => matchMedia("(pointer: coarse)").matches && !!document.activeElement?.matches?.(PHONE_TYPING);
-const phoneState = () => ({ phone: guiOn() && narrow(PHONE_MAX), page: shellPage() ?? (settingsOpen() ? "settings" : null), list: ui.sidebarOpen, tab: active });
+const phoneInTeam = () => (typeof teamsCurrent === "function" ? !!teamsCurrent() : document.body.dataset.team === "on");
+const phoneState = () => ({ phone: guiOn() && narrow(PHONE_MAX), page: shellPage() ?? (settingsOpen() ? "settings" : null), list: ui.sidebarOpen, tab: active, team: phoneInTeam() });
 const phoneScreen = () => phoneScreenOf(phoneState());
 
 /** Shows `screen` with the openers the desktop uses; "thread" is the open thread. */
 function phoneGo(screen) {
+  if (screen === "calls") return openPage("team-calls");
+  if (screen === "board") return openPage("team-board");
+  if (screen === "team") {
+    toggleSidebar(true);
+    phoneSync();
+    return;
+  }
   if (screen === "needs-you" || screen === "more") return openPage(screen);
   if (screen === "orchestrator") return openGlobalChat();
   if (shellPage() || settingsOpen()) {
@@ -51,7 +77,15 @@ function phoneGo(screen) {
 }
 
 const phoneTabsEl = document.getElementById("phone-tabs");
-phoneTabsEl.innerHTML = PHONE_TABS.map((t) => `<button type="button" data-phone-tab="${t.screen}">${icon(t.icon)}<span class="label">${t.label}</span>${t.screen === "needs-you" ? `<span class="badge" hidden></span>` : ""}</button>`).join("");
+function renderPhoneTabButtons(team) {
+  const mode = team ? "team" : "personal";
+  if (phoneTabsEl.dataset.mode === mode) return;
+  phoneTabsEl.dataset.mode = mode;
+  const list = team ? PHONE_TEAM_TABS : PHONE_TABS;
+  const badgeFor = team ? "calls" : "needs-you";
+  phoneTabsEl.innerHTML = list.map((t) => `<button type="button" data-phone-tab="${t.screen}">${icon(t.icon)}<span class="label">${t.label}</span>${t.screen === badgeFor ? `<span class="badge" hidden></span>` : ""}</button>`).join("");
+}
+renderPhoneTabButtons(false);
 phoneTabsEl.addEventListener("click", (e) => {
   const tab = e.target.closest("[data-phone-tab]")?.dataset.phoneTab;
   if (!tab) return;
@@ -60,17 +94,58 @@ phoneTabsEl.addEventListener("click", (e) => {
 });
 
 function drawPhoneTabs(screen) {
+  const team = phoneInTeam();
+  renderPhoneTabButtons(team);
   for (const b of phoneTabsEl.querySelectorAll("[data-phone-tab]")) {
     if (b.dataset.phoneTab === screen) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
   }
-  const n = navCounts().needsYou;
+  const n = team ? (typeof tcCallsForMe === "function" ? tcCallsForMe().length : 0) : navCounts().needsYou;
   const badge = phoneTabsEl.querySelector(".badge");
-  badge.hidden = !n;
-  setText(badge, n ? String(n) : "");
-  const tab = phoneTabsEl.querySelector('[data-phone-tab="needs-you"]');
-  tab.setAttribute("aria-label", n ? `Needs you, ${n} waiting` : "Needs you");
+  if (badge) {
+    badge.hidden = !n;
+    setText(badge, n ? String(n) : "");
+  }
+  const key = team ? "calls" : "needs-you";
+  const label = team ? "Calls" : "Needs you";
+  const tab = phoneTabsEl.querySelector(`[data-phone-tab="${key}"]`);
+  if (tab) tab.setAttribute("aria-label", n ? `${label}, ${n} waiting` : label);
 }
+
+/** Quick workspace switcher pill on mobile Threads and bottom sheet for switching between personal and teams. */
+const phoneSpaceEl = document.getElementById("phone-space");
+function drawPhoneSpace() {
+  if (!phoneSpaceEl) return;
+  const available = typeof teamsWhereHtml === "function";
+  phoneSpaceEl.hidden = !available || phoneInTeam();
+  if (phoneSpaceEl.hidden) return;
+  const label = typeof TEAMS_TEXT !== "undefined" ? TEAMS_TEXT.justMe : "Just me";
+  setHtml(phoneSpaceEl, `<span class="label">${esc(label)}</span>${icon("chevron-down", "chev")}`);
+}
+
+function openPhoneWorkspaceSheet() {
+  if (typeof openSheet !== "function" || typeof teamsWhereHtml !== "function") return phoneGo("more");
+  const sheet = openSheet({
+    label: typeof TEAMS_TEXT !== "undefined" ? TEAMS_TEXT.where : "Where you work",
+    content: `<div class="more-list">${teamsWhereHtml()}</div>`,
+    className: "phone-where-sheet",
+  });
+  const refresh = () => {
+    const slot = sheet.el.querySelector(".more-list");
+    if (slot) slot.innerHTML = teamsWhereHtml();
+  };
+  if (typeof teamsList === "function") teamsList().then(refresh, () => {});
+  sheet.el.addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-team-pick]");
+    if (typeof teamsWhereClick !== "function" || !teamsWhereClick(e)) return;
+    sheet.close();
+    if (pick && !pick.dataset.teamPick) phoneGo("threads");
+  });
+}
+
+document.addEventListener("click", (e) => {
+  if (e.target.closest?.("[data-phone-space]")) openPhoneWorkspaceSheet();
+});
 
 /** The project filter as chips: All projects, each project, and Add project at the end. */
 const phoneChips = document.getElementById("phone-chips");
@@ -106,6 +181,7 @@ function phoneSync() {
   body.toggleAttribute("data-phone-tabs", !!screen && phoneTabsShown(screen, phoneTyping()));
   if (!screen || !phoneLoaded) return;
   drawPhoneTabs(screen);
+  if (typeof drawPhoneSpace === "function") drawPhoneSpace();
   if (screen === "threads") {
     drawPhoneChips();
     sidebarEl.toggleAttribute("data-phone-search", phoneSearching || !!ui.search);
@@ -119,18 +195,26 @@ if (narrow(PHONE_MAX)) {
   document.body.dataset.sidebar = "open";
 }
 matchMedia(`(max-width: ${PHONE_MAX}px)`).addEventListener("change", phoneSync);
-new MutationObserver(phoneSync).observe(document.body, { attributeFilter: ["data-page", "data-sidebar", "data-mode"] });
+new MutationObserver(phoneSync).observe(document.body, { attributeFilter: ["data-page", "data-sidebar", "data-mode", "data-team"] });
+document.addEventListener("teams:changed", phoneSync);
 document.addEventListener("focusin", phoneSync);
 document.addEventListener("focusout", () => setTimeout(phoneSync));
 document.addEventListener("DOMContentLoaded", () => {
   phoneLoaded = true;
   onModelChange(phoneSync);
+  if (typeof tcOnChange === "function") tcOnChange(phoneSync);
   phoneSync();
 }, { once: true });
 phoneSync();
 
-/** A page opened from More goes back to it; the Needs you and More pages are tab screens. */
-pageView.addEventListener("click", (e) => e.target.closest(".page-back") && phoneGo("more"));
+/** A page opened from More goes back to it; Team subpages return to Calls or the Team menu. */
+pageView.addEventListener("click", (e) => {
+  if (!e.target.closest(".page-back")) return;
+  const page = shellPage();
+  if (page === "team-run") return openPage("team-calls");
+  if (PHONE_TEAM_SUBPAGES.has(page)) return phoneGo("team");
+  phoneGo("more");
+});
 document.getElementById("settings-nav").addEventListener("click", (e) => {
   if (!phoneScreen() || !e.target.closest("#settings-back")) return;
   e.stopPropagation();

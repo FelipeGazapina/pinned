@@ -12106,6 +12106,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -12388,6 +12394,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -12615,6 +12622,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -12682,6 +12690,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -12959,6 +12968,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -13014,6 +13028,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -28388,6 +28403,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -28657,6 +28678,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -28878,6 +28900,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -28945,6 +28968,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -29208,6 +29232,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -33456,6 +33485,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -33810,6 +33850,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "AgentEvent": {
@@ -40851,6 +40912,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -41164,6 +41231,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -41391,6 +41459,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -41458,6 +41527,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -41735,6 +41805,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -41790,6 +41865,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -46674,6 +46750,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -47020,6 +47107,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "AgentEvent": {
@@ -53887,6 +53995,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -54187,6 +54301,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -54408,6 +54523,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -54475,6 +54591,7 @@
                   "manage_only": true,
                   "claude_memory": true,
                   "worker_claude_memory": true,
+                  "cleanup_worktrees": true,
                   "auto_merge": false,
                   "auto_merge_limits": {
                     "bug": {
@@ -54738,6 +54855,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -79328,6 +79450,17 @@
             "items": {
               "$ref": "#/$defs/PlanGlance"
             }
+          },
+          "pty_size": {
+            "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TermSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -79683,6 +79816,27 @@
               "finished",
               "closed"
             ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
+            ]
           }
         }
       },
@@ -80012,6 +80166,17 @@
             "items": {
               "$ref": "#/$defs/PlanGlance"
             }
+          },
+          "pty_size": {
+            "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TermSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -80359,6 +80524,27 @@
               "finished",
               "closed"
             ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
+            ]
           }
         }
       }
@@ -80414,6 +80600,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -80481,6 +80668,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -80758,6 +80946,11 @@
                 "type": "boolean",
                 "default": true
               },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
               "auto_merge": {
                 "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
@@ -80813,6 +81006,7 @@
               "manage_only",
               "claude_memory",
               "worker_claude_memory",
+              "cleanup_worktrees",
               "auto_merge",
               "auto_merge_limits"
             ]
@@ -81277,6 +81471,12 @@
                   "null"
                 ]
               },
+              "cleanup_worktrees": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "auto_merge": {
                 "type": [
                   "boolean",
@@ -81625,6 +81825,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -81692,6 +81893,7 @@
               "manage_only": true,
               "claude_memory": true,
               "worker_claude_memory": true,
+              "cleanup_worktrees": true,
               "auto_merge": false,
               "auto_merge_limits": {
                 "bug": {
@@ -81955,6 +82157,11 @@
               },
               "worker_claude_memory": {
                 "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
+                "type": "boolean",
+                "default": true
+              },
+              "cleanup_worktrees": {
+                "description": "Whether pinned deletes a task's worktree and regenerable build folders once the task is\naccepted or its plan is closed. On by default. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
@@ -82436,6 +82643,12 @@
                 ]
               },
               "worker_claude_memory": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "cleanup_worktrees": {
                 "type": [
                   "boolean",
                   "null"
@@ -85454,6 +85667,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -85808,6 +86032,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "Reply": {
@@ -91400,6 +91645,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -91746,6 +92002,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "Reply": {

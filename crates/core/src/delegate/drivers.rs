@@ -64,6 +64,9 @@ fn claude_args(spec: &SpawnSpec) -> Vec<String> {
     }
     // No prompt shows in a headless worker, so the worker guard refuses what it holds.
     args.extend(["--settings".into(), crate::hooks::headless_worker_settings(spec.exe)]);
+    if let Some(dir) = spec.plugin_dir {
+        args.extend(["--plugin-dir".into(), dir.display().to_string()]);
+    }
     let configs: Vec<String> = spec.mcp_config.into_iter().chain(spec.session_mcp.map(|files| files.file.as_path())).map(|config| config.display().to_string()).collect();
     if !configs.is_empty() {
         args.push("--mcp-config".into());
