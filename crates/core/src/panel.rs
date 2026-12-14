@@ -592,41 +592,45 @@ const REACTIONS: &str = "reactionGroups { content viewerHasReacted reactors(firs
 
 /// What the pull request's detail adds to `gh pr view`: its review threads, reactions, reviewers
 /// with their faces, what the viewer may do, and the pull requests stacked under and over it. Each
-/// part is left out when gh can't answer it.
+/// part is left out when gh can't answer it. The parts are asked of gh at once.
 pub fn pr_extras(cwd: &Path, pr: &str, view: &Value, path: Option<&str>) -> Value {
     let mut extras = json!({});
-    if let Some((owner, repo, number)) = pr_parts(view["url"].as_str().unwrap_or(pr)) {
-        let vars = ["-f".to_owned(), format!("owner={owner}"), "-f".to_owned(), format!("repo={repo}"), "-F".to_owned(), format!("number={number}")];
-        let ask = |query: &str| {
-            let mut args = vec!["api".to_owned(), "graphql".to_owned(), "-f".to_owned(), format!("query={query}")];
-            args.extend(vars.iter().cloned());
-            gh(cwd, path, &args.iter().map(String::as_str).collect::<Vec<_>>()).ok().and_then(|out| serde_json::from_str::<Value>(&out).ok()).filter(|v| v["data"]["repository"]["pullRequest"].is_object())
-        };
-        let rich = format!("query($owner: String!, $repo: String!, $number: Int!) {{ viewer {{ login }} repository(owner: $owner, name: $repo) {{ viewerPermission pullRequest(number: $number) {{ id viewerCanUpdate {REACTIONS} comments(first: 100) {{ nodes {{ id viewerCanUpdate {REACTIONS} }} }} reviews(first: 100) {{ nodes {{ id {REACTIONS} }} }} latestReviews(first: 50) {{ nodes {{ state submittedAt author {{ login avatarUrl }} }} }} reviewRequests(first: 50) {{ nodes {{ requestedReviewer {{ ... on User {{ login name avatarUrl }} ... on Bot {{ login avatarUrl }} ... on Team {{ combinedSlug teamName: name teamAvatarUrl: avatarUrl }} }} }} }} reviewThreads(first: 100) {{ nodes {{ id isResolved isOutdated path line originalLine startLine diffSide comments(first: 50) {{ totalCount nodes {{ id body createdAt url viewerCanUpdate author {{ login avatarUrl }} {REACTIONS} }} }} }} }} }} }} }}");
-        let plain = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved isOutdated path line originalLine startLine diffSide comments(first: 50) { nodes { id body createdAt url author { login } } } } } } } }";
-        if let Some(answer) = ask(&rich).or_else(|| ask(plain)) {
-            if let Value::Object(read) = read_conversation(&answer["data"]) {
-                extras.as_object_mut().unwrap().extend(read);
-            }
-        }
-        if view["url"].as_str().is_some_and(|u| u.starts_with("https://github.com/")) {
-            if let Ok(Some(stack)) = crate::pulls::stack(cwd, path, &format!("{owner}/{repo}"), number) {
-                extras["ghStack"] = json!(stack);
-            }
-        }
-    }
     let list = |flag: &str, branch: &str| {
         gh(cwd, path, &["pr", "list", "--state", "all", flag, branch, "--json", "number,title,url,state,isDraft,headRefName,baseRefName", "--limit", "20"])
             .ok()
             .and_then(|out| serde_json::from_str::<Value>(&out).ok())
             .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]))
     };
     let (base, head) = (view["baseRefName"].as_str().unwrap_or(""), view["headRefName"].as_str().unwrap_or(""));
-    if !base.is_empty() && !head.is_empty() {
-        let below = list("--head", base).unwrap_or_else(|| json!([]));
-        let above = list("--base", head).unwrap_or_else(|| json!([]));
-        extras["stack"] = json!({ "below": below, "above": above });
-    }
+    std::thread::scope(|scope| {
+        let stack = (!base.is_empty() && !head.is_empty()).then(|| (scope.spawn(|| list("--head", base)), scope.spawn(|| list("--base", head))));
+        if let Some((owner, repo, number)) = pr_parts(view["url"].as_str().unwrap_or(pr)) {
+            let gh_stack = view["url"].as_str().is_some_and(|u| u.starts_with("https://github.com/")).then(|| {
+                let repo = format!("{owner}/{repo}");
+                scope.spawn(move || crate::pulls::stack(cwd, path, &repo, number))
+            });
+            let vars = ["-f".to_owned(), format!("owner={owner}"), "-f".to_owned(), format!("repo={repo}"), "-F".to_owned(), format!("number={number}")];
+            let ask = |query: &str| {
+                let mut args = vec!["api".to_owned(), "graphql".to_owned(), "-f".to_owned(), format!("query={query}")];
+                args.extend(vars.iter().cloned());
+                gh(cwd, path, &args.iter().map(String::as_str).collect::<Vec<_>>()).ok().and_then(|out| serde_json::from_str::<Value>(&out).ok()).filter(|v| v["data"]["repository"]["pullRequest"].is_object())
+            };
+            let rich = format!("query($owner: String!, $repo: String!, $number: Int!) {{ viewer {{ login }} repository(owner: $owner, name: $repo) {{ viewerPermission pullRequest(number: $number) {{ id viewerCanUpdate {REACTIONS} comments(first: 100) {{ nodes {{ id viewerCanUpdate {REACTIONS} }} }} reviews(first: 100) {{ nodes {{ id {REACTIONS} }} }} latestReviews(first: 50) {{ nodes {{ state submittedAt author {{ login avatarUrl }} }} }} reviewRequests(first: 50) {{ nodes {{ requestedReviewer {{ ... on User {{ login name avatarUrl }} ... on Bot {{ login avatarUrl }} ... on Team {{ combinedSlug teamName: name teamAvatarUrl: avatarUrl }} }} }} }} reviewThreads(first: 100) {{ nodes {{ id isResolved isOutdated path line originalLine startLine diffSide comments(first: 50) {{ totalCount nodes {{ id body createdAt url viewerCanUpdate author {{ login avatarUrl }} {REACTIONS} }} }} }} }} }} }} }}");
+            let plain = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved isOutdated path line originalLine startLine diffSide comments(first: 50) { nodes { id body createdAt url author { login } } } } } } } }";
+            if let Some(answer) = ask(&rich).or_else(|| ask(plain)) {
+                if let Value::Object(read) = read_conversation(&answer["data"]) {
+                    extras.as_object_mut().unwrap().extend(read);
+                }
+            }
+            if let Some(Ok(Some(stack))) = gh_stack.map(|h| h.join().unwrap()) {
+                extras["ghStack"] = json!(stack);
+            }
+        }
+        if let Some((below, above)) = stack {
+            extras["stack"] = json!({ "below": below.join().unwrap(), "above": above.join().unwrap() });
+        }
+    });
     extras
 }
 
