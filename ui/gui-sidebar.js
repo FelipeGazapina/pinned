@@ -838,14 +838,13 @@ async function askPrStatus(tab, url) {
 // Back in the window, a PR merged or closed on GitHub meanwhile shows at once, as does a new favicon.
 addEventListener("focus", () => {
   for (const known of [...prStatuses.values(), ...favicons.values()]) known.at = 0;
-  if (guiOn()) renderSidebar();
+  if (guiOn()) scheduleGuiDraw({ sidebar: true });
 });
 function notePrStatus(url, status) {
   const was = prStatuses.get(url)?.status;
   prStatuses.set(url, { status, at: Date.now() });
   if (!guiOn() || (was?.state === status?.state && was?.title === status?.title)) return;
-  renderSidebar();
-  if (active && prOf(active)) renderComposer(active);
+  scheduleGuiDraw({ sidebar: true, composer: !!active && !!prOf(active) });
 }
 /** The PR panel's fuller answer from gh says the same of the state. */
 const notePrView = (url, d) =>
