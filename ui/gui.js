@@ -15,7 +15,7 @@ const narrow = (px) => matchMedia(`(max-width: ${px}px)`).matches;
 
 const threads = new Map();
 const threadOf = (tab) => {
-  if (!threads.has(tab.key)) threads.set(tab.key, { session: null, next: 0, items: [], loaded: false, workspace: null, history: null, open: new Set() });
+  if (!threads.has(tab.key)) threads.set(tab.key, { machine: tab.machine, session: null, next: 0, items: [], loaded: false, workspace: null, history: null, open: new Set() });
   return threads.get(tab.key);
 };
 
@@ -167,7 +167,7 @@ async function fetchThread(tab) {
       const from = t.next;
       // A thread opens on its newest page, read back from the end; then it reads on from there.
       const ask = (from) => ({ cmd: "thread", tab: tab.view.id, from, ...(from ? {} : { limit: THREAD_PAGE }) });
-      let page = await callOn(tab.machine, ask(from));
+      let page = await readOn(tab, ask(from));
       // The thread started over while this read was out: what came back follows a place it left.
       if (t.next !== from) {
         t.again = true;
@@ -179,7 +179,7 @@ async function fetchThread(tab) {
       if (page.session !== t.session) {
         const restart = t.next > 0;
         Object.assign(t, { session: page.session, items: [], next: 0, history: null, todos: null, branch: null, context: null });
-        if (restart) page = await callOn(tab.machine, ask(0));
+        if (restart) page = await readOn(tab, ask(0));
       }
       // Where the items held start, for the page before them. A machine on an older pinned sends them all.
       if (!t.next || page.reset) Object.assign(t, { start: t.next ? 0 : page.start ?? 0, opening: page.opening ?? null, olderError: null });
@@ -221,6 +221,52 @@ async function fetchThread(tab) {
     t.fetching = false;
     if (tab !== active && !followed(tab)) lightenThreads();
   }
+}
+
+/** At most this many thread and workspace reads go to one machine at once. The app opening on many
+ * tabs asks for all of them; the rest wait their turn, the shown tab's first. A read asked again
+ * while the same one waits is that one. While the same one is out, it goes once more after it:
+ * what it asks may have changed since it left. A read out this long gives its place up, so reads
+ * that never answer do not hold the rest back; it is still answered when its answer comes. */
+const READS_AT_ONCE = 4;
+const READ_HOLD_MS = 10_000;
+const readQueues = new Map();
+
+function readOn(tab, call) {
+  const queue = readQueues.get(tab.machine) ?? readQueues.set(tab.machine, { out: new Set(), waiting: [] }).get(tab.machine);
+  const key = JSON.stringify(call);
+  const same = queue.waiting.find((read) => read.key === key);
+  if (same) return same.answer;
+  const read = { tab, call, key };
+  read.answer = new Promise((resolve, reject) => Object.assign(read, { resolve, reject }));
+  queue.waiting.push(read);
+  sendReads(tab.machine, queue);
+  return read.answer;
+}
+
+function sendReads(machine, queue) {
+  while (queue.out.size < READS_AT_ONCE) {
+    const ready = queue.waiting.filter((read) => !queue.out.has(read.key));
+    const read = ready.find((r) => r.tab === active) ?? ready[0];
+    if (!read) break;
+    queue.waiting.splice(queue.waiting.indexOf(read), 1);
+    queue.out.add(read.key);
+    let holding = true;
+    const free = () => {
+      if (!holding) return;
+      holding = false;
+      queue.out.delete(read.key);
+      sendReads(machine, queue);
+    };
+    const holdEnds = setTimeout(free, READ_HOLD_MS);
+    const settle = (answer) => (value) => {
+      clearTimeout(holdEnds);
+      answer(value);
+      free();
+    };
+    callOn(machine, read.call).then(settle(read.resolve), settle(read.reject));
+  }
+  if (!queue.out.size && !queue.waiting.length) readQueues.delete(machine);
 }
 
 /** Threads that keep their whole transcript after they leave the screen, so going back to one is
@@ -306,7 +352,7 @@ async function fetchWorkspace(tab) {
   const cwd = tab.view.cwd;
   if (t.workspaceFor === cwd) return;
   t.workspaceFor = cwd;
-  const workspace = await callOn(tab.machine, { cmd: "workspace", tab: tab.view.id }).catch(() => null);
+  const workspace = await readOn(tab, { cmd: "workspace", tab: tab.view.id }).catch(() => null);
   // A tab opened on a remote machine starts in its home folder and moves; the older answer loses.
   if (t.workspaceFor !== cwd) return;
   t.workspace = workspace;
@@ -401,8 +447,21 @@ function renderGui() {
   for (const key of statusBeforeRender.keys()) if (!tabByKey(key)) statusBeforeRender.delete(key);
   if (!guiOn()) return;
   document.body.dataset.sidebar = ui.sidebarOpen ? "open" : "closed";
-  for (const tab of tabs) {
-    const t = threadOf(tab);
+  // The shown tab asks first, so its reads are not queued behind every other tab's.
+  for (const tab of active ? [active, ...tabs.filter((other) => other !== active)] : tabs) {
+    let t = threadOf(tab);
+    // A thread kept while its machine was offline comes back to a new tab, whose terminal is
+    // watched anew. It is read again only if the tab came back on another conversation, or on one
+    // that went on meanwhile.
+    if (t.away) {
+      const same = t.tabView?.session === tab.view.session && t.tabView?.last_message_at === tab.view.last_message_at;
+      if (same) t.watching = false;
+      else {
+        threads.delete(tab.key);
+        t = threadOf(tab);
+      }
+    }
+    Object.assign(t, { away: false, tabView: tab.view });
     if (!t.watching) {
       t.watching = true;
       watchMenu(tab);
@@ -419,7 +478,13 @@ function renderGui() {
     fetchWorkspace(tab);
     if (tab === active && !t.history) fetchHistory(tab);
   }
-  for (const key of threads.keys()) if (!tabByKey(key)) threads.delete(key);
+  // A machine gone offline takes its tabs away. Their threads wait for the first list of its tabs
+  // after it is back, which comes after it shows online, so its return does not read them all again.
+  for (const [key, t] of threads) {
+    if (tabByKey(key)) continue;
+    if (machines.get(t.machine)?.listed === false) t.away = true;
+    else threads.delete(key);
+  }
   if (active !== lastShown) {
     lastShown = active;
     if (active) threadOf(active).shownAt = ++shownClock;
