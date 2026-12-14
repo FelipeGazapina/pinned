@@ -33485,6 +33485,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -33839,6 +33850,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "AgentEvent": {
@@ -46718,6 +46750,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -47064,6 +47107,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "AgentEvent": {
@@ -79386,6 +79450,17 @@
             "items": {
               "$ref": "#/$defs/PlanGlance"
             }
+          },
+          "pty_size": {
+            "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TermSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -79741,6 +79816,27 @@
               "finished",
               "closed"
             ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
+            ]
           }
         }
       },
@@ -80070,6 +80166,17 @@
             "items": {
               "$ref": "#/$defs/PlanGlance"
             }
+          },
+          "pty_size": {
+            "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TermSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -80416,6 +80523,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           }
         }
@@ -85539,6 +85667,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -85893,6 +86032,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "Reply": {
@@ -91485,6 +91645,17 @@
                 "items": {
                   "$ref": "#/$defs/PlanGlance"
                 }
+              },
+              "pty_size": {
+                "description": "The size the tab's terminal was last given, by a start or by a resize from any client, so a\nclient sends its own only when it differs. An older node never sends it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TermSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -91831,6 +92002,27 @@
               "idle",
               "finished",
               "closed"
+            ]
+          },
+          "TermSize": {
+            "type": "object",
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "rows": {
+                "type": "integer",
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "required": [
+              "cols",
+              "rows"
             ]
           },
           "Reply": {

@@ -68,7 +68,7 @@ function terminals({ gui = true, drawer = "closed" } = {}) {
     } },
   };
   sandbox.Terminal.prototype = {};
-  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } } }) });
+  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } }, getElementById: () => ({}) }) });
   Object.defineProperty(sandbox, "tabs", { get: () => state.tabs });
   Object.defineProperty(sandbox, "active", { get: () => state.active });
   vm.createContext(sandbox);
@@ -172,6 +172,196 @@ test("the three terminals shown last keep their history, and one shown before th
   state.active = shown[0];
   sandbox.refit(shown[0]);
   assert.deepEqual(shown.map((t) => t.term.options.scrollback), [1000, 0, 1000, 1000]);
+});
+
+/** Two tabs whose terminals fit `screen`, and a way to put one of them on screen. Their machine
+ * reports the size a resize gave each tab's pty, as its tab list does, unless it is too old to. */
+async function twoTabsOn(screen, { reports = true } = {}) {
+  const made = terminals({ gui: false });
+  const [a, b] = ["a", "b"].map(made.tab);
+  for (const t of [a, b]) t.fit = { proposeDimensions: () => ({ ...screen }), fit: () => t.term.resize(screen.cols, screen.rows) };
+  const machine = { takes: true, reports };
+  made.sandbox.callOn = (_, call) => {
+    made.calls.push(`${call.cmd} ${call.cols}x${call.rows}`);
+    if (!machine.takes) return Promise.reject("the hub is down");
+    const t = [a, b].find((t) => t.view.id === call.tab);
+    if (machine.reports) t.view = { ...t.view, pty_size: { cols: call.cols, rows: call.rows } };
+    return Promise.resolve();
+  };
+  const show = async (t) => {
+    for (const other of [a, b]) other.el.hidden = other !== t;
+    made.state.active = t;
+    made.sandbox.refit(t);
+    await t.attached;
+  };
+  await show(a);
+  await show(b);
+  return { ...made, a, b, machine, show, resizes: () => made.calls.filter((call) => call.startsWith("resize_pty")) };
+}
+
+test("a tab shown again at the size its machine reports for its session sends its machine no resize", async () => {
+  const { a, b, show, resizes, transport } = await twoTabsOn({ cols: 100, rows: 30 });
+  transport.sinks.get("a").write(Uint8Array.of(27, 91, 72));
+  await show(a);
+  await show(b);
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a tab shown again at another size sends its machine the new size", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { a, b, show, resizes } = await twoTabsOn(screen);
+  await show(a);
+  Object.assign(screen, { cols: 140, rows: 45 });
+  await show(b);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 140x45"]);
+});
+
+test("a tab another device resized, whose session wrote nothing since, gets this screen's size again when shown", async () => {
+  const { a, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 45 } };
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a machine that reports no size for its tabs gets the size each time a tab is shown", async () => {
+  const { a, b, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 }, { reports: false });
+  await show(a);
+  await show(b);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a resize its machine did not take is sent again the next time the tab is shown", async () => {
+  const { a, b, machine, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 45 } };
+  machine.takes = false;
+  await show(a);
+  await new Promise((done) => setImmediate(done));
+  machine.takes = true;
+  await show(b);
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a stopped tab gets no resize, and gets this screen's size once it runs", async () => {
+  const { a, b, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  a.view = { ...a.view, running: false, pty_size: { cols: 100, rows: 45 } };
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30"]);
+  await show(b);
+  a.view = { ...a.view, running: true };
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+test("a resize out and back before the machine reports the first size still tells the pty the final size", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, machine, show, resizes } = await twoTabsOn(screen);
+  await show(a);
+  const before = resizes().length;
+  machine.reports = false;
+  Object.assign(screen, { cols: 101, rows: 30 });
+  sandbox.refit(a);
+  Object.assign(screen, { cols: 100, rows: 30 });
+  sandbox.refit(a);
+  assert.deepEqual(resizes().slice(before), ["resize_pty 101x30", "resize_pty 100x30"]);
+});
+
+test("a refit whose resize_pty rejects sends again on the next refit at the same size", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, machine, show, resizes } = await twoTabsOn(screen);
+  await show(a);
+  const before = resizes().length;
+  machine.reports = false;
+  Object.assign(screen, { cols: 101, rows: 30 });
+  sandbox.refit(a);
+  machine.takes = false;
+  Object.assign(screen, { cols: 100, rows: 30 });
+  sandbox.refit(a);
+  await new Promise((done) => setImmediate(done));
+  machine.takes = true;
+  sandbox.refit(a);
+  sandbox.refit(a);
+  assert.deepEqual(resizes().slice(before), ["resize_pty 101x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
+/** gui-composer.js's drawer, open on the thread's terminal split beside a shell, over main.js's
+ * refit, on a screen where the thread's terminal fits `screen`. */
+async function splitDrawer(screen) {
+  const made = terminals({ gui: true, drawer: "open" });
+  const a = made.tab("a");
+  made.state.active = a;
+  const place = () => ({ hidden: false, style: {}, classList: { remove() {}, toggle() {} } });
+  Object.assign(a.el, place());
+  a.fit = { proposeDimensions: () => ({ ...screen }), fit: () => a.term.resize(screen.cols, screen.rows) };
+  const shell = { id: "s", tab: a, el: place(), term: fakeTerm() };
+  shell.fit = { fit: () => shell.term.resize(screen.cols, screen.rows) };
+  const group = { vertical: false, members: [null, shell] };
+  shell.group = group;
+  const thread = { drawerShell: null, claudeGroup: group };
+  const machine = { takes: true };
+  made.sandbox.callOn = (_, call) => {
+    made.calls.push(`${call.cmd} ${call.tab} ${call.cols}x${call.rows}`);
+    return machine.takes ? Promise.resolve() : Promise.reject("the hub is down");
+  };
+  Object.assign(made.sandbox, { scriptShells: [shell], threadOf: () => thread, narrow: () => false, drawerTabs: {}, setPressed() {}, setHtml() {}, icon: () => "", accountIcon() {}, accountOf() {}, agentOf: () => "Claude", esc: String });
+  vm.runInContext(slice(source("gui-composer.js"), "function renderDrawer()", 'drawerTabs.addEventListener("click"'), made.sandbox);
+  await a.attached;
+  return { ...made, a, shell, machine, resizes: () => made.calls.filter((call) => call.startsWith("resize_pty")) };
+}
+
+test("a tab list that says another device resized the thread's terminal sends its machine no resize while the drawer shows it split", async () => {
+  const { sandbox, a, resizes } = await splitDrawer({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  const before = resizes();
+  a.view = { ...a.view, pty_size: { cols: 140, rows: 45 } };
+  sandbox.renderDrawer();
+  a.view = { ...a.view, pty_size: { cols: 90, rows: 20 } };
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes(), before, "each render of a tab list leaves both terminals' sizes alone");
+});
+
+test("a split drawer that this screen's resize gives the thread's terminal another size sends that size, once", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, resizes } = await splitDrawer(screen);
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  const before = resizes().length;
+  Object.assign(screen, { cols: 60, rows: 30 });
+  sandbox.renderDrawer();
+  a.view = { ...a.view, pty_size: { cols: 60, rows: 30 } };
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes().slice(before), ["resize_pty a 60x30", "resize_pty s 60x30"]);
+});
+
+test("a drawer shell whose resize_pty rejects is resized again on the next render", async () => {
+  const { sandbox, a, machine, resizes } = await splitDrawer({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  machine.takes = false;
+  sandbox.renderDrawer();
+  await new Promise((done) => setImmediate(done));
+  const before = resizes().length;
+  machine.takes = true;
+  sandbox.renderDrawer();
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes().slice(before), ["resize_pty s 100x30"]);
+});
+
+test("a split drawer thread terminal whose resize_pty rejects is resized again on the next render", async () => {
+  const screen = { cols: 100, rows: 30 };
+  const { sandbox, a, machine, resizes } = await splitDrawer(screen);
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 30 } };
+  sandbox.renderDrawer();
+  Object.assign(screen, { cols: 60, rows: 30 });
+  machine.takes = false;
+  sandbox.renderDrawer();
+  await new Promise((done) => setImmediate(done));
+  const before = resizes().length;
+  machine.takes = true;
+  sandbox.renderDrawer();
+  sandbox.renderDrawer();
+  assert.deepEqual(resizes().slice(before), ["resize_pty a 60x30", "resize_pty s 60x30"]);
 });
 
 test("a paste into a terminal without elements is sent as xterm sends it", () => {
