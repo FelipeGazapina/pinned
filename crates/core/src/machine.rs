@@ -2096,13 +2096,7 @@ impl Machine {
                 }
                 json(mcp::importable(&self.accounts.home(&account), path.as_deref()))
             }
-            Call::ProjectHistory { path, session } => {
-                let mut turns = self.project_history(&path);
-                if let Some(session) = session {
-                    turns.retain(|t| t.session == session);
-                }
-                json(turns)
-            }
+            Call::ProjectHistory { path, session } => json(self.project_history(&path, session.as_deref())),
             Call::GitRemote { path } => json(git_remote(Path::new(&path))),
             Call::Browse { path } => json(projects::browse(&path, &home())?),
             Call::CreateProject { name } => {
@@ -7146,8 +7140,13 @@ impl Machine {
     }
 
     /// The turns saved for the project at `path`, newest first.
-    pub fn project_history(&self, path: &str) -> Vec<history::Turn> {
-        self.history_dir.as_ref().map(|dir| history::load(&history::file_for(dir, Path::new(path)))).unwrap_or_default()
+    pub fn project_history(&self, path: &str, session: Option<&str>) -> Vec<history::Turn> {
+        let Some(dir) = &self.history_dir else { return Vec::new() };
+        let file = history::file_for(dir, Path::new(path));
+        match session {
+            Some(session) => history::load_session(&file, session),
+            None => history::load(&file),
+        }
     }
 
     /// Types `text` as one prompt into the newest live tab whose environment holds every pair of
@@ -22486,6 +22485,13 @@ Review each worker's diff before you accept its work.";
         assert_eq!(act("project_scripts", json!({ "tab": session })).unwrap()["scripts"][0]["command"], "npm run dev");
         assert_eq!(act("search_threads", json!({ "query": "no conversation says this" })), Ok(json!([])));
         assert_eq!(act("project_history", json!({ "path": path })).unwrap().as_array().map(Vec::len), Some(0));
+        let file = history::file_for(&dir.join("config/history"), Path::new(&path));
+        for (session, ended) in [("mine", 1), ("other", 2), ("mine", 3)] {
+            history::append(&file, &history::Turn { session: session.into(), title: None, prompt: None, ended, files: vec![], patch: String::new(), truncated: false, tree: None, before: None });
+        }
+        let ended = |args: Value| act("project_history", args).unwrap().as_array().unwrap().iter().map(|t| t["ended"].clone()).collect::<Vec<_>>();
+        assert_eq!(ended(json!({ "path": path, "session": "mine" })), [json!(3), json!(1)]);
+        assert_eq!(ended(json!({ "path": path })), [json!(3), json!(2), json!(1)]);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(bin);
     }
