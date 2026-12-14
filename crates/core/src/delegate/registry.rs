@@ -1623,23 +1623,21 @@ impl Delegates {
     }
 
     /// Drops isolated worktrees that still have a conversation and whose root tab is `tab`,
-    /// except folders an opened tab already owns.
-    pub fn drop_kept_worktrees(&self, tab: &str, owned: &[PathBuf], path: Option<&str>) {
+    /// except folders an opened tab owns. `owned` is read before each removal: a tab may open in
+    /// one while git removes another.
+    pub fn drop_kept_worktrees(&self, tab: &str, owned: &dyn Fn() -> Vec<PathBuf>, path: Option<&str>) {
         let cwds: Vec<PathBuf> = {
             let tasks = self.tasks.lock().unwrap();
             tasks
                 .iter()
-                .filter(|task| {
-                    task.isolated
-                        && task.conversation.is_some()
-                        && root_tab(&tasks, task.parent.clone()).as_deref() == Some(tab)
-                        && !owned.iter().any(|dir| dir == &task.cwd)
-                })
+                .filter(|task| task.isolated && task.conversation.is_some() && root_tab(&tasks, task.parent.clone()).as_deref() == Some(tab))
                 .map(|task| task.cwd.clone())
                 .collect()
         };
         for cwd in cwds {
-            crate::branches::drop_worktree(&cwd, path);
+            if !owned().contains(&cwd) {
+                crate::branches::drop_worktree(&cwd, path);
+            }
         }
     }
 
