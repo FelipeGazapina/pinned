@@ -9,7 +9,9 @@ use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
 use crate::panel::{DeviceHub, FileServer, Shells};
 use crate::{sleep, branches, commands, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
-use portable_pty::{CommandBuilder, PtySize};
+use portable_pty::CommandBuilder;
+#[cfg(test)]
+use portable_pty::PtySize;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cell::Cell;
