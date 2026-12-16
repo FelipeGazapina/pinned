@@ -725,6 +725,49 @@ Swapouts:                               2345678.
         assert_eq!(memory.pressure, Some(Pressure::Critical));
     }
 
+    /// `vm_stat`, unedited, from a 16 GB MacBook on 2026-12-16 at 14:59:25 -0300.
+    const MACBOOK_VM_STAT: &str = r#"Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     6486.
+Pages active:                                 306906.
+Pages inactive:                               300380.
+Pages speculative:                              5714.
+Pages throttled:                                   0.
+Pages wired down:                             149147.
+Pages purgeable:                                2934.
+"Translation faults":                      311594912.
+Pages copy-on-write:                        13703605.
+Pages zero filled:                         195656637.
+Pages reactivated:                          47798805.
+Pages purged:                                4869972.
+File-backed pages:                            163286.
+Anonymous pages:                              449714.
+Pages stored in compressor:                   579524.
+Pages occupied by compressor:                 239542.
+Decompressions:                             44122272.
+Compressions:                               54755050.
+Pageins:                                    13514950.
+Pageouts:                                     100099.
+Swapins:                                      266777.
+Swapouts:                                     417430.
+"#;
+
+    #[test]
+    fn a_real_macbook_vm_stat_reads_every_field_and_is_normal_with_2_698_mb_free_not_10_gb() {
+        // Same moment: hw.memsize 17179869184 = 16_384 MB; vm.swapusage used = 1227.88M, which
+        // `xsu_used / (1024 * 1024)` truncates to 1_227 MB; kern.memorystatus_vm_pressure_level 1 is Normal.
+        let memory = macos_memory(MACBOOK_VM_STAT, Some(16_384), Some(1_227), pressure_of(1));
+        // kern.memorystatus_level read 61% and memory_pressure printed "System-wide memory free
+        // percentage: 61%": the same rejected percentage, which counts compressible pages as free.
+        // So the free figure here is deliberately NOT close to 61% of 16_384 MB = 9_994 MB.
+        // (6_486 free + 163_286 file-backed + 2_934 purgeable) = 172_706 pages / 64 per MB = 2_698.5, floored.
+        assert_eq!(memory.available_mb, Some(2_698), "every field was read, not None");
+        assert!(memory.available_mb.unwrap() < 3_000, "nowhere near the old 9_994 MB");
+        // The compressor holds 239_542 pages / 64 = 3_742 MB, 22% of the RAM (under the 25% warn
+        // line); 2_698 MB is 16% free (over the 10% line) although 1_227 MB of swap is in use.
+        assert_eq!(memory.pressure, Some(Pressure::Normal));
+        assert_eq!((memory.total_mb, memory.os), (Some(16_384), "macOS"));
+    }
+
     #[test]
     fn mac_pressure_rises_with_the_compressor_and_with_swap_once_little_is_free() {
         let pressure = |text: &str, swap_mb, os| macos_memory(text, Some(16_384), Some(swap_mb), Some(os)).pressure;
