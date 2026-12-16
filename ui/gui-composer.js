@@ -1282,7 +1282,7 @@ async function send() {
   if (typeof dictationOnSend === "function") dictationOnSend();
   if (!tab.view.running) {
     // Typing something else in a thread still offering to continue leaves the old turn undone.
-    if (prompt.value.trim() && resumeOffered(tab)) await declineResume(tab);
+    if ((prompt.value.trim() || threadOf(tab).attachments?.length) && resumeOffered(tab)) await declineResume(tab);
     return startTab(tab);
   }
   if (tab.answering || composer.dataset.sending === "true") return;
