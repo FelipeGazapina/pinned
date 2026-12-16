@@ -376,6 +376,18 @@ pub struct RemoteEntry {
     pub created_at: Instant,
 }
 
+/// An escalation that waits on a decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub id: String,
+    /// The session that asks: a tab of this machine, or of `machine` when it came through the hub.
+    pub tab: String,
+    pub machine: Option<String>,
+    /// The tier whose `decide_permission` it waits on.
+    pub tier: Decider,
+    pub subject: Subject,
+}
+
 /// What `apply_decision` produced.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ApplyResult {
@@ -600,6 +612,31 @@ impl EscalationStore {
         let state = self.state.lock().unwrap();
         state.local.values().any(|entry| entry.requester_tab == tab && !matches!(entry.stage, Stage::Resolved(_)))
     }
+
+    /// Every escalation here that no tier has decided yet. One the Captain passed on waits on the
+    /// Global Orchestrator.
+    pub fn pending(&self) -> Vec<Pending> {
+        let mut state = self.state.lock().unwrap();
+        sweep_remote(&mut state.remote);
+        let local = state.local.iter().filter_map(|(id, entry)| {
+            let tier = match &entry.stage {
+                Stage::Waiting { tier, .. } => *tier,
+                Stage::Escalated { .. } => Decider::Orchestrator,
+                Stage::Resolved(_) => return None,
+            };
+            Some(Pending { id: id.clone(), tab: entry.requester_tab.clone(), machine: None, tier, subject: entry.subject.clone() })
+        });
+        let remote = state.remote.values().map(|entry| Pending {
+            id: entry.id.clone(),
+            tab: entry.origin_tab.clone(),
+            machine: Some(entry.origin_machine.clone()),
+            tier: entry.target_tier,
+            subject: entry.subject.clone(),
+        });
+        let mut pending: Vec<Pending> = local.chain(remote).collect();
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
+        pending
+    }
 }
 
 fn sweep_remote(remote: &mut HashMap<String, RemoteEntry>) {
@@ -803,5 +840,24 @@ mod tests {
             store.wait_tier(&id_c, Decider::Captain),
             TierWait::Resolved(Outcome::AskHuman { reason: "session closed".into() })
         );
+    }
+
+    #[test]
+    fn pending_lists_each_undecided_escalation_with_the_tier_it_waits_on() {
+        let store = EscalationStore::new();
+        let (local, _g) = store.open_local("w1", guarded(), Decider::Captain, Some("cap-1".into()));
+        let remote = RemoteEntry { id: "esc-remote".into(), origin_machine: "mac-2".into(), origin_tab: "w9".into(), target_tier: Decider::Orchestrator, target_tab: Some("orch-1".into()), subject: bash_tool(), created_at: Instant::now() };
+        store.register_remote(remote);
+        let pending = |store: &EscalationStore| store.pending().into_iter().map(|p| (p.id, p.tab, p.machine, p.tier)).collect::<Vec<_>>();
+        let local_on = |tier| (local.clone(), "w1".to_owned(), None, tier);
+        let remote_on = ("esc-remote".to_owned(), "w9".to_owned(), Some("mac-2".to_owned()), Decider::Orchestrator);
+        assert_eq!(pending(&store), [local_on(Decider::Captain), remote_on.clone()]);
+
+        store.apply_decision(&local, Decider::Captain, "cap-1", false, false, Decision::Escalate { reason: None }).unwrap();
+        assert_eq!(pending(&store), [local_on(Decider::Orchestrator), remote_on.clone()], "the Captain passed it on");
+        store.set_waiting(&local, Decider::Orchestrator, Some("orch-1".into()));
+        store.apply_decision(&local, Decider::Orchestrator, "orch-1", false, false, Decision::Deny { reason: "no".into() }).unwrap();
+        store.apply_decision("esc-remote", Decider::Orchestrator, "orch-1", false, false, Decision::Allow { note: None }).unwrap();
+        assert_eq!(pending(&store), []);
     }
 }
