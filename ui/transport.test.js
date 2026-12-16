@@ -49,7 +49,7 @@ test("the app runs off its main thread the calls Call::may_wait runs off the hub
   assert.deepEqual(lanes, Object.fromEntries(variants.map((cmd) => [cmd, waiting.has(cmd)])));
 });
 
-test("a start, a wake and a project's scripts leave the main thread, and keys, a resize, a plan read and the threads watched stay on it", async () => {
+test("a start, a wake, a project's scripts and a plan read leave the main thread, and keys, a resize and the threads watched stay on it", async () => {
   const transport = globalThis.localTransport;
   const lane = async (cmd) => [cmd, await transport.call({ cmd, tab: "tab-1" })];
   const lanes = Object.fromEntries(await Promise.all(["start_claude", "wake", "project_scripts", "write_input", "resize_pty", "plan", "watch_threads"].map(lane)));
@@ -59,7 +59,7 @@ test("a start, a wake and a project's scripts leave the main thread, and keys, a
     project_scripts: "machine_call_slow",
     write_input: "machine_call",
     resize_pty: "machine_call",
-    plan: "machine_call",
+    plan: "machine_call_slow",
     watch_threads: "machine_call",
   });
 });
