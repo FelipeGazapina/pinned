@@ -922,6 +922,7 @@ mod tests {
             None
         });
         assert!(!store.has_pending_for_tab("worker"), "the escalation closes with the hook");
+        assert!(opened.starts_with("esc-"), "{command} opened no escalation");
         (held(out), opened)
     }
 
