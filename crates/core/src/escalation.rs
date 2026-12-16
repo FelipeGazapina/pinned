@@ -70,14 +70,16 @@ pub enum Subject {
     },
 }
 
-/// Which tier owns or decided an escalation.
+/// Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder
+/// reaches: never a tier that decides.
+// A doc comment on a variant turns the schema into a `oneOf`, which `wire-contract` reads as
+// dropping the other variants.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Decider {
     Auto,
     Captain,
     Orchestrator,
-    /// The user, whom only the end of the ladder reaches: never a tier that decides.
     Owner,
 }
 

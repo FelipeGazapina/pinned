@@ -3944,12 +3944,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject": {
@@ -4001,7 +4002,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
@@ -20458,12 +20459,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject": {
@@ -20513,7 +20515,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
@@ -40476,12 +40478,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject2": {
@@ -40533,7 +40536,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
@@ -53576,12 +53579,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject2": {
@@ -53631,7 +53635,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
@@ -100949,12 +100953,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject": {
@@ -101006,7 +101011,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
@@ -107113,12 +107118,13 @@
             ]
           },
           "Decider": {
-            "description": "Which tier owns or decided an escalation.",
+            "description": "Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder\nreaches: never a tier that decides.",
             "type": "string",
             "enum": [
               "auto",
               "captain",
-              "orchestrator"
+              "orchestrator",
+              "owner"
             ]
           },
           "Subject": {
@@ -107168,7 +107174,7 @@
                     }
                   },
                   "decider": {
-                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "description": "The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global\nOrchestrator with Full access may deny it or pass it on to the owner. `None`, as from an\napp before this field: the Captain passes it on, and only a Global Orchestrator with\nFull access may allow it.",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/Decider"
