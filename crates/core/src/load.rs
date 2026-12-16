@@ -209,6 +209,7 @@ fn busy_since_last_read() -> Option<u32> {
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 fn cpu_ticks() -> Option<Ticks> {
+    // libc marks mach_host_self deprecated in favor of the mach2 crate, which this project does not use.
     // Each call to mach_host_self adds a reference to the host port, which overflows if taken per reading.
     static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     // SAFETY: mach_host_self takes no arguments.
