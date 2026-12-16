@@ -1281,8 +1281,8 @@ async function send() {
   // Sending ends a dictation session and keeps everything said so far.
   if (typeof dictationOnSend === "function") dictationOnSend();
   if (!tab.view.running) {
-    // A new message in a thread still offering to continue leaves the old turn undone.
-    if (resumeOffered(tab)) await declineResume(tab);
+    // Typing something else in a thread still offering to continue leaves the old turn undone.
+    if (prompt.value.trim() && resumeOffered(tab)) await declineResume(tab);
     return startTab(tab);
   }
   if (tab.answering || composer.dataset.sending === "true") return;
