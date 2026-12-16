@@ -13,25 +13,38 @@
 //!
 //! The rest of the never list (push to main, deploy, release, secrets ...) runs as before.
 //!
-//! Only the owner may approve a held command, unless it is a delete on a clear line: one the guard
-//! reads whole without knowing much shell (see `clear`), and whose deletes the never list reads as
-//! the line names them (see `delete_route`). Its delete goes up the escalation ladder
-//! through the node's socket, as a worker's permission request does, to:
-//! - the owner alone, still, when it reaches keys and tokens, `.env` files, `~/.colima`, a Claude
-//!   home (memories and transcripts), a local database, the home, the root or a personal folder in
-//!   the home, or when the line also force-pushes, drops a database or names a credential. In a box
-//!   the home, the root and the folders above keys and tokens stay the owner's too;
-//! - the Captain, when every target is a literal path strictly under `/tmp` or `$TMPDIR`, or any
-//!   literal path in a box (`PINNED_BOX=1`), on a line that hits nothing else on the list;
-//! - the Global Orchestrator for any other. The Captain sees it and passes it on or denies it.
+//! Some deletes the never list finds are not held (see `free`): an `rmdir` of a path it reads,
+//! which removes an empty folder alone, and an `rm` of an entry that is there now strictly under
+//! Claude's own temp folder (`/tmp/claude-<uid>`) or a `$TMPDIR` only the user may write, with no
+//! link on the way. It judges each target the never list reads, so a line the guard can't read
+//! whole, with a heredoc or `$(...)`, gets it too. A target behind a variable or a glob, a link
+//! that leads elsewhere, anything only the owner may delete, or another program, is still held.
 //!
-//! The escalation carries the class and the paths. Nothing is allowed without someone deciding.
+//! Every held command goes up the escalation ladder through the node's socket, as a worker's
+//! permission request does: a `GuardedCommand` with the whole command, the class and the paths the
+//! never list reads, first to the Captain that started the worker, then to the Global
+//! Orchestrator, with an escalation id either answers with `decide_permission`. Its `decider`, the
+//! lowest tier that may allow it, is:
+//! - none when it reaches keys and tokens, `.env` files, `~/.colima`, a Claude home (memories and
+//!   transcripts), a local database, the home, the root or a personal folder in the home, when the
+//!   line also force-pushes, drops a database or names a credential, or when the never list can't
+//!   read a target or reads a clear line's deletes apart from the line. In a box the home, the root
+//!   and the folders above keys and tokens count too. The Captain only reviews it, denies it or
+//!   passes it on, and only a Global Orchestrator in Full access may allow it;
+//! - the Captain, on a clear line: one the guard reads whole without knowing much shell (see
+//!   `clear`), whose deletes the never list reads as the line names them (see `read_alike`), when
+//!   every target is a literal path strictly under `/tmp` or `$TMPDIR`, or any literal path in a
+//!   box (`PINNED_BOX=1`), and the line hits nothing else on the list;
+//! - the Global Orchestrator for any other, a line the guard can't read whole included. The
+//!   Captain sees it and passes it on or denies it.
 //!
-//! When no one above the worker decides (the owner alone, no node, a team's box, or the Global
-//! Orchestrator escalates or does not answer), a worker that can show Claude Code's permission
-//! prompt gets it (`ask`), and Needs you lists it as an approval. A headless worker (`claude -p`),
-//! or a session whose mode is `dontAsk`, missing or unknown, has the command refused (`deny`), with
-//! a reason that tells it to report the step as needing the owner.
+//! Nothing is allowed without someone deciding.
+//!
+//! When no one above the worker decides (no node, a team's box, or the Global Orchestrator
+//! escalates, lacks Full access or does not answer), a worker that can show Claude Code's
+//! permission prompt gets it (`ask`), and Needs you lists the worker as waiting on an approval. A
+//! headless worker (`claude -p`), or a session whose mode is `dontAsk`, missing or unknown, has the
+//! command refused (`deny`), with a reason that tells it to report the step as needing the owner.
 //!
 //! Manual check, Claude Code 2.1.331: a `--settings` with a Bash PreToolUse hook that always
 //! printed `ask`, asked to run `echo hi`. Launch 1, default mode with the allow rule
@@ -39,7 +52,7 @@
 //! mode is `bypassPermissions`): the prompt showed. Launch 3, `--permission-mode auto`: the prompt
 //! showed. So `bypassPermissions` and `auto` ask too.
 
-use super::never::{hits, path_comps, secret, template, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEYWORDS, KEY_FILES, SSH_KEYS};
+use super::never::{hits, path_comps, secret, template, walk, Ask, AskCtx, NeverHit, NeverItem, Remover, Target, CREDENTIALS, ENV_FILE, KEYWORDS, KEY_FILES, SSH_KEYS};
 use super::team_hook::repo_top;
 use crate::escalation::{render_guarded_command, Decider, Outcome, Subject};
 use serde_json::{json, Value};
@@ -93,6 +106,8 @@ struct GuardEnv {
     claude_tmp: PathBuf,
     /// The folders whose entries are scratch: `/tmp` and `$TMPDIR`.
     tmp: Vec<PathBuf>,
+    /// The temp folders only the user may write: Claude's own and `$TMPDIR`, when they are.
+    own_tmp: Vec<PathBuf>,
     /// The session runs in a box (`PINNED_BOX=1`), where nothing is the owner's but its keys.
     in_box: bool,
     /// The session runs in a team's box, which has no Captain to ask.
@@ -102,12 +117,14 @@ struct GuardEnv {
 impl GuardEnv {
     fn from_process(headless: bool) -> GuardEnv {
         let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute());
+        let claude_tmp = crate::machine::claude_tmp();
         GuardEnv {
             headless,
             project_dir: std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
             home: crate::machine::home(),
             claude_home: std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).filter(|p| p.is_absolute()),
-            claude_tmp: crate::machine::claude_tmp(),
+            own_tmp: [Some(claude_tmp.clone()), tmpdir.clone()].into_iter().flatten().filter(|dir| owned(dir)).collect(),
+            claude_tmp,
             tmp: [PathBuf::from("/tmp")].into_iter().chain(tmpdir).collect(),
             in_box: std::env::var(crate::agent::BOX_ENV).ok().as_deref() == Some("1"),
             team_box: crate::team_call::in_team_box(),
@@ -115,11 +132,21 @@ impl GuardEnv {
     }
 }
 
-/// A held command: who above the worker may decide it, and what the hook says when no one does.
+/// Whether `dir` is a folder of the user's that no one else may write in.
+#[cfg(unix)]
+fn owned(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+fn owned(_: &Path) -> bool {
+    false
+}
+
+/// A held command: what goes up the ladder, and what the hook says when no one above decides.
 struct Hold {
-    /// What goes up to the Captain or the Global Orchestrator; `None` when only the owner may
-    /// approve it.
-    escalation: Option<Subject>,
+    escalation: Subject,
     /// The owner's prompt, or a refusal where no prompt can show.
     fallback: String,
 }
@@ -137,7 +164,7 @@ pub fn run(first: Option<&str>) {
 /// the three classes, else the decision `escalate` brings back, or the fallback when it brings none.
 fn respond(payload: &str, env: &GuardEnv, escalate: impl FnOnce(Subject) -> Option<Outcome>) -> Option<String> {
     let hold = hold(payload, env)?;
-    let decided = hold.escalation.filter(|_| !env.team_box).and_then(escalate).and_then(|out| render_guarded_command(&out));
+    let decided = Some(hold.escalation).filter(|_| !env.team_box).and_then(escalate).and_then(|out| render_guarded_command(&out));
     Some(decided.unwrap_or(hold.fallback))
 }
 
@@ -160,25 +187,48 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
     let session = hook["session_id"].as_str().filter(|id| Path::new(id).components().eq([Component::Normal(id.as_ref())]));
     let scratch = session.map(|id| env.claude_tmp.join(crate::machine::claude_slug(&start)).join(id));
     let ctx = AskCtx { worktree: &worktree, scratch: scratch.as_deref(), home: &env.home, claude_home: env.claude_home.as_deref(), cwd: &cwd, default_branch: "main", current_branch: None };
-    let found = hits(&ctx, &Ask::Bash { command });
+    let (freed, found): (Vec<NeverHit>, Vec<NeverHit>) = hits(&ctx, &Ask::Bash { command }).into_iter().partition(|hit| free(hit, env));
     let is = |item: NeverItem| found.iter().any(|hit| hit.item == item);
     let drops = drops_database(command);
-    let (label, escalation) = if is(NeverItem::DeleteOutside) {
-        let owners = is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops;
-        let line = clear(command).filter(|_| !owners);
-        let (work, scratch) = (walk(&worktree), scratch.as_deref().map(walk));
-        let inside = |p: &Path| p.starts_with(&work) || scratch.as_ref().is_some_and(|s| p.starts_with(s));
-        let escalation = line.and_then(|cmds| delete_route(command, &named(&cmds, &cwd, &env.home)?, &found, inside, env));
-        (NeverItem::DeleteOutside.label(), escalation)
+    let label = if is(NeverItem::DeleteOutside) {
+        NeverItem::DeleteOutside.label()
     } else if is(NeverItem::ForcePush) {
-        (NeverItem::ForcePush.label(), None)
+        NeverItem::ForcePush.label()
     } else if drops {
-        (DROP_DATABASE, None)
+        DROP_DATABASE
     } else {
         return None;
     };
+    let decider = if is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops {
+        None
+    } else {
+        let (work, scratch) = (walk(&worktree), scratch.as_deref().map(walk));
+        let inside = |p: &Path| p.starts_with(&work) || scratch.as_ref().is_some_and(|s| p.starts_with(s));
+        delete_decider(command, &found, &freed, &cwd, inside, env)
+    };
+    let escalation = Subject::GuardedCommand { command: command.to_owned(), label: label.to_owned(), paths: delete_paths(&found), decider };
     let prompts = !env.headless && hook["permission_mode"].as_str().is_some_and(|mode| PROMPTING.contains(&mode));
     Some(Hold { escalation, fallback: fallback_output(command, label, prompts) })
+}
+
+/// Whether the guard lets a delete the never list finds run: an `rmdir` of a path it reads, which
+/// removes an empty folder alone, or an `rm` of an entry that is there now, no link at its name,
+/// strictly under one of `own_tmp` once every link on the way is followed. Never one only the
+/// owner may delete.
+fn free(hit: &NeverHit, env: &GuardEnv) -> bool {
+    let Some(Target::Path { path, entry, by, .. }) = &hit.target else { return false };
+    if hit.item != NeverItem::DeleteOutside || owners_alone(path, env) || owners_alone(entry, env) {
+        return false;
+    }
+    let own = || {
+        let at = path_comps(entry);
+        tmp_roots(&env.own_tmp, env).iter().any(|root| at.len() > root.len() && at.starts_with(root))
+    };
+    match by {
+        Remover::Rmdir => true,
+        Remover::Rm => path == entry && std::fs::symlink_metadata(entry).is_ok() && own(),
+        Remover::Other => false,
+    }
 }
 
 /// What joins a command of a clear line to the one before it.
@@ -445,22 +495,17 @@ fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
     (line[j..end].bytes().all(safe) && b.get(end) != Some(&b'>')).then_some(end)
 }
 
-/// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
-/// `None` when a target is the owner's alone, or the scan can't name it, or the scan and the line
-/// read the deletes apart: each target must be one the line names, and each name `inside` does
-/// not hold a target.
-fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl Fn(&Path) -> bool, env: &GuardEnv) -> Option<Subject> {
-    let roots = scratch_roots(env);
+/// The lowest tier that may allow the deletes the guard holds in `found`. `None` when a target is
+/// the owner's alone, the scan can't read one, or the scan and a clear line read the deletes
+/// apart. The Captain when the line is clear, every target a literal path strictly under scratch
+/// or in a box, and the line hits nothing else on the list. Else the Global Orchestrator.
+fn delete_decider(command: &str, found: &[NeverHit], freed: &[NeverHit], cwd: &Path, inside: impl Fn(&Path) -> bool, env: &GuardEnv) -> Option<Decider> {
+    let roots = tmp_roots(&env.tmp, env);
     let targets: Vec<&Target> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).map(|hit| hit.target.as_ref()).collect::<Option<_>>()?;
-    let read_alike = targets.iter().all(|target| named.iter().any(|name| name.is(target))) && named.iter().all(|name| (inside(&name.place()) && inside(&name.entry())) || targets.iter().any(|target| name.is(target)));
-    if !read_alike {
-        return None;
-    }
     let mut captain = targets.len() == found.len();
-    let mut paths = vec![];
-    for target in targets {
+    for target in &targets {
         match target {
-            Target::Path { path, entry, literal } => {
+            Target::Path { path, entry, literal, .. } => {
                 // `rm` removes a link itself, and `rm -r link/` may remove what it points at.
                 let both = [entry, path];
                 // A link outside that points inside is the owner's to remove.
@@ -472,30 +517,49 @@ fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl
                     roots.iter().any(|root| comps.len() > root.len() && comps.starts_with(root))
                 });
                 captain &= *literal && (env.in_box || scratch);
-                paths.extend(both.map(|at| at.display().to_string()));
             }
             Target::Glob { dir, pattern } => {
                 if owners_alone(dir, env) || may_name_kept(pattern) {
                     return None;
                 }
                 captain = false;
-                paths.push(dir.join(pattern).display().to_string());
             }
         }
     }
-    paths.dedup();
-    Some(Subject::GuardedCommand {
-        command: command.to_owned(),
-        label: NeverItem::DeleteOutside.label().to_owned(),
-        paths,
-        decider: Some(if captain { Decider::Captain } else { Decider::Orchestrator }),
-    })
+    let freed: Vec<&Target> = freed.iter().filter_map(|hit| hit.target.as_ref()).collect();
+    match clear(command).map(|cmds| named(&cmds, cwd, &env.home).is_some_and(|named| read_alike(&named, &targets, &freed, &inside))) {
+        Some(false) => None,
+        Some(true) if captain => Some(Decider::Captain),
+        _ => Some(Decider::Orchestrator),
+    }
 }
 
-/// `/tmp` and `$TMPDIR`, as components, but neither the root nor the home or a folder above it.
-fn scratch_roots(env: &GuardEnv) -> Vec<Vec<String>> {
+/// Whether the scan and a clear line read its deletes alike: each target the scan holds is one the
+/// line names, and each name is a target the scan holds or frees, or `inside` holds it.
+fn read_alike(named: &[Named], held: &[&Target], freed: &[&Target], inside: &impl Fn(&Path) -> bool) -> bool {
+    held.iter().all(|target| named.iter().any(|name| name.is(target))) && named.iter().all(|name| (inside(&name.place()) && inside(&name.entry())) || held.iter().chain(freed).any(|target| name.is(target)))
+}
+
+/// What the held deletes of `found` remove, as the scan reads them: each entry and where it
+/// points, and each glob.
+fn delete_paths(found: &[NeverHit]) -> Vec<String> {
+    let mut paths: Vec<String> = found
+        .iter()
+        .filter(|hit| hit.item == NeverItem::DeleteOutside)
+        .filter_map(|hit| hit.target.as_ref())
+        .flat_map(|target| match target {
+            Target::Path { path, entry, .. } => vec![entry.display().to_string(), path.display().to_string()],
+            Target::Glob { dir, pattern } => vec![dir.join(pattern).display().to_string()],
+        })
+        .collect();
+    paths.dedup();
+    paths
+}
+
+/// `dirs` as components, every link followed, but neither the root nor the home or a folder above it.
+fn tmp_roots(dirs: &[PathBuf], env: &GuardEnv) -> Vec<Vec<String>> {
     let home = path_comps(&walk(&env.home));
-    env.tmp.iter().map(|root| path_comps(&walk(root))).filter(|root| !root.is_empty() && !home.starts_with(root)).collect()
+    dirs.iter().map(|root| path_comps(&walk(root))).filter(|root| !root.is_empty() && !home.starts_with(root)).collect()
 }
 
 /// Whether only the owner may delete `path`. In a box, where the rest is the box's, the home, the
@@ -516,7 +580,7 @@ fn owners_alone(path: &Path, env: &GuardEnv) -> bool {
     if env.in_box {
         return false;
     }
-    let scratch = scratch_roots(env).iter().any(|root| comps.starts_with(root));
+    let scratch = tmp_roots(&env.tmp, env).iter().any(|root| comps.starts_with(root));
     let database = comps.iter().any(|c| !template(c) && DATABASE_DIRS.iter().any(|dir| c.starts_with(dir))) || comps.last().is_some_and(|last| DATABASE_FILES.iter().any(|ext| last.ends_with(ext)));
     comps.iter().any(|c| c == ".colima") || (database && !scratch)
 }
