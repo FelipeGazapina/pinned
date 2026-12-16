@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const STALE_SECS: i64 = 60;
 /// A machine with less free disk than this takes no heavy worker.
 pub const MIN_DISK_MB: u64 = 10 * 1024;
-/// A machine whose one-minute load is above this percent of its cores is busy.
+/// A machine whose CPU is busier than this percent of its cores, as `Load::cpu_percent` reads it, is busy.
 pub const BUSY_CPU_PERCENT: u32 = 90;
 /// A machine with less memory free than this is busy.
 pub const MIN_MEMORY_MB: u64 = 2 * 1024;
@@ -244,7 +244,7 @@ fn skip(policy: &Placement, need: &Need, machine: &Seen, exclude: &[String], now
         return Some((Why::Full, format!("{name} runs {} workers, and its Workers at once allows {}", state.workers, state.workers_at_once)));
     }
     if let Some(cpu) = state.load.cpu_percent.filter(|cpu| *cpu > BUSY_CPU_PERCENT) {
-        return Some((Why::Busy, format!("{name}'s CPU was at {cpu}% over the last minute")));
+        return Some((Why::Busy, format!("{name}'s CPU was at {cpu}% when it last reported")));
     }
     if let Some(free) = state.load.mem_available_mb.filter(|free| *free < MIN_MEMORY_MB) {
         return Some((Why::Busy, format!("{name} has {free} MB of memory free")));
@@ -358,7 +358,7 @@ mod tests {
                 skipped: vec![
                     Skip { machine: "mini".into(), machine_name: "mini".into(), why: Why::Offline, detail: "mini is offline".into() },
                     Skip { machine: "vps".into(), machine_name: "vps".into(), why: Why::LowDisk, detail: "vps has 5 GB of disk free; a worker needs 10 GB".into() },
-                    Skip { machine: "book".into(), machine_name: "book".into(), why: Why::Busy, detail: "book's CPU was at 95% over the last minute".into() },
+                    Skip { machine: "book".into(), machine_name: "book".into(), why: Why::Busy, detail: "book's CPU was at 95% when it last reported".into() },
                 ],
             }
         );
