@@ -3009,7 +3009,9 @@ impl Machine {
         })?;
         // The task the worker was on ends here, so a later message's reply is not taken as its result.
         if let Some(task) = task.filter(|task| self.delegates.get(task).is_some_and(|info| !info.state.terminal())) {
-            self.finish_thread_task(&task, tab, None, Some("the user chose not to continue it after pinned restarted".into()), None);
+            let error = "the user chose not to continue it after pinned restarted";
+            self.room_seat_failed(&task, error);
+            self.finish_thread_task(&task, tab, None, Some(error.into()), None);
         }
         self.save_sessions();
         self.emit_tabs();
