@@ -162,6 +162,19 @@ test("Send now presses Esc on a working thread, waits for the turn to end, then 
   assert.deepEqual(rows(r, tab).map((p) => p.text), ["stop, use the other file"]);
 });
 
+test("Send now leaves the thread opened while it waited alone", async () => {
+  const { r, writes } = steerRig({ afterEsc: 3 });
+  open(r, tabOf("t1", { status: "working" }));
+  r.prompt.value = "stop, use the other file";
+  const sent = r.steer();
+  open(r, tabOf("t2"));
+  r.prompt.value = "draft in another thread";
+  await sent;
+  assert.deepEqual(writes, ["\x1b"]);
+  assert.deepEqual(promptCalls(r), []);
+  assert.equal(r.prompt.value, "draft in another thread");
+});
+
 test("Send now on an idle thread, or under a menu, is a plain send with no Esc", async () => {
   const { r, writes } = steerRig({ phase: "idle" });
   open(r);

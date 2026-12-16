@@ -1446,7 +1446,8 @@ async function steer() {
   };
   await writeTo(tab, "\x1b");
   await until(() => !working(), 3000);
-  await send();
+  // A thread opened meanwhile has its own draft, which this Send now must not send.
+  if (active === tab) await send();
 }
 
 /** T3 Code's ⌘⌥Enter: sends the prompt, then opens a new thread in the same project. */
