@@ -4505,7 +4505,7 @@ impl Machine {
             }
         };
         let mut live = LiveApproval { pr: approver::Pr::read(&view), ..live };
-        if !live.tried.is_empty() && live.pr.head != before {
+        if live.pr.head != before {
             live.tried.clear();
         }
         let records = approver::records(self.orchestration_dir.as_deref());
