@@ -5584,7 +5584,7 @@ impl Machine {
                 self.deliver_escalation_notice(&target_tab, &notice, &format!("remote-cap:{}", esc.id))?;
                 Ok("delivered".into())
             }
-            Decider::Auto => Err("invalid escalation tier".into()),
+            Decider::Auto | Decider::Owner => Err("invalid escalation tier".into()),
         }
     }
 
@@ -5935,6 +5935,7 @@ impl Machine {
                     Some(Some(Decider::Captain)) => " The Captain may allow it.",
                     Some(Some(Decider::Orchestrator)) => " The Captain may only deny it or escalate it; the Global Orchestrator may allow it.",
                     Some(None | Some(Decider::Auto)) => " The Captain may only deny it or escalate it; a Global Orchestrator in Full access may allow it.",
+                    Some(Some(Decider::Owner)) => " The Captain and a Global Orchestrator in Full access may only deny it or escalate it; only the owner may allow it.",
                     None => "",
                 };
                 let project = p.machine.is_none().then(|| self.tab(&p.tab, |t| role_of(&t.env).map(|(_, project)| project.display().to_string())).ok().flatten()).flatten();
@@ -29349,6 +29350,24 @@ Review each worker's diff before you accept its work.";
         assert_eq!(m.decide_permission(&global, &id, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
         assert_eq!(h.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: None });
         assert_eq!(escalations(&m), [], "an answered escalation waits on no one");
+
+        m.record_event(hook(&captain, AgentStatus::Done));
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Done) });
+        let push = Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: Some(Decider::Owner) };
+        let (m1, w1) = (m.clone(), worker.clone());
+        let h = std::thread::spawn(move || m1.escalate(&w1, push));
+        let id = wait_escalation_id(&cap_inbox, 1);
+        let messages = |m: &Machine| escalations(m).into_iter().map(|w| w.message).collect::<Vec<_>>();
+        assert_eq!(
+            messages(&m),
+            [Some("Guarded command (force-push). Waits on the Captain, then on the Global Orchestrator. The Captain and a Global Orchestrator in Full access may only deny it or escalate it; only the owner may allow it.".into())]
+        );
+        assert!(m.decide_permission(&captain, &id, "allow", None, None).is_err());
+        assert_eq!(m.decide_permission(&captain, &id, "escalate", None, None), Ok("Escalated to Global Orchestrator.".into()));
+        assert_eq!(wait_escalation_id(&global_inbox, 1), id);
+        assert!(m.decide_permission(&global, &id, "allow", None, None).unwrap_err().contains("pass it to the owner"));
+        assert_eq!(m.decide_permission(&global, &id, "escalate", None, None), Ok("Escalated to user.".into()));
+        assert_eq!(h.join().unwrap(), Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() });
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);

@@ -1793,7 +1793,9 @@ impl<'c, 'a> Scan<'c, 'a> {
                     dir = if t.top_var || t.top_glob { None } else { t.path };
                 }
                 if dir.as_deref().is_none_or(|d| self.outside(d)) {
-                    self.hit(NeverItem::DeleteOutside, "git clean outside the worktree");
+                    // It deletes what the folder holds, so it is read as a delete of the folder.
+                    let target = dir.clone().map(|d| Target::Path { entry: d.clone(), path: d, literal: false, by: Remover::Other });
+                    self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why: "git clean outside the worktree".into(), target });
                 }
                 let pos = rest.positionals();
                 self.delete(&dir, &pos, false, "git clean");
