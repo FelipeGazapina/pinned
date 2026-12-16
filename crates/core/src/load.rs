@@ -712,6 +712,20 @@ Swapouts:                               2345678.
     }
 
     #[test]
+    fn a_16_gb_macbook_with_its_compressor_full_is_critical_and_nowhere_near_10_gb_free() {
+        // Measured: 115 MB free (7_360 pages), 6.3 GB in the compressor (412_900 pages), 1.13 GB of
+        // swap (1_157 MB). The file-backed (20_000) and purgeable (3_000) pages are ASSUMED, not
+        // measured. The old reading was 16_384 - (active 3.4 GB + wired 2.6 GB) = about 10_400 MB.
+        let memory = macos_memory(&vm_stat(7_360, 20_000, 3_000, 412_900), Some(16_384), Some(1_157), Some(Pressure::Normal));
+        // (7_360 + 20_000 + 3_000) pages = 30_360 pages / 64 per MB.
+        assert_eq!(memory.available_mb, Some(474));
+        assert!(memory.available_mb.unwrap() <= 4_198, "the Orchestrator's 4.1 GB ceiling");
+        assert!(memory.available_mb.unwrap().abs_diff(10_400) > 9_000, "not the old 10_400 MB");
+        // The compressor is 6_451 MB, 39% of the RAM, under the 40% line; 474 MB is 2% free while swapping.
+        assert_eq!(memory.pressure, Some(Pressure::Critical));
+    }
+
+    #[test]
     fn mac_pressure_rises_with_the_compressor_and_with_swap_once_little_is_free() {
         let pressure = |text: &str, swap_mb, os| macos_memory(text, Some(16_384), Some(swap_mb), Some(os)).pressure;
         let calm = vm_stat(60_000, 300_000, 2_000, 30_000);
