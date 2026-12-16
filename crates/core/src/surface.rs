@@ -133,6 +133,7 @@ pub const ACTIONS: &[Action] = &[
     n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped, which only a Captain, the global orchestrator or a session the user opened, in Full access, may ask for.").wired(),
     n("open_scratch", Write, "Opens a new session tab in the folder for threads without a project, not started, and answers its id.").wired(),
     n("auto_resume", Excluded, "a thread's own switch for continuing after a usage limit, which the user sets"),
+    n("decline_resume", Excluded, "the user's answer that a restored thread does not continue the turn pinned closed on"),
     n("start_claude", Write, "Starts the session in tab and answers its folder. It becomes your worker: it counts against its project's workers-at-once limit, is held to the time limit and budget, its first finished turn ends it as a task, and you get its notice. cols and rows size its terminal; 120 and 32 suit.").wired().starts_work().quiet(),
     n("set_bypass", Write, "Restarts a session with permissions skipped (on: true) or asked (on: false), resuming its conversation.").wired(),
     n("set_model", Write, "Restarts a session's conversation on model, a slug from the models list_accounts gives its Claude Code account, optionally moving it to agent account first. A model above the tier its project allows is refused.").wired(),

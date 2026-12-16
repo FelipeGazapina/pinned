@@ -234,6 +234,23 @@
                 ]
               },
               {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
+                ]
+              },
+              {
                 "description": "The folder claude runs in. Restarts claude when it is already running.",
                 "type": "object",
                 "properties": {
@@ -16757,6 +16774,23 @@
                   "cmd",
                   "tab",
                   "on"
+                ]
+              },
+              {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
                 ]
               },
               {
@@ -97205,6 +97239,23 @@
                 ]
               },
               {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
+                ]
+              },
+              {
                 "description": "The folder claude runs in. Restarts claude when it is already running.",
                 "type": "object",
                 "properties": {
@@ -103378,6 +103429,23 @@
                   "cmd",
                   "tab",
                   "on"
+                ]
+              },
+              {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
                 ]
               },
               {

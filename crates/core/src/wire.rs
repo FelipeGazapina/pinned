@@ -283,6 +283,9 @@ pub enum Call {
     /// Null. Whether the tab's session continues by itself once the usage limit that stopped it
     /// lifts, which it does unless turned off.
     AutoResume { tab: TabId, on: bool },
+    /// Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its
+    /// conversation like a finished one, and its next start sends no continue prompt.
+    DeclineResume { tab: TabId },
     /// The folder claude runs in. Restarts claude when it is already running.
     StartClaude { tab: TabId, cols: u16, rows: u16 },
     /// Null. The tab is on the client's screen: a session that sleeps starts at this size, and
