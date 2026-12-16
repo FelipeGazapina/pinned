@@ -160,11 +160,14 @@ pub struct Verdict {
 }
 
 /// The verdict in the Approver's reply: the last fenced block, or the whole reply when it has
-/// none. A score over 100, no reason or a missing field is refused with `Hold::NoVerdict`; reasons
-/// are cut to ten lines of 300 characters.
+/// none. An empty reply, or one that holds no verdict JSON, is `Hold::Unread`; a score over 100 or
+/// no reason is refused with `Hold::NoVerdict`. Reasons are cut to ten lines of 300 characters.
 pub fn verdict(reply: &str) -> Result<Verdict, Hold> {
+    if reply.trim().is_empty() {
+        return Err(Hold::Unread("the Approver's reply was empty".into()));
+    }
     let body = crate::review_run::last_fenced(reply).unwrap_or_else(|| reply.trim());
-    let mut read: Verdict = serde_json::from_str(body).map_err(|e| Hold::NoVerdict(format!("the Approver's verdict could not be read: {e}")))?;
+    let mut read: Verdict = serde_json::from_str(body).map_err(|e| Hold::Unread(format!("the Approver's verdict could not be read: {e}")))?;
     if read.score > 100 {
         return Err(Hold::NoVerdict(format!("the Approver's score {} is over 100", read.score)));
     }
@@ -333,11 +336,30 @@ fn human_label(label: &str) -> bool {
     lower == "hub-breaking-change" || lower.contains("security")
 }
 
+/// How many Approver runs a head gets when none leaves a verdict to read.
+pub const TRIES: usize = 2;
+
+/// An Approver run that left no verdict to read (`Hold::Unread`): the model it ran on, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Try {
+    pub model: String,
+    pub why: String,
+}
+
+/// The last word on a head whose `TRIES` Approver runs left no verdict to read, naming each.
+pub fn no_verdict(tried: &[Try]) -> Hold {
+    let each: Vec<String> = tried.iter().map(|t| format!("{}: {}", t.model, t.why)).collect();
+    Hold::NoVerdict(format!("no verdict after {} Approver runs: {}", tried.len(), each.join("; ")))
+}
+
 /// Why a merge waits for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// No valid verdict: the Approver failed or its reply could not be read.
+    /// No valid verdict: the Approver refused its own verdict, or ran out of runs.
     NoVerdict(String),
+    /// No verdict to read: the reply was empty or held none, the turn failed, or the Approver did
+    /// not start. The machine runs the Approver again on the same head, up to `TRIES` runs.
+    Unread(String),
     Below { score: u8, threshold: u8 },
     HighAndBig,
     /// The Approver itself would not merge it.
@@ -378,7 +400,7 @@ pub enum Hold {
 impl Hold {
     pub fn text(&self) -> String {
         match self {
-            Hold::NoVerdict(why) => why.clone(),
+            Hold::NoVerdict(why) | Hold::Unread(why) => why.clone(),
             Hold::Below { score, threshold } => format!("the score {score} is below the threshold {threshold}"),
             Hold::HighAndBig => "high severity on a big change".into(),
             Hold::Declined => "the Approver would not merge it".into(),
@@ -999,6 +1021,26 @@ mod tests {
         ] {
             assert_eq!(outcome(bad, &["src/parser.rs"]), (Outcome::Human, vec![why.to_owned()]), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_reply_with_no_verdict_to_read_is_read_again_and_a_verdict_refused_on_purpose_is_not() {
+        let unread = |reply: &str| match verdict(reply) {
+            Err(Hold::Unread(why)) => why,
+            other => panic!("{reply:?} gave {other:?}"),
+        };
+        assert_eq!(unread(""), "the Approver's reply was empty");
+        assert_eq!(unread(" \n"), "the Approver's reply was empty");
+        assert_eq!(unread("Looks fine to me, merge it."), "the Approver's verdict could not be read: expected value at line 1 column 1");
+        assert_eq!(unread("```json\n{\"size\":\"small\"\n```"), "the Approver's verdict could not be read: EOF while parsing an object at line 1 column 15");
+        let over = "```json\n{\"size\":\"small\",\"severity\":\"low\",\"score\":150,\"decision\":\"merge\",\"reasons\":[\"ok\"]}\n```";
+        let silent = "```json\n{\"size\":\"small\",\"severity\":\"low\",\"score\":90,\"decision\":\"merge\",\"reasons\":[]}\n```";
+        assert_eq!(verdict(over), Err(Hold::NoVerdict("the Approver's score 150 is over 100".into())));
+        assert_eq!(verdict(silent), Err(Hold::NoVerdict("the Approver's verdict gives no reason".into())));
+        let tried = [Try { model: "jev-1.14".into(), why: "the Approver's reply was empty".into() }, Try { model: "glm-5.3".into(), why: "the Approver's turn failed: \"503\"".into() }];
+        assert_eq!(no_verdict(&tried), Hold::NoVerdict("no verdict after 2 Approver runs: jev-1.14: the Approver's reply was empty; glm-5.3: the Approver's turn failed: \"503\"".into()));
+        let last = Approval::new(&pr(&["src/parser.rs"]), &Err(Hold::Unread("x".into())), &[Hold::Unread("x".into())], 1);
+        assert!(!last.retry, "the watch pass does not take it up: the machine runs it again itself");
     }
 
     #[test]
