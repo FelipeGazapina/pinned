@@ -1246,6 +1246,30 @@ const resumeHtml = () => `<div class="resume-banner" role="alert">${icon("refres
   <span>This session still had work when pinned closed.</span></div>
   <button type="button" class="primary" data-resume-tab>Continue</button>
   <button type="button" class="icon" data-dismiss-resume aria-label="Dismiss">${icon("x")}</button></div>`;
+/** Asks at boot whether to continue the turns `left` had running when pinned closed. Closing the
+ * dialog leaves each thread's banner to ask again. */
+function askToContinue(left) {
+  showDialog(`<div class="dialog-head"><h2>Continue working from where you stopped?</h2>
+      <p class="muted">${left.length === 1 ? "This session" : `These ${left.length} sessions`} still had work when pinned closed. They continue only if you choose to.</p></div>
+    <ul class="stack-confirm">${left.map((tab) => `<li>${icon("refresh-cw")}<span class="what"><span class="name">${esc(threadTitle(tab))}</span><span class="muted">${esc(projectName(tab))}</span></span></li>`).join("")}</ul>
+    <div class="theme-dialog-actions"><button type="button" class="outline" data-decline-resume>Don't continue</button><button type="button" class="primary" data-resume-all>Continue</button></div>`);
+  shellDialog.querySelector("[data-decline-resume]").onclick = () => {
+    closeDialog();
+    for (const tab of left) declineResume(tab);
+  };
+  shellDialog.querySelector("[data-resume-all]").onclick = () => {
+    closeDialog();
+    for (const tab of left) {
+      resumeDismissed.add(tab.key);
+      startTab(tab).catch((e) => console.warn("restore", tab.key, e));
+    }
+  };
+}
+/** Leaves the turn `tab` had running when pinned closed undone, so its next start does not continue it. */
+async function declineResume(tab) {
+  resumeDismissed.add(tab.key);
+  await callOn(tab.machine, { cmd: "decline_resume", tab: tab.view.id }).catch((e) => console.warn("decline_resume", tab.key, e));
+}
 /** Where the reader left each thread drawn here, by its place: the turn at the top of the screen, or
  * null for a thread left at its end. Coming back to a thread lands there. */
 const leftAt = new Map();
@@ -1966,7 +1990,7 @@ threadView.addEventListener("click", (e) => {
   if (e.target.closest("[data-mode-terminal]")) return setMode("terminal");
   if (!active) return;
   if (e.target.closest("[data-dismiss-resume]")) {
-    resumeDismissed.add(active.key);
+    declineResume(active);
     return renderThread();
   }
   if (e.target.closest("[data-resume-tab]")) {

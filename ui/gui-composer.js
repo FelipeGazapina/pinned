@@ -1283,7 +1283,11 @@ async function send() {
   // Sending ends a dictation session and keeps everything said so far.
   if (typeof dictationOnSend === "function") dictationOnSend();
   if (typeof roomOf === "function" && roomOf(tab)) return sendToRoom(tab);
-  if (!tab.view.running) return startTab(tab);
+  if (!tab.view.running) {
+    // Typing something else in a thread still offering to continue leaves the old turn undone.
+    if ((prompt.value.trim() || threadOf(tab).attachments?.length) && resumeOffered(tab)) await declineResume(tab);
+    return startTab(tab);
+  }
   if (tab.answering || composer.dataset.sending === "true") return;
   const t = threadOf(tab);
   const files = t.attachments ?? [];

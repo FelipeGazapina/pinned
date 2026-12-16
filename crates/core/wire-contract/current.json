@@ -234,6 +234,23 @@
                 ]
               },
               {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
+                ]
+              },
+              {
                 "description": "The folder claude runs in. Restarts claude when it is already running.",
                 "type": "object",
                 "properties": {
@@ -16760,6 +16777,23 @@
                 ]
               },
               {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
+                ]
+              },
+              {
                 "description": "The folder claude runs in. Restarts claude when it is already running.",
                 "type": "object",
                 "properties": {
@@ -33103,6 +33137,19 @@
                 ]
               },
               {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
                 "description": "The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`\nand passes it to no client.",
                 "type": "object",
                 "properties": {
@@ -46361,6 +46408,19 @@
                   "kind": {
                     "type": "string",
                     "const": "tastes-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
                   }
                 },
                 "required": [
@@ -86265,6 +86325,19 @@
                 ]
               },
               {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
                 "description": "The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`\nand passes it to no client.",
                 "type": "object",
                 "properties": {
@@ -92233,6 +92306,19 @@
                 ]
               },
               {
+                "description": "An account's CLI answered who is signed in otherwise than the list last showed. An open\nAccounts page lists again.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "accounts-changed"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
                 "description": "The machine's load and accounts, every 20 seconds. The hub keeps the latest as `MachineView::state`\nand passes it to no client.",
                 "type": "object",
                 "properties": {
@@ -97150,6 +97236,23 @@
                   "cmd",
                   "tab",
                   "on"
+                ]
+              },
+              {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
                 ]
               },
               {
@@ -103326,6 +103429,23 @@
                   "cmd",
                   "tab",
                   "on"
+                ]
+              },
+              {
+                "description": "Null. Leaves undone the work a restored tab still had when pinned quit: the tab sleeps on its\nconversation like a finished one, and its next start sends no continue prompt.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decline_resume"
+                  },
+                  "tab": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab"
                 ]
               },
               {

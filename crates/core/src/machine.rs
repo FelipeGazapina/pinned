@@ -9,7 +9,9 @@ use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
 use crate::panel::{DeviceHub, FileServer, Shells};
 use crate::{sleep, branches, commands, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
-use portable_pty::{CommandBuilder, PtySize};
+use portable_pty::CommandBuilder;
+#[cfg(test)]
+use portable_pty::PtySize;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -916,8 +918,14 @@ struct Tab {
     /// as `mcp` is.
     own_settings: Option<mcp::SessionSettings>,
     starting: bool,
+    /// Counts the starts that got this far, so a start a later one replaced while it was on its
+    /// way runs no process: a model change, a restart or Full access while the tab starts wins.
+    launches: u64,
     /// When the running claude started, so a subagent an earlier claude left mid-step reads as stopped.
     started: Option<SystemTime>,
+    /// The one-time arguments a start on its way took from `launch`, put back for a start that
+    /// replaces it before its session runs: a worker's brief reaches the session that runs.
+    launching: Vec<String>,
     /// Extra `claude` arguments for the first start only, so a restart doesn't redo the task.
     launch: Vec<String>,
     /// The conversation has no process: `launch` resumes it once something needs it. Clients see
@@ -1111,6 +1119,7 @@ const REACH: &[(&str, Reach)] = &[
     ("checkout_pr", Reach::Own),
     ("close_tab", Reach::Own),
     ("commands", Reach::Own),
+    ("decline_resume", Reach::Own),
     ("deliver_task", Reach::Own),
     ("favicon", Reach::Own),
     ("file_url", Reach::Own),
@@ -2084,6 +2093,7 @@ impl Machine {
             Call::OpenTab { path, bypass } => json(self.open_tab(path, bypass)?),
             Call::OpenScratch { bypass } => json(self.open_scratch(bypass)?),
             Call::AutoResume { tab, on } => json(self.auto_resume(&tab, on)?),
+            Call::DeclineResume { tab } => json(self.decline_resume(&tab)?),
             Call::StartClaude { tab, cols, rows } => json(self.start_claude(&tab, cols, rows)?),
             Call::Wake { tab, cols, rows } => json(self.wake(&tab, cols, rows)?),
             Call::SetBypass { tab, on, cols, rows } => json(self.set_bypass(&tab, on, cols, rows)?),
@@ -2805,7 +2815,8 @@ impl Machine {
         users
     }
 
-    /// Who each account's CLI says is signed in, asked of every account at once.
+    /// Who each account's CLI last said is signed in. Only an account with no answer kept waits for
+    /// its CLI, all such accounts at once.
     pub fn list_accounts(&self) -> Vec<accounts::View> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = self.accounts.list().into_iter().map(|a| scope.spawn(move || self.view_account(a))).collect();
@@ -2813,8 +2824,12 @@ impl Machine {
         })
     }
 
+    /// The account with its kept status, which a change of sign-in forgets. A status ten seconds
+    /// old is shown while its CLI is asked again off this call, and a different answer is sent as
+    /// `AccountsChanged`.
     fn view_account(&self, account: Account) -> accounts::View {
-        let status = self.status(&account);
+        let status = self.reported_status(&account).unwrap_or_else(|| self.status(&account));
+        self.refresh_status(account.clone(), accounts::LIST_FRESH);
         let mut view = accounts::View::new(account, status);
         view.models = match view.account.provider {
             Provider::Claude if view.account.auth == Auth::OpenCodeGo => self.go_models(),
@@ -2898,9 +2913,12 @@ impl Machine {
         Ok(self.claude_models())
     }
 
-    /// Asks the account's CLI now, and keeps the answer for the report.
+    /// Asks the account's CLI now, and keeps the answer for the report. When the CLI gives none,
+    /// nothing is kept and the last answer kept is shown, else signed out.
     fn status(&self, account: &Account) -> accounts::Status {
-        let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
+        let Some(status) = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref()) else {
+            return self.statuses.get(&account.id).unwrap_or_default();
+        };
         self.statuses.put(&account.id, status.clone());
         status
     }
@@ -2945,7 +2963,9 @@ impl Machine {
 
     fn ask_status(&self, account: &Account, ticket: u64) {
         let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
-        self.statuses.finish(&account.id, ticket, status);
+        if self.statuses.finish(&account.id, ticket, status) {
+            self.emit(Event::AccountsChanged);
+        }
     }
 
     /// An account's sign-in changed or the account is gone: what was kept is wrong, so the next
@@ -2975,6 +2995,25 @@ impl Machine {
         if on {
             self.continue_when_limit_lifts(tab);
         }
+        self.emit_tabs();
+        Ok(())
+    }
+
+    /// The user chose not to continue the turn a restored tab had running when pinned quit.
+    pub fn decline_resume(&self, tab: &str) -> Result<(), String> {
+        let task = self.tab(tab, |t| {
+            (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) = (false, None, false, None);
+            t.launch.retain(|arg| arg != sessions::CONTINUE_PROMPT);
+            t.asleep |= t.session.is_none() && !t.starting;
+            t.task.clone()
+        })?;
+        // The task the worker was on ends here, so a later message's reply is not taken as its result.
+        if let Some(task) = task.filter(|task| self.delegates.get(task).is_some_and(|info| !info.state.terminal())) {
+            let error = "the user chose not to continue it after pinned restarted";
+            self.room_seat_failed(&task, error);
+            self.finish_thread_task(&task, tab, None, Some(error.into()), None);
+        }
+        self.save_sessions();
         self.emit_tabs();
         Ok(())
     }
@@ -3277,7 +3316,13 @@ impl Machine {
                 return None;
             }
             let slept = std::mem::take(&mut t.asleep);
+            if t.starting && t.launch.is_empty() {
+                t.launch = std::mem::take(&mut t.launching);
+            }
             (t.starting, t.cleared) = (true, false);
+            t.launches += 1;
+            // The screen takes the start's size now, and a resize sent while it is on its way after it.
+            t.screen.lock().unwrap().size = (rows, cols);
             t.waking = slept;
             // What was typed for a session this start replaces is not for the next one. What was
             // typed for a session that sleeps is why it starts.
@@ -3303,6 +3348,7 @@ impl Machine {
             let mut args = std::mem::take(&mut t.launch);
             t.owes_turn = t.claude_session.is_none() && !args.is_empty();
             let asked = args.clone();
+            t.launching = if t.owes_turn { asked.clone() } else { Vec::new() };
             t.bare = t.claude_session.as_deref().is_some_and(|session| args == crate::delegate::resume_args(t.account.provider, session));
             // Every start of a read-only worker refuses its tools, whatever path asked for it. A
             // role's own --disallowedTools comes after this.
@@ -3332,10 +3378,10 @@ impl Machine {
             if unread {
                 t.tally.resumed();
             }
-            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
+            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed, t.launches))
         })?;
         self.save_dropped(dropped);
-        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
+        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed, launch)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
         // The hub sees the start before claude runs, so it closes no tab on its way.
@@ -3395,11 +3441,16 @@ impl Machine {
             self.seed_first_run(&account, &cwd);
         }
         let cmd = self.launch.command(program, &account, tab, &cwd, bypass, args, &env, &plugin_dirs, mcp.as_ref(), own_settings.as_ref());
-        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked) {
+        let ran = self.spawn_with(tab, cmd, (mcp, own_settings), &asked, launch);
+        if let Err(error) = ran {
             // The next start asks for the same again: with its arguments gone it would open a new
-            // conversation in place of this one.
+            // conversation in place of this one. A later start that took the tab since keeps it.
             let _ = self.tab(tab, |t| {
+                if t.launches != launch {
+                    return;
+                }
                 (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
+                t.launching.clear();
                 // A conversation that ended waits for the person again, and not for the next launch.
                 if resumed.is_some() && t.claude_session == resumed {
                     t.ended_session = t.claude_session.take();
@@ -3412,6 +3463,10 @@ impl Machine {
             self.save_sessions();
             self.emit_tabs();
             return Err(error);
+        }
+        // A later start took the tab while this one was on its way, and runs in its place.
+        if ran == Ok(false) {
+            return Ok(cwd.display().to_string());
         }
         if first_run {
             self.watch_first_run(tab);
@@ -3782,21 +3837,27 @@ impl Machine {
 
     #[cfg(test)]
     fn spawn(&self, tab: &str, cmd: CommandBuilder, size: PtySize) -> Result<(), String> {
-        self.spawn_with(tab, cmd, size, (None, None), &[])
+        let launch = self.tab(tab, |t| {
+            t.screen.lock().unwrap().size = (size.rows, size.cols);
+            t.launches
+        })?;
+        self.spawn_with(tab, cmd, (None, None), &[], launch).map(|_| ())
     }
 
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
-    /// `asked` is what the start was asked with, which names the conversation it resumes.
-    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String]) -> Result<(), String> {
-        let (old, screen) = self.tab(tab, |t| {
-            t.pty_size = Some(TermSize { cols: size.cols, rows: size.rows });
-            (t.session.take(), t.screen.clone())
+    /// `asked` is what the start was asked with, which names the conversation it resumes. It runs
+    /// at the screen's size, which a resize sent while the start was on its way set. Answers false,
+    /// having run nothing, when a start after `launch` took the tab.
+    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String], launch: u64) -> Result<bool, String> {
+        // The screen moves on under the tabs lock, so the latest start's session is the screen's.
+        let taken = self.tab(tab, |t| {
+            (t.launches == launch).then(|| {
+                let mut screen = t.screen.lock().unwrap();
+                let (rows, cols) = screen.size;
+                (t.session.take(), t.screen.clone(), screen.restart(), pty::size(cols, rows))
+            })
         })?;
-        let session = {
-            let mut screen = screen.lock().unwrap();
-            screen.size = (size.rows, size.cols);
-            screen.restart()
-        };
+        let Some((old, screen, session, size)) = taken else { return Ok(false) };
         // Only once the screen has moved on: dropping a session echoes the EOF it sends as "^D", which
         // would otherwise reach the viewers. It kills it silently, so its exit can't be mistaken for the new one's.
         drop(old);
@@ -3813,9 +3874,14 @@ impl Machine {
             },
         )?;
         let moved = self.tab(tab, |t| {
+            if t.launches != launch {
+                return Err((pty, own));
+            }
             t.session = Some(pty);
+            t.pty_size = Some(TermSize { cols: size.cols, rows: size.rows });
             (t.mcp, t.own_settings) = own;
             (t.starting, t.ended) = (false, false);
+            t.launching.clear();
             t.started = Some(started);
             (t.status, t.title, t.message) = (None, None, None);
             (t.headless, t.stopped) = (false, None);
@@ -3827,8 +3893,10 @@ impl Machine {
             let ended = t.ended_session.take().filter(|ended| asked.contains(ended));
             let moved = ended.is_some();
             t.claude_session = t.claude_session.take().or(ended);
-            moved
+            Ok(moved)
         })?;
+        // Dropped here, out of the tabs lock, the session a later start replaced ends silently.
+        let Ok(moved) = moved else { return Ok(false) };
         if moved {
             self.save_sessions();
         }
@@ -3836,7 +3904,7 @@ impl Machine {
         if !self.rest_looked_for.swap(true, Ordering::Relaxed) {
             self.every(REST_LOOK_EVERY, |machine| machine.rest_sessions(SystemTime::now()));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Puts to sleep the quiet sessions that no client shows and that lose nothing by it: one
@@ -4141,13 +4209,18 @@ impl Machine {
             (closed, tabs.is_empty(), gone)
         };
         if let Some(session) = gone {
-            self.plans.lock().unwrap().drop_session(&session);
+            self.change_plans(|plans| plans.drop_session(&session));
         }
         self.save_sessions();
         self.emit_tabs();
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
+        // `exited` finds the tab gone, so the sign-in it ends is told here.
+        let signing_in = closed.as_ref().filter(|t| t.program == Program::SignIn).map(|t| t.account.id.clone());
         drop(closed);
+        if let Some(account) = signing_in {
+            self.sign_in_changed(&account);
+        }
         (last, Closed { tab: tab.to_owned(), delegates, thread, task, made })
     }
 
@@ -6004,7 +6077,7 @@ impl Machine {
     fn carry_plans(&self, tab: &str, old: Option<String>, new: &str) {
         let Some(old) = old.filter(|old| old != new) else { return };
         let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.holds(&old));
-        if self.plans.lock().unwrap().carry(&old, new, still_held) {
+        if self.change_plans(|plans| plans.carry(&old, new, still_held)) {
             self.emit_tabs();
         }
     }
@@ -6020,9 +6093,23 @@ impl Machine {
     /// a finish time is set or cleared. The tabs show the change when a plan changed.
     fn settle_plans(&self) {
         let facts = self.plan_facts();
-        if self.plans.lock().unwrap().settle_all(&facts, unix_millis()) {
+        if self.change_plans(|plans| plans.settle_all(&facts, unix_millis())) {
             self.emit_tabs();
         }
+    }
+
+    /// Runs `change` on the plans, and writes what it saved once their lock is let go, so a tab list
+    /// or a `plan` read never waits on the disk.
+    fn change_plans<T>(&self, change: impl FnOnce(&mut crate::plan_store::PlanStore) -> T) -> T {
+        let (answer, save) = {
+            let mut plans = self.plans.lock().unwrap();
+            let answer = change(&mut plans);
+            (answer, plans.take_save())
+        };
+        if let Some(save) = save {
+            save.write();
+        }
+        answer
     }
 
     /// Refuses a plan write while another open tab holds `session`: both would write the same
@@ -6127,12 +6214,14 @@ impl Machine {
                     ProjectTool::PlanClose(call) => Some(call.plan.clone()),
                     _ => None,
                 };
-                let written = self.plans.lock().unwrap().write(&session, |plans| match tool {
-                    ProjectTool::PlanSet(call) => crate::plan::set(plans, call, now, &facts, now),
-                    ProjectTool::PlanStep(call) => crate::plan::step(plans, call, &facts, now),
-                    ProjectTool::PlanFix(call) => crate::plan::fix(plans, call, &facts, now),
-                    ProjectTool::PlanClose(call) => crate::plan::close(plans, call, &facts, now),
-                    _ => unreachable!("only plan tools reach here"),
+                let written = self.change_plans(|store| {
+                    store.write(&session, |plans| match tool {
+                        ProjectTool::PlanSet(call) => crate::plan::set(plans, call, now, &facts, now),
+                        ProjectTool::PlanStep(call) => crate::plan::step(plans, call, &facts, now),
+                        ProjectTool::PlanFix(call) => crate::plan::fix(plans, call, &facts, now),
+                        ProjectTool::PlanClose(call) => crate::plan::close(plans, call, &facts, now),
+                        _ => unreachable!("only plan tools reach here"),
+                    })
                 });
                 // The Captain's glance rides on its tab, so the account's clients read it in the next tabs.
                 let (answer, changed) = written?;
@@ -7555,7 +7644,7 @@ impl Machine {
             .filter_map(|id| self.tab(id, |t| t.claude_session.clone()).ok().flatten().map(|session| (session, id.clone())))
             .collect();
         // Plans of a session no restored tab holds have nothing left to show on.
-        self.plans.lock().unwrap().keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect());
+        self.change_plans(|plans| plans.keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect()));
         self.delegates.rebind(&sessions);
         self.resume_workers(&sessions);
         self.tabs_restored.store(true, Ordering::Relaxed);
@@ -9730,6 +9819,8 @@ impl Machine {
             mcp: None,
             own_settings: None,
             starting: false,
+            launches: 0,
+            launching: Vec::new(),
             started: None,
             launch,
             headless: false,
@@ -11434,6 +11525,29 @@ pub(crate) mod tests {
         let view = m.view(&tabs[0]).unwrap();
         assert!(view.interrupted, "the UI prompts continuations from this flag");
         assert!(!view.running);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_declined_restored_tab_sleeps_without_the_continue_prompt() {
+        let root = temp("restore-declined");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/sessions.json"),
+            format!(r#"[{{"cwd": "{}", "session": "s1", "env": [], "bypass": false, "interrupted": true, "resume_at": null}}]"#, app.display()),
+        )
+        .unwrap();
+        let m = accounts_machine(&root);
+        let tab = m.restore_tabs().remove(0);
+        assert!(m.tab(&tab, |t| t.launch.iter().any(|a| a == sessions::CONTINUE_PROMPT)).unwrap());
+        m.call(Call::DeclineResume { tab: tab.clone() }).unwrap();
+        let view = m.view(&tab).unwrap();
+        assert!(!view.interrupted, "the UI would still offer to continue it");
+        assert!(m.tab(&tab, |t| t.asleep && !t.launch.iter().any(|a| a == sessions::CONTINUE_PROMPT)).unwrap(), "its next start would continue anyway");
+        assert!(sessions::load(&root.join("config/sessions.json")).iter().all(|s| !s.interrupted), "the next launch would ask again");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -13850,6 +13964,126 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], Value::Null, "a node says so, unlike an older one that leaves it out");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(unsaid_dir);
+    }
+
+    /// A machine whose claude writes `<pid> <rows> <cols> <arguments>` to a log, a tab on it, and
+    /// what the claude with a pid wrote, once it has.
+    #[cfg(unix)]
+    fn logging_claude(dir: &Path) -> (Arc<Machine>, TabId, impl Fn(u32) -> Option<String>) {
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"$$ $(stty size) $*\" >> \"$0.log\"\nexec cat > /dev/null\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let log = dir.join("claude.log");
+        (m, tab, move |pid| std::fs::read_to_string(&log).unwrap_or_default().lines().find_map(|line| line.strip_prefix(&format!("{pid} ")).map(str::to_owned)))
+    }
+
+    /// Runs `change` the first time a start asks the hub for the account's MCP servers: after the
+    /// start's last look at the tab and before its process runs, which is where the app's model
+    /// change, restart or resize lands while a start runs off its main thread. The hub asks on a
+    /// thread of its own, which the start waits on for a while only: the answer says when `change` ended.
+    fn during_the_start(m: &Arc<Machine>, tab: &str, change: impl Fn(&Machine, &str) + Send + Sync + 'static) -> Arc<AtomicBool> {
+        let (machine, tab, first, ended) = (Arc::downgrade(m), tab.to_owned(), AtomicBool::new(true), Arc::new(AtomicBool::new(false)));
+        let changed = ended.clone();
+        m.set_hub(Arc::new(move |call| {
+            if matches!(call, HubCall::LoadMcpServers) && first.swap(false, Ordering::SeqCst) {
+                change(&machine.upgrade().unwrap(), &tab);
+                changed.store(true, Ordering::SeqCst);
+            }
+            Err("not this test's".into())
+        }));
+        ended
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_model_change_while_the_tab_starts_runs_the_session_it_asked_for() {
+        let dir = temp("model-change-mid-start");
+        let (m, tab, ran) = logging_claude(&dir);
+        let changed = during_the_start(&m, &tab, |m, tab| {
+            m.set_model(tab, "claude-opus-4-8", 80, 24, None).unwrap();
+        });
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        wait_for("the model change to end", || changed.load(Ordering::SeqCst));
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().contains("--model claude-opus-4-8"), "the start the model change replaced runs: {}", ran(pid).unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_while_a_worker_starts_still_hands_its_session_the_brief() {
+        let dir = temp("restart-mid-brief");
+        let (m, tab, ran) = logging_claude(&dir);
+        let brief = "--name Fix the form --permission-mode auto Fix the form: make the submit button work";
+        m.tab(&tab, |t| t.launch = ["--name", "Fix the form", "--permission-mode", "auto", "Fix the form: make the submit button work"].map(str::to_owned).into()).unwrap();
+        let restarted = during_the_start(&m, &tab, |m, tab| {
+            m.restart_claude(tab, 80, 24).unwrap();
+        });
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        wait_for("the restart to end", || restarted.load(Ordering::SeqCst));
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().contains(brief), "the worker's session runs without its brief: {}", ran(pid).unwrap());
+        assert_eq!(m.tab(&tab, |t| t.launch.clone()).unwrap(), Vec::<String>::new(), "a later start would do the task again");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_resize_while_the_tab_starts_sizes_the_session_that_runs() {
+        let dir = temp("resize-mid-start");
+        let (m, tab, ran) = logging_claude(&dir);
+        let resized = during_the_start(&m, &tab, |m, tab| m.resize_pty(tab, 120, 40).unwrap());
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        assert!(resized.load(Ordering::SeqCst), "the start ran before the resize reached the machine");
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().expect("a session runs");
+        wait_for("the running session's claude to start", || ran(pid).is_some());
+        assert!(ran(pid).unwrap().starts_with("40 120 "), "the session runs at the start's size, not the resize sent since: {}", ran(pid).unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_a_later_one_takes_over_after_its_claude_ran_leaves_no_session_behind() {
+        let dir = temp("replaced-after-spawn");
+        let (m, tab, _) = logging_claude(&dir);
+        // The session the start ends is a deep tree, so the start spends a while killing it between
+        // its first look at the tab and its last.
+        let deep = dir.join("deep");
+        std::fs::write(&deep, "#!/bin/sh\nif [ \"$1\" -gt 0 ]; then \"$0\" $(($1 - 1)); else touch \"$0.ready\"; sleep 300; fi\n").unwrap();
+        std::fs::set_permissions(&deep, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut tree = CommandBuilder::new(&deep);
+        tree.arg("40");
+        m.spawn(&tab, tree, pty::size(80, 24)).unwrap();
+        wait_for("the old session's tree to run", || dir.join("deep.ready").exists());
+
+        let started = std::thread::scope(|scope| {
+            let start = scope.spawn(|| m.restart_claude(&tab, 80, 24));
+            // A later start's first look at the tab, taken while this start has let the old session go
+            // and has not put its own in.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !m.tab(&tab, |t| (t.starting && t.session.is_none()).then(|| t.launches += 1).is_some()).unwrap() {
+                assert!(Instant::now() < deadline && !start.is_finished(), "the start ended before a later one could take over");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            start.join().unwrap()
+        });
+
+        assert!(started.is_ok(), "{started:?}");
+        assert!(m.tab(&tab, |t| t.session.is_none()).unwrap(), "the start a later one took over put its session in");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -23409,6 +23643,28 @@ Review each worker's diff before you accept its work.";
 
     #[test]
     #[cfg(unix)]
+    fn a_declined_worker_ends_its_task_and_a_later_reply_is_not_its_result() {
+        let (m, dir, captain) = limited_captain("restart-declined", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        let started = delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None));
+        let (task, worker) = (started["taskId"].as_str().unwrap().to_owned(), started["tabId"].as_str().unwrap().to_owned());
+        m.record_event(reports(&captain, "s-captain", AgentStatus::Working, None));
+        m.record_event(reports(&worker, "s-worker", AgentStatus::Working, None));
+        m.quit();
+        drop(m);
+
+        let after = restarted(&dir);
+        let tabs = after.restore_tabs();
+        let worker_now = tabs.iter().find(|id| after.tab(id, |t| t.claude_session.as_deref() == Some("s-worker")).unwrap()).cloned().unwrap();
+        after.call(Call::DeclineResume { tab: worker_now.clone() }).unwrap();
+        let declined = after.delegates.get(&task).unwrap();
+        assert!(declined.state.terminal(), "the declined task still waits on its worker: {}", declined.state.as_str());
+        after.record_event(reports(&worker_now, "s-worker", AgentStatus::Done, Some("An unrelated answer.")));
+        assert_ne!(after.delegates.get(&task).unwrap().summary.as_deref(), Some("An unrelated answer."), "a later reply became the declined task's result");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_thread_task_whose_session_never_reported_ends_with_the_reason() {
         let (m, dir, captain) = limited_captain("restart-no-session", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
         let started = delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None));
@@ -27638,14 +27894,21 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A claude that logs in while `$0.in` exists and writes a line to `$0.runs` for each status asked.
+    /// A claude that logs in while `$0.in` exists, fails to answer while `$0.broken` exists, and writes
+    /// a line to `$0.runs` for each status asked.
     #[cfg(unix)]
     fn counting_claude(dir: &Path) -> PathBuf {
         let claude = dir.join("claude");
-        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
+        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.broken\" ]; then echo 'API Error: 500' >&2; exit 1; elif [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         claude
+    }
+
+    /// Whether `Call::ListAccounts` shows account `id` signed in.
+    #[cfg(unix)]
+    fn listed_signed_in(m: &Machine, id: &str) -> Value {
+        m.call(Call::ListAccounts).unwrap().as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["signed_in"].clone()
     }
 
     #[cfg(unix)]
@@ -27735,6 +27998,88 @@ Review each worker's diff before you accept its work.";
         assert!(!signed_in(&m.report_state()), "the report still has the cached answer");
         assert!(signed_in(&m.state()), "the recheck before a refusal reads it live");
         assert!(signed_in(&m.report_state()), "and the live read is what the report has afterwards");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn listing_accounts_twice_runs_the_status_cli_once_and_a_sign_in_shows_on_the_next_list() {
+        let dir = temp("list-cached");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_runs(&claude), 1, "two lists asked the CLI once");
+
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.sign_in_changed("claude");
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the list right after a sign-in shows it");
+        assert!(status_runs(&claude) > 1, "the sign-in asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_a_sign_in_tab_shows_the_login_it_finished_on_the_next_list() {
+        let dir = temp("list-sign-in-closed");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        assert_eq!(listed_signed_in(&m, "work"), json!(false));
+        let tab = m.sign_in("work").unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.close_tab(&tab);
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list after the sign-in tab closed shows its login");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sign_in_made_outside_pinned_reaches_the_accounts_page_soon_after_it_lists() {
+        let dir = temp("list-outside");
+        let claude = counting_claude(&dir);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = events.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, move |event| {
+            heard.lock().unwrap().push(serde_json::to_string(&event).unwrap());
+        });
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", Duration::from_secs(30));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the list answers at once with what it kept");
+        wait_until("the accounts-changed event", || events.lock().unwrap().iter().any(|event| event == r#"{"kind":"accounts-changed"}"#));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list the event asks for shows the sign-in");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_status_check_that_gave_no_answer_is_not_kept_and_the_next_list_asks_again() {
+        let dir = temp("list-no-answer");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let broken = format!("{}.broken", claude.display());
+        std::fs::write(&broken, "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false), "no answer shows as signed out");
+        std::fs::remove_file(&broken).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the next list asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_listed_status_older_than_five_minutes_shows_at_once_and_the_next_list_has_the_cli_s_answer() {
+        let dir = temp("list-stale");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", accounts::STATUS_FRESH + Duration::from_secs(1));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the old answer, without waiting for the CLI");
+        wait_until("the refresh", || m.statuses.get("work").is_some_and(|s| s.signed_in));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -28298,10 +28643,10 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         // The facts are read before the write takes the plans lock, as the machine reads them.
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let strips = || m.view(&captain).unwrap().plans[0].strips.clone();
         assert_eq!(strips(), vec!["r".to_string()]);
 
@@ -28330,9 +28675,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let step = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0].clone();
         assert_eq!(step()["state"], "running");
 
@@ -28377,9 +28722,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let cost = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0]["cost"].clone();
         let usage = |usd: f64| TaskUsage { tokens_in: 1, tokens_out: 1, cost_usd: Some(usd), wall_ms: 1, box_usd: None, box_ms: None };
 
@@ -28402,9 +28747,9 @@ Review each worker's diff before you accept its work.";
         m.record_event(hook_event(&child, "working", &transcript, Some("Board check")));
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         let set = crate::plan::SetCall { lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Compare".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::set(plans, set, 1, &[], 1))).unwrap();
         let facts = m.plan_facts();
-        m.plans.lock().unwrap().write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2)).unwrap();
+        m.change_plans(|store| store.write("cap-1", |plans| crate::plan::link(plans, "s1", &task, "Board check", &facts, 2))).unwrap();
         let step = || m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap()[0]["lists"][0]["steps"][0].clone();
         m.delegates.meter(&[(task.clone(), TaskUsage { tokens_in: 1, tokens_out: 1, cost_usd: Some(0.25), wall_ms: 1, box_usd: None, box_ms: None })], &[], None);
         let worker = unmetered_worker(&m, &dir, &captain, &task);
@@ -28474,7 +28819,7 @@ Review each worker's diff before you accept its work.";
 
         // A session that no tab holds after the restart is gone, and so are its plans.
         let orphan = crate::plan::SetCall { title: Some("Old".into()), lists: vec![crate::plan::ListInput { id: None, name: "Old".into(), steps: vec![crate::plan::StepInput { id: None, name: "Gone".into(), what: None }] }], ..Default::default() };
-        m.plans.lock().unwrap().write("gone-1", |plans| crate::plan::set(plans, orphan, 1, &[], 1)).unwrap();
+        m.change_plans(|store| store.write("gone-1", |plans| crate::plan::set(plans, orphan, 1, &[], 1))).unwrap();
         let saved = || std::fs::read_to_string(dir.join("config/plans.json")).unwrap();
         assert!(saved().contains("gone-1"), "{}", saved());
         m.quit();
@@ -28491,6 +28836,47 @@ Review each worker's diff before you accept its work.";
         assert!(again.plans.lock().unwrap().get("cap-1").is_none(), "the Captain's session went with its tab");
         assert!(!saved().contains("cap-1"), "{}", saved());
         again.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_read_and_the_tab_list_answer_while_a_plan_save_waits_on_the_disk() {
+        let dir = temp("plans-slow-disk");
+        let (m, sock, _project, captain, _thread) = captain_and_thread(&dir);
+        let step = |state: &str| json!({ "kind": "project", "tab": captain, "tool": { "name": "plan_step", "step": "s1", "state": state } }).to_string();
+        let ship = json!({ "kind": "project", "tab": captain, "tool": { "name": "plan_set", "title": "Ship the form", "lists": [{ "name": "Build", "steps": [{ "name": "Write" }] }] } });
+        ask(&sock, &ship.to_string()).unwrap();
+        // Held, the lock a plans write takes stands for a disk that flushes for seconds.
+        let writing = m.plans.lock().unwrap().writing();
+        let disk = writing.lock().unwrap();
+        let (stepped, step_answer) = std::sync::mpsc::channel();
+        let (asking, done) = (sock.clone(), step("done"));
+        std::thread::spawn(move || stepped.send(ask(&asking, &done)));
+        // Each read runs on a thread of its own, so one that waits on the save fails the test, not hangs it.
+        let within_a_second = |read: Box<dyn FnOnce() -> Value + Send>, what: &str| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || answer.send(read()));
+            answered.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| panic!("{what} waited on the plans save"))
+        };
+        let state = || {
+            let m = m.clone();
+            let tab = captain.clone();
+            within_a_second(Box::new(move || m.call(Call::Plan { tab, plan: None }).unwrap()[0]["lists"][0]["steps"][0]["state"].clone()), "the plan read")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state() != json!("done") {
+            assert!(Instant::now() < deadline, "the step never reached the plans");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(step_answer.try_recv().is_err(), "the step answered before its save reached the disk");
+        let listed = m.clone();
+        within_a_second(Box::new(move || json!(listed.tabs().len())), "the tab list");
+
+        drop(disk);
+        assert_eq!(step_answer.recv_timeout(Duration::from_secs(10)).unwrap(), Ok("p1 rev 2: Ship the form\nl1 Build: s1 done".into()));
+        assert!(std::fs::read_to_string(dir.join("config/plans.json")).unwrap().contains("\"done\""), "the step's save never reached the disk");
+        m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -113,6 +113,13 @@ function placeTabs() {
 const closing = new Set();
 
 function setTabs(machine, views, { forget = true } = {}) {
+  applyTabs(machine, views, { forget });
+  render();
+}
+
+/** Takes the machine's tab list into the tabs and their rows, without drawing: a frame that brings
+ * several machines' lists draws once, after the last. */
+function applyTabs(machine, views, { forget = true } = {}) {
   const m = machines.get(machine);
   if (!m) return;
   views = views.filter((v) => !closing.has(keyOf(machine, v.id)));
@@ -122,7 +129,11 @@ function setTabs(machine, views, { forget = true } = {}) {
   const keep = new Set(views.map((v) => keyOf(machine, v.id)));
   const shown = active;
   if (shown?.machine === machine && !keep.has(shown.key)) lost = { machine, key: shown.key, session: shown.view.session ?? null };
-  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) removeTab(tab, forget);
+  for (const tab of tabs.filter((t) => t.machine === machine && !keep.has(t.key))) {
+    // A list from the machine without the tab: it was closed, here or on another device.
+    if (forget) tab.closed = true;
+    removeTab(tab, forget);
+  }
   for (const view of views) {
     const tab = tabByKey(keyOf(machine, view.id));
     if (tab) updateView(tab, view);
@@ -140,7 +151,6 @@ function setTabs(machine, views, { forget = true } = {}) {
     m.tabPaths = paths;
     refreshProjects(machine);
   }
-  render();
   noteTabs(machine);
 }
 
@@ -161,6 +171,10 @@ const refreshTabs = async (machine) => {
   setTabs(machine, views);
 };
 // A list the machine or the hub pushes is newer than every reply asked before it.
+const applyPushedTabs = (machine, views) => {
+  tabsShown.set(machine, ++tabsAsked);
+  applyTabs(machine, views);
+};
 const showPushedTabs = (machine, views) => {
   tabsShown.set(machine, ++tabsAsked);
   setTabs(machine, views);
@@ -218,7 +232,8 @@ async function revealTab(machine, id) {
   return tab;
 }
 
-/** The machine's accounts, asked once and kept for the tab badges and pickers; `fresh` asks again. Each ask runs every account's CLI. */
+/** The machine's accounts, asked once and kept for the tab badges and pickers; `fresh` asks again.
+ * The machine answers with the sign-ins it kept, and sends `accounts-changed` when a CLI answers otherwise. */
 function accountsOf(machine, fresh = false) {
   const m = machines.get(machine);
   if (fresh || !m.accountsAsked) {
@@ -804,6 +819,8 @@ async function startClaude(tab) {
       activate(restored);
       return;
     }
+    // Closed while it started, here or on another device: the start found no tab, and nothing went wrong.
+    if (tab.closed) return;
     const text = kept ? `could not start ${agentOf(tab)}: ${e}` : "That session ended when the machine restarted. Open it again to continue.";
     if (guiOn()) showComposerNote(text, true);
     if (kept) tab.term.write(`\r\n\x1b[31m[${text}]\x1b[0m\r\n`);
@@ -852,6 +869,7 @@ async function switchAccount(tab, account) {
 }
 
 function closeTab(tab) {
+  tab.closed = true;
   rememberClosed(tab);
   removeTab(tab, true);
   render();
@@ -927,15 +945,27 @@ function focusInput() {
 
 /** One terminal with elements and nothing to show, which measures for the ones that have none. */
 let ruler = null;
+/** The ruler's last measure, which lays the page out, and what it was taken under. The tab's area
+ * changes size with the page's layout attributes, the tab's own classes, the terminal's font and the
+ * screen's pixel ratio, which the key holds, and with the window or a web font that loads, which
+ * forget it (see the `terms` observer). */
+let rulerFit = null;
+function rulerKey(tab) {
+  const root = document.documentElement;
+  return JSON.stringify([{ ...document.body.dataset }, { ...root.dataset }, root.style.cssText, tab.el.className, typeof terminalLook === "function" ? terminalLook() : null, globalThis.devicePixelRatio]);
+}
 /** The size the tab's terminal would fit at if it had its elements, so its session runs at the
  * width the terminal view will show it in. */
 function measured(tab) {
+  const key = rulerKey(tab);
+  if (rulerFit?.key === key) return rulerFit.dims;
   ruler ??= newTerminal();
   if (ruler.term.element) tab.el.append(ruler.term.element);
   else ruler.term.open(tab.el);
   if (typeof terminalLook === "function") Object.assign(ruler.term.options, terminalLook());
   const dims = ruler.fit.proposeDimensions();
   ruler.term.element.remove();
+  rulerFit = dims && dims.cols >= MIN_TERM_COLS && dims.rows >= MIN_TERM_ROWS ? { key, dims } : null;
   return dims;
 }
 
@@ -1382,6 +1412,7 @@ function onMachineEvent(machine, event) {
   if (event.kind === "thread") return onThreadEvent(machine, event);
   if (event.kind === "skills-changed") return skillsChanged(machine);
   if (event.kind === "tastes-changed") return tastesChanged();
+  if (event.kind === "accounts-changed") return accountsChanged(machine);
   if (event.kind === "update" && machine === LOCAL) return noteOwnUpdate(event.status);
   if (event.kind === "usage") {
     machines.get(machine).usage[event.account ?? DEFAULT_ACCOUNT] = event.usage;
@@ -1654,7 +1685,11 @@ if (TAURI) {
   })
   .catch(() => {});
 
-new ResizeObserver(() => refit(active)).observe(terms);
+new ResizeObserver(() => {
+  rulerFit = null;
+  refit(active);
+}).observe(terms);
+document.fonts.addEventListener("loadingdone", () => (rulerFit = null));
 
 // Safari leaves the page its full height under the on-screen keyboard, shrinks only the visual
 // viewport, and pans that down to the focused field; the page follows both. A pinch-zoomed page
@@ -1740,8 +1775,8 @@ function showMachines(list, tabsByMachine) {
     const wasOnline = known?.view.online;
     if (known) known.view = view;
     else machines.set(view.id, { view, tabs: [], transport: hub.transport(view.id), usage: {} });
-    if (!view.online) setTabs(view.id, [], { forget: false });
-    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) showPushedTabs(view.id, tabsByMachine[view.id]);
+    if (!view.online) applyTabs(view.id, [], { forget: false });
+    else if (tabsByMachine != null && Object.hasOwn(tabsByMachine, view.id)) applyPushedTabs(view.id, tabsByMachine[view.id]);
     else if (!wasOnline) refreshTabs(view.id).catch(console.warn);
     if (view.online && !wasOnline) retryUploadImages();
     if (view.online && !wasOnline) refreshSyncStopped(view.id);
@@ -1750,7 +1785,7 @@ function showMachines(list, tabsByMachine) {
   }
   for (const id of [...machines.keys()]) {
     if (id === LOCAL || list.some((v) => v.id === id)) continue;
-    setTabs(id, [], { forget: false });
+    applyTabs(id, [], { forget: false });
     machines.delete(id);
   }
   for (const listen of [...viewListeners]) listen();
@@ -1793,21 +1828,11 @@ async function bootApp() {
     for (const [account, usage] of Object.entries(byAccount)) onMachineEvent(LOCAL, { kind: "usage", usage, account });
   });
   // One unrestorable tab must not take boot down with it: the hub and the rest still come up.
-  let restored = [];
-  try {
-    restored = await invoke("restore_tabs");
-  } catch (e) {
-    console.warn("restore_tabs", e);
-  }
+  await invoke("restore_tabs").catch((e) => console.warn("restore_tabs", e));
   await refreshTabs(LOCAL).catch((e) => console.warn("refreshTabs", e));
-  for (const id of restored) {
-    try {
-      const tab = tabByKey(keyOf(LOCAL, id));
-      if (tab) await startTab(tab);
-    } catch (e) {
-      console.warn("restore", id, e);
-    }
-  }
+  // A turn that was running when pinned closed continues only once the user says so.
+  const left = tabs.filter((tab) => tab.machine === LOCAL && tab.view.interrupted && !tab.view.running);
+  if (left.length) askToContinue(left);
   if (!machines.get(LOCAL).tabs.length) await openTab(LOCAL, null);
   const signedIn = await invoke("account");
   if (signedIn.signed_in) connectHub(signedIn);
