@@ -3001,11 +3001,16 @@ impl Machine {
 
     /// The user chose not to continue the turn a restored tab had running when pinned quit.
     pub fn decline_resume(&self, tab: &str) -> Result<(), String> {
-        self.tab(tab, |t| {
+        let task = self.tab(tab, |t| {
             (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) = (false, None, false, None);
             t.launch.retain(|arg| arg != sessions::CONTINUE_PROMPT);
             t.asleep |= t.session.is_none() && !t.starting;
+            t.task.clone()
         })?;
+        // The task the worker was on ends here, so a later message's reply is not taken as its result.
+        if let Some(task) = task.filter(|task| self.delegates.get(task).is_some_and(|info| !info.state.terminal())) {
+            self.finish_thread_task(&task, tab, None, Some("the user chose not to continue it after pinned restarted".into()), None);
+        }
         self.save_sessions();
         self.emit_tabs();
         Ok(())
@@ -23631,6 +23636,28 @@ Review each worker's diff before you accept its work.";
         assert_eq!((ended.state.as_str(), ended.summary.as_deref()), ("result_available", Some("Fixed the parser.")), "the resumed worker's turn ends it as before");
         let notice = after.delegates.claim_notice(&captain_now).map(|(text, _)| text).unwrap_or_default();
         assert!(notice.contains(&task) && notice.contains("result available"), "the captain that came back hears of it: {notice}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_declined_worker_ends_its_task_and_a_later_reply_is_not_its_result() {
+        let (m, dir, captain) = limited_captain("restart-declined", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        let started = delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None));
+        let (task, worker) = (started["taskId"].as_str().unwrap().to_owned(), started["tabId"].as_str().unwrap().to_owned());
+        m.record_event(reports(&captain, "s-captain", AgentStatus::Working, None));
+        m.record_event(reports(&worker, "s-worker", AgentStatus::Working, None));
+        m.quit();
+        drop(m);
+
+        let after = restarted(&dir);
+        let tabs = after.restore_tabs();
+        let worker_now = tabs.iter().find(|id| after.tab(id, |t| t.claude_session.as_deref() == Some("s-worker")).unwrap()).cloned().unwrap();
+        after.call(Call::DeclineResume { tab: worker_now.clone() }).unwrap();
+        let declined = after.delegates.get(&task).unwrap();
+        assert!(declined.state.terminal(), "the declined task still waits on its worker: {}", declined.state.as_str());
+        after.record_event(reports(&worker_now, "s-worker", AgentStatus::Done, Some("An unrelated answer.")));
+        assert_ne!(after.delegates.get(&task).unwrap().summary.as_deref(), Some("An unrelated answer."), "a later reply became the declined task's result");
         let _ = std::fs::remove_dir_all(dir);
     }
 
