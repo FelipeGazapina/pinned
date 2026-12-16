@@ -26,17 +26,19 @@
 //! Orchestrator, with an escalation id either answers with `decide_permission`. Its `decider`, the
 //! lowest tier that may allow it, is:
 //! - none when it reaches keys and tokens, `.env` files, `~/.colima`, a Claude home (memories and
-//!   transcripts), a local database, the home, the root or a personal folder in the home, when the
-//!   line also force-pushes, drops a database or names a credential, or when the never list can't
-//!   read a target or reads a clear line's deletes apart from the line. In a box the home, the root
-//!   and the folders above keys and tokens count too. The Captain only reviews it, denies it or
-//!   passes it on, and only a Global Orchestrator in Full access may allow it;
-//! - the Captain, on a clear line: one the guard reads whole without knowing much shell (see
-//!   `clear`), whose deletes the never list reads as the line names them (see `read_alike`), when
-//!   every target is a literal path strictly under `/tmp` or `$TMPDIR`, or any literal path in a
-//!   box (`PINNED_BOX=1`), and the line hits nothing else on the list;
-//! - the Global Orchestrator for any other, a line the guard can't read whole included. The
-//!   Captain sees it and passes it on or denies it.
+//!   transcripts), a local database, the home, the root or a personal folder in the home, or when
+//!   the line also force-pushes, drops a database or names a credential. In a box the home, the
+//!   root and the folders above keys and tokens count too. None as well for a delete on a line
+//!   that is not clear: one the guard can't read whole without knowing much shell (see `clear`),
+//!   or whose deletes the never list reads apart from how the line names them (see `read_alike`),
+//!   since the never list may then miss what it deletes (`]] --force`, `"2026">/dev/null`, a zsh
+//!   glob). The Captain only reviews it, denies it or passes it on, and only a Global Orchestrator
+//!   in Full access may allow it;
+//! - the Captain, on a clear line, when every target is a literal path strictly under `/tmp` or
+//!   `$TMPDIR`, or any literal path in a box (`PINNED_BOX=1`), and the line hits nothing else on
+//!   the list;
+//! - the Global Orchestrator for any other delete on a clear line. The Captain sees it and passes
+//!   it on or denies it.
 //!
 //! Nothing is allowed without someone deciding.
 //!
@@ -213,11 +215,13 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
 
 /// Whether the guard lets a delete the never list finds run: an `rmdir` of a path it reads, which
 /// removes an empty folder alone, or an `rm` of an entry that is there now, no link at its name,
-/// strictly under one of `own_tmp` once every link on the way is followed. Never one only the
-/// owner may delete.
+/// strictly under one of `own_tmp` once every link on the way is followed. Only a path of safe
+/// characters, which no shell reads as a glob or a zsh qualifier, and never one only the owner may
+/// delete.
 fn free(hit: &NeverHit, env: &GuardEnv) -> bool {
     let Some(Target::Path { path, entry, by, .. }) = &hit.target else { return false };
-    if hit.item != NeverItem::DeleteOutside || owners_alone(path, env) || owners_alone(entry, env) {
+    let plain = |p: &Path| p.to_str().is_some_and(|s| s.bytes().all(safe));
+    if hit.item != NeverItem::DeleteOutside || !plain(path) || !plain(entry) || owners_alone(path, env) || owners_alone(entry, env) {
         return false;
     }
     let own = || {
@@ -495,13 +499,20 @@ fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
     (line[j..end].bytes().all(safe) && b.get(end) != Some(&b'>')).then_some(end)
 }
 
-/// The lowest tier that may allow the deletes the guard holds in `found`. `None` when a target is
-/// the owner's alone, the scan can't read one, or the scan and a clear line read the deletes
-/// apart. The Captain when the line is clear, every target a literal path strictly under scratch
-/// or in a box, and the line hits nothing else on the list. Else the Global Orchestrator.
+/// The lowest tier that may allow the deletes the guard holds in `found`. `None` when the line
+/// is not clear, the scan can't read a target or reads the deletes apart from the line, or a
+/// target is the owner's alone: the never list may then miss what the line deletes, so no tier
+/// may allow it on the guard's reading. The Captain when every target is a literal path strictly
+/// under scratch or in a box, and the line hits nothing else on the list. Else the Global
+/// Orchestrator.
 fn delete_decider(command: &str, found: &[NeverHit], freed: &[NeverHit], cwd: &Path, inside: impl Fn(&Path) -> bool, env: &GuardEnv) -> Option<Decider> {
     let roots = tmp_roots(&env.tmp, env);
     let targets: Vec<&Target> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).map(|hit| hit.target.as_ref()).collect::<Option<_>>()?;
+    let freed: Vec<&Target> = freed.iter().filter_map(|hit| hit.target.as_ref()).collect();
+    let named = named(&clear(command)?, cwd, &env.home)?;
+    if !read_alike(&named, &targets, &freed, &inside) {
+        return None;
+    }
     let mut captain = targets.len() == found.len();
     for target in &targets {
         match target {
@@ -526,12 +537,7 @@ fn delete_decider(command: &str, found: &[NeverHit], freed: &[NeverHit], cwd: &P
             }
         }
     }
-    let freed: Vec<&Target> = freed.iter().filter_map(|hit| hit.target.as_ref()).collect();
-    match clear(command).map(|cmds| named(&cmds, cwd, &env.home).is_some_and(|named| read_alike(&named, &targets, &freed, &inside))) {
-        Some(false) => None,
-        Some(true) if captain => Some(Decider::Captain),
-        _ => Some(Decider::Orchestrator),
-    }
+    Some(if captain { Decider::Captain } else { Decider::Orchestrator })
 }
 
 /// Whether the scan and a clear line read its deletes alike: each target the scan holds is one the
@@ -652,7 +658,8 @@ fn drops_sql(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::escalation::{authority, Authority};
+    use crate::escalation::{authority, validate_decision, ApplyResult, Authority, Decision, EscalationStore, TierWait};
+    use std::time::Duration;
 
     const REPORT: &str = "Only the owner may approve it. Do not try to do this step another way. Report this step as needing the owner, then go on with the rest of your task.";
     const DELETE: &str = "delete outside the worktree";
@@ -664,6 +671,8 @@ mod tests {
         work: PathBuf,
         home: PathBuf,
         elsewhere: PathBuf,
+        /// Claude's own temp folder, which holds the session's scratch folder.
+        claude_tmp: PathBuf,
         /// The session's scratch folder, under the Claude temp root.
         scratch: PathBuf,
         /// The stand-in for `$TMPDIR`.
@@ -671,8 +680,9 @@ mod tests {
         env: GuardEnv,
     }
 
-    /// A worktree holding `.git`, a home, a folder outside both, session `s1`'s scratch folder, and
-    /// a `$TMPDIR`, which is the only scratch root: the fixture itself sits under `/tmp`.
+    /// A worktree holding `.git`, a home, a folder outside both, session `s1`'s scratch folder
+    /// under Claude's own temp folder, and a `$TMPDIR`, which is the only scratch root: the
+    /// fixture itself sits under `/tmp`.
     fn fx(headless: bool) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
@@ -681,8 +691,8 @@ mod tests {
         for dir in [work.join(".git"), home.join(".ssh"), elsewhere.clone(), scratch.clone(), tmpdir.clone()] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let env = GuardEnv { headless, project_dir: Some(work.clone()), home: home.clone(), claude_tmp, tmp: vec![tmpdir.clone()], ..GuardEnv::default() };
-        Fx { _tmp: tmp, work, home, elsewhere, scratch, tmpdir, env }
+        let env = GuardEnv { headless, project_dir: Some(work.clone()), home: home.clone(), claude_tmp: claude_tmp.clone(), tmp: vec![tmpdir.clone()], own_tmp: vec![claude_tmp.clone()], ..GuardEnv::default() };
+        Fx { _tmp: tmp, work, home, elsewhere, claude_tmp, scratch, tmpdir, env }
     }
 
     /// The fixture's env with `/tmp` as the scratch root and a home outside it.
@@ -698,6 +708,7 @@ mod tests {
             .replace("{home}", &show(&f.home))
             .replace("{elsewhere}", &show(&f.elsewhere))
             .replace("{scratch}", &show(&f.scratch))
+            .replace("{claude}", &show(&f.claude_tmp))
             .replace("{tmpdir}", &show(&f.tmpdir))
     }
 
@@ -734,6 +745,8 @@ mod tests {
     enum Route {
         /// The guard lets it run.
         Free,
+        /// It goes up with no decider: the Captain may only review it, and only a Global
+        /// Orchestrator in Full access, or the owner, may allow it.
         Owner,
         Up(Decider),
     }
@@ -746,10 +759,10 @@ mod tests {
             None
         });
         match (held(out), sent) {
-            (None, _) => Route::Free,
-            (Some(_), None) => Route::Owner,
+            (None, None) => Route::Free,
+            (Some(_), Some(Subject::GuardedCommand { decider: None, .. })) => Route::Owner,
             (Some(_), Some(Subject::GuardedCommand { decider: Some(decider), .. })) => Route::Up(decider),
-            (Some(_), Some(subject)) => panic!("{command} went up as {subject:?}"),
+            (out, subject) => panic!("{command} gave {out:?} and went up as {subject:?}"),
         }
     }
 
@@ -783,6 +796,171 @@ mod tests {
         assert_eq!(out, Some(("ask".into(), OWNER_PROMPT.into())), "the owner sees it only when the ladder ends with them");
     }
 
+    /// The two commands that held workers in full access for an hour on pinned 0.19.2: each ends
+    /// by removing the load lock between workers, a folder in Claude's own temp folder, on a line
+    /// the guard can't read whole.
+    #[test]
+    #[cfg(unix)]
+    fn a_full_access_worker_removes_the_load_lock_in_claudes_temp_folder_unasked() {
+        let f = fx(false);
+        let env = GuardEnv { home: PathBuf::from("/Users/felipe"), own_tmp: vec![PathBuf::from("/private/tmp/claude-501")], ..f.env.clone() };
+        let probe = "S=/private/tmp/claude-501/-Users-felipe-pinned/abc/scratchpad; D=$(mktemp -d $S/probe.XXXX); cat > $D/probe.mjs <<'EOF'\nconsole.log(await fetch('http://localhost:3000'))\nEOF\nuntil mkdir /private/tmp/claude-501/heavy.lock 2>/dev/null; do sleep 30; done; set -a; . /Users/felipe/pinned-videos/x.env; set +a; node $D/probe.mjs; rmdir /private/tmp/claude-501/heavy.lock";
+        let ffmpeg = "cd /Users/felipe/pinned-videos/booking-credits && ffmpeg -y -i take.mov -vf scale=1080:-2 out.mp4 && rmdir /private/tmp/claude-501/heavy.lock";
+        for command in [probe, ffmpeg] {
+            let out = respond(&bash(&f, command, Some("bypassPermissions")), &env, |subject| panic!("{command} went up as {subject:?}"));
+            assert_eq!(out, None, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_rm_in_a_temp_folder_only_the_user_writes_runs_and_one_that_may_lead_out_of_it_goes_up() {
+        let f = fx(false);
+        for dir in [f.claude_tmp.join("old-probe"), f.tmpdir.join("x")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(f.claude_tmp.join(".env"), "TOKEN=x").unwrap();
+        std::os::unix::fs::symlink(&f.home, f.claude_tmp.join("home-link")).unwrap();
+        let own_tmpdir = GuardEnv { own_tmp: vec![f.claude_tmp.clone(), f.tmpdir.clone()], ..f.env.clone() };
+        for (env, command, want) in [
+            (&f.env, "rm -rf {claude}/old-probe", Route::Free),
+            (&f.env, "D=$(mktemp -d); cat > $D/x <<'EOF'\nhi\nEOF\nrm -rf {claude}/old-probe", Route::Free),
+            (&f.env, "D=$(mktemp -d); rmdir {elsewhere}/empty {home}/projetos/empty", Route::Free),
+            (&own_tmpdir, "rm -rf {tmpdir}/x", Route::Free),
+            // A `$TMPDIR` others may write is scratch, not the user's own.
+            (&f.env, "rm -rf {tmpdir}/x", Route::Up(Decider::Captain)),
+            // Not there now, so the line may make it a link first.
+            (&f.env, "rm -rf {claude}/new-probe", Route::Up(Decider::Orchestrator)),
+            (&f.env, "ln -s ~ {claude}/l && rm -rf {claude}/l/projetos", Route::Owner),
+            // The folder itself, a link, a secret, a word the guard can't read, another program.
+            (&f.env, "rm -rf {claude}", Route::Up(Decider::Orchestrator)),
+            (&f.env, "rm -rf {claude}/home-link/projetos", Route::Up(Decider::Orchestrator)),
+            (&f.env, "rm -f {claude}/home-link", Route::Owner),
+            (&f.env, "rm -f {claude}/.env", Route::Owner),
+            (&f.env, "rm -rf {claude}/$NAME", Route::Owner),
+            (&f.env, "rm -f {claude}/build-*.log", Route::Up(Decider::Orchestrator)),
+            (&f.env, "rmdir {claude}/$NAME", Route::Owner),
+            (&f.env, "find {claude}/old-probe -delete", Route::Owner),
+            (&f.env, "rmdir {home}/Documents/x", Route::Owner),
+            // Out of the temp folder, as before.
+            (&f.env, "rm -rf {elsewhere}/x", Route::Up(Decider::Orchestrator)),
+        ] {
+            let command = sub(&f, command);
+            assert_eq!(route(&f, env, &command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_delete_outside_the_temp_folders_goes_up_from_the_captain_and_its_answer_is_the_hooks() {
+        let f = fx(false);
+        let felipe = GuardEnv { home: PathBuf::from("/Users/felipe"), ..f.env.clone() };
+        let command = "rm -rf /Users/felipe/outra-pasta";
+        let answers = [
+            (Outcome::Allow { by: Decider::Orchestrator, note: None }, ("allow", "Approved by Global Orchestrator.")),
+            (Outcome::Deny { by: Decider::Captain, reason: "it is the owner's".into() }, ("deny", "Denied by Captain: it is the owner's")),
+            (Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() }, ("ask", OWNER_PROMPT)),
+        ];
+        for (answer, (decision, reason)) in answers {
+            let mut up = None;
+            let out = respond(&bash(&f, command, Some("bypassPermissions")), &felipe, |subject| {
+                up = Some(subject);
+                Some(answer)
+            });
+            assert_eq!(held(out), Some((decision.into(), reason.into())));
+            let subject = up.unwrap();
+            assert_eq!(subject, sent(command, &[Path::new("/Users/felipe/outra-pasta")], Decider::Orchestrator));
+            assert_eq!(authority(Decider::Captain, true, false, &subject), Authority::MayReviewOrEscalate);
+            assert_eq!(authority(Decider::Orchestrator, false, false, &subject), Authority::MayGrant);
+        }
+        let hidden = "cat > notes.md <<'EOF'\n$(date)\nEOF\nrm -rf /Users/felipe/outra-pasta";
+        assert_eq!(route(&f, &felipe, hidden), Route::Owner, "on a line it can't read whole");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_line_that_reaches_the_owners_list_goes_up_but_no_captain_may_allow_it() {
+        let f = fx(false);
+        let key = f.home.join(".ssh/id_ed25519");
+        for (command, label, paths) in [
+            ("D=$(mktemp -d); bash <<'EOF'\nrm ~/.ssh/id_ed25519\nEOF", DELETE, vec![key.display().to_string()]),
+            ("D=$(git rev-parse HEAD); git push --force origin feat", "force-push", vec![]),
+            ("psql \"$DATABASE_URL\" <<'SQL'\nDROP TABLE users;\nSQL", DROP_DATABASE, vec![]),
+        ] {
+            let mut sent = None;
+            let out = respond(&bash(&f, command, Some("bypassPermissions")), &f.env, |subject| {
+                sent = Some(subject);
+                None
+            });
+            assert_eq!(held(out), Some(("ask".into(), format!("pinned holds this command for the owner ({label})."))), "{command}");
+            let subject = sent.unwrap();
+            assert_eq!(subject, Subject::GuardedCommand { command: command.into(), label: label.into(), paths, decider: None }, "{command}");
+            assert_eq!(authority(Decider::Captain, true, false, &subject), Authority::MayReviewOrEscalate, "{command}");
+            assert!(validate_decision(Decider::Captain, true, false, &subject, &Decision::Allow { note: None }).is_err(), "{command}");
+            assert!(validate_decision(Decider::Captain, true, false, &subject, &Decision::Escalate { reason: None }).is_ok(), "{command}");
+            assert_eq!(authority(Decider::Orchestrator, false, false, &subject), Authority::MustSkip, "{command}");
+            assert_eq!(authority(Decider::Orchestrator, true, false, &subject), Authority::MayGrant, "{command}");
+        }
+    }
+
+    /// The hook's decision for `command` in full access, when its escalation opens on `store` as
+    /// the node opens it, and each tier, the Captain then the Global Orchestrator, gets the id to
+    /// answer through `answer` before it waits; and the id.
+    fn ladder(f: &Fx, env: &GuardEnv, command: &str, store: &EscalationStore, mut answer: impl FnMut(Decider, &str)) -> (Option<(String, String)>, String) {
+        let mut opened = String::new();
+        let out = respond(&bash(f, command, Some("bypassPermissions")), env, |subject| {
+            let (id, _open) = store.open_local("worker", subject, Decider::Captain, Some("captain".into()));
+            assert!(store.has_pending_for_tab("worker"), "the worker's task waits on the decision");
+            opened = id.clone();
+            for (tier, tab) in [(Decider::Captain, "captain"), (Decider::Orchestrator, "orchestrator")] {
+                store.set_waiting(&id, tier, Some(tab.into()));
+                answer(tier, &id);
+                if let TierWait::Resolved(out) = store.wait_tier(&id, tier) {
+                    return Some(out);
+                }
+            }
+            None
+        });
+        assert!(!store.has_pending_for_tab("worker"), "the escalation closes with the hook");
+        (held(out), opened)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_command_gets_an_escalation_id_the_captain_or_the_orchestrator_answers() {
+        let f = fx(false);
+        let store = EscalationStore::with_waits(Duration::from_millis(30), Duration::from_millis(30));
+        let tab = |tier| if tier == Decider::Captain { "captain" } else { "orchestrator" };
+        let decide = |tier, id: &str, full, decision| store.apply_decision(id, tier, tab(tier), full, false, decision);
+
+        let (out, id) = ladder(&f, &f.env, &sub(&f, "rm -rf {tmpdir}/x"), &store, |tier, id| {
+            assert_eq!(tier, Decider::Captain, "the Captain decides it");
+            assert_eq!(decide(tier, id, false, Decision::Allow { note: None }), Ok(ApplyResult::Local("Approved by Captain.".into())));
+        });
+        assert!(id.starts_with("esc-"), "{id}");
+        assert_eq!(out, Some(("allow".into(), "Approved by Captain.".into())));
+
+        let felipe = GuardEnv { home: PathBuf::from("/Users/felipe"), ..f.env.clone() };
+        let (out, _) = ladder(&f, &felipe, "rm -rf /Users/felipe/outra-pasta", &store, |tier, id| {
+            if tier == Decider::Captain {
+                assert!(decide(tier, id, true, Decision::Allow { note: None }).unwrap_err().contains("escalate"));
+                assert_eq!(decide(tier, id, true, Decision::Escalate { reason: Some("not mine to say".into()) }), Ok(ApplyResult::Local("Escalated to Global Orchestrator.".into())));
+            } else {
+                assert!(decide(tier, id, false, Decision::Deny { reason: "keep it".into() }).is_ok());
+            }
+        });
+        assert_eq!(out, Some(("deny".into(), "Denied by Global Orchestrator: keep it".into())));
+
+        let (out, _) = ladder(&f, &f.env, "git push --force origin feat", &store, |tier, id| {
+            assert!(decide(tier, id, false, Decision::Allow { note: None }).is_err(), "{tier:?} without Full access");
+            assert!(decide(tier, id, false, Decision::Escalate { reason: None }).is_ok());
+        });
+        assert_eq!(out, Some(("ask".into(), "pinned holds this command for the owner (force-push).".into())), "the owner decides last");
+
+        let (out, _) = ladder(&f, &f.env, "git push --force origin feat", &store, |_, _| {});
+        assert_eq!(out, Some(("ask".into(), "pinned holds this command for the owner (force-push).".into())), "when no one answers");
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_clear_line_frees_the_worktree_and_sends_a_delete_under_scratch_up() {
@@ -813,7 +991,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_line_that_is_not_clear_keeps_its_delete_with_the_owner() {
+    fn a_line_that_is_not_clear_sends_its_delete_up_with_no_tier_below_the_owner() {
         let f = fx(false);
         let real_tmp = real_tmp(&f);
         for command in [
@@ -1006,7 +1184,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_delete_of_keys_colima_memories_or_personal_files_stays_with_the_owner() {
+    fn a_delete_of_keys_colima_memories_or_personal_files_goes_up_with_no_tier_below_the_owner() {
         let f = fx(false);
         for (command, label) in [
             ("rm -rf ~/.ssh", DELETE),
@@ -1026,12 +1204,17 @@ mod tests {
             ("dropdb app", "drop a database"),
         ] {
             let command = sub(&f, command);
-            let out = respond(&bash(&f, &command, Some("default")), &f.env, |subject| panic!("{command} went up as {subject:?}"));
+            let mut sent = None;
+            let out = respond(&bash(&f, &command, Some("default")), &f.env, |subject| {
+                sent = Some(subject);
+                None
+            });
             assert_eq!(held(out), Some(("ask".into(), format!("pinned holds this command for the owner ({label})."))), "{command}");
+            let Some(Subject::GuardedCommand { command: up, label: up_label, decider: None, .. }) = sent else { panic!("{command} went up as {sent:?}") };
+            assert_eq!((up.as_str(), up_label.as_str()), (command.as_str(), label));
         }
         let in_box = GuardEnv { in_box: true, ..f.env.clone() };
-        let out = respond(&bash(&f, "rm -rf ~/.ssh", Some("default")), &in_box, |subject| panic!("went up as {subject:?}"));
-        assert_eq!(held(out), Some(("ask".into(), OWNER_PROMPT.into())), "a box's keys stay the owner's");
+        assert_eq!(route(&f, &in_box, "rm -rf ~/.ssh"), Route::Owner, "a box's keys stay the owner's");
     }
 
     #[test]
@@ -1065,7 +1248,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_target_the_line_hides_stays_with_the_owner() {
+    fn a_target_the_line_hides_goes_up_with_no_tier_below_the_owner() {
         let f = fx(false);
         std::fs::create_dir_all(f.tmpdir.join("x")).unwrap();
         std::os::unix::fs::symlink(&f.home, f.tmpdir.join("x/home")).unwrap();
