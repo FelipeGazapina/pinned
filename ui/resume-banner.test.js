@@ -57,12 +57,14 @@ test("boot asks before continuing interrupted tabs and still brings the hub up",
   let asked = null;
   let hubbed = null;
   let opened = 0;
-  const working = { key: "local:busy", view: { interrupted: true, running: false } };
-  const idle = { key: "local:idle", view: { interrupted: false, running: false } };
+  const working = { key: "local:busy", machine: "local", view: { id: "busy", interrupted: true, running: false } };
+  const idle = { key: "local:idle", machine: "local", view: { id: "idle", interrupted: false, running: false } };
+  const remote = { key: "box:busy", machine: "box", view: { id: "busy", interrupted: true, running: false } };
   const context = { console, LOCAL: "local" };
   vm.createContext(context);
   Object.assign(context, {
-    machines: new Map([["local", { tabs: [working, idle] }]]),
+    machines: new Map([["local", { tabs: [working.view, idle.view] }]]),
+    tabs: [working, idle, remote],
     invoke: async (cmd) => {
       if (cmd === "account") return { signed_in: true };
       throw new Error("a saved session is unreadable");

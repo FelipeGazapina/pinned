@@ -1831,7 +1831,7 @@ async function bootApp() {
   await invoke("restore_tabs").catch((e) => console.warn("restore_tabs", e));
   await refreshTabs(LOCAL).catch((e) => console.warn("refreshTabs", e));
   // A turn that was running when pinned closed continues only once the user says so.
-  const left = machines.get(LOCAL).tabs.filter((tab) => tab.view.interrupted && !tab.view.running);
+  const left = tabs.filter((tab) => tab.machine === LOCAL && tab.view.interrupted && !tab.view.running);
   if (left.length) askToContinue(left);
   if (!machines.get(LOCAL).tabs.length) await openTab(LOCAL, null);
   const signedIn = await invoke("account");
