@@ -328,7 +328,7 @@ body.resizing-rows { cursor: row-resize; user-select: none; }
 
 #pill-actions { display: flex; align-items: center; gap: 8px; margin-left: 4px; }
 #pill-actions[hidden] { display: none; }
-#composer[data-pills="true"] :is(#send, #stop) { display: none !important; }
+#composer[data-pills="true"] :is(#send, #stop, #steer) { display: none !important; }
 #pill-actions .pill { height: 28px; padding: 0 16px; border-radius: 999px; background: var(--g-primary); color: var(--g-on-primary); font-weight: 500; font-size: 14px; white-space: nowrap; }
 #pill-actions .pill:hover { background: var(--g-primary-hover); }
 #pill-actions .outline { height: 28px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
@@ -759,7 +759,7 @@ html[data-appearance="light"] #composer-footer { box-shadow: 0 12px 28px -18px r
   #composer[data-slim="true"] :is(#prompt-mirror, #prompt-blocks, #attachments) { display: none; }
   #composer[data-slim="true"] #composer-footer { display: none; }
   #composer[data-slim="true"] .tools { gap: 8px; padding: 0; }
-  #composer[data-slim="true"] .tools > :not(.controls, #composer-dictate, #send, #stop, #pill-actions) { display: none !important; }
+  #composer[data-slim="true"] .tools > :not(.controls, #composer-dictate, #send, #stop, #steer, #pill-actions) { display: none !important; }
   #composer[data-slim="true"] .controls > :not(#model-button) { display: none !important; }
   #composer[data-slim="true"] #model-button > .i { display: none; }
 }

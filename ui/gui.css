@@ -240,6 +240,10 @@ body[data-shell="web"] #gui-minimize { display: none !important; }
 #composer .stop .square { width: 12px; height: 12px; border-radius: 2px; background: #fff; }
 #composer[data-working="true"][data-empty="true"] .stop { display: grid; }
 #composer[data-working="true"][data-empty="true"] .send { display: none; }
+#composer .steer { background: var(--g-accent); color: var(--g-fg); display: none; }
+#composer .steer .i { width: 14px; height: 14px; stroke-width: 1.8; }
+#composer .steer:disabled { opacity: 0.64; cursor: default; transform: none; }
+#composer[data-working="true"][data-empty="false"] .steer { display: grid; }
 #composer-menu { position: absolute; bottom: calc(100% - 44px); z-index: 10; min-width: 240px; padding: 4px; border-radius: 12px;
   background: rgb(var(--g-raised-rgb) / 0.92); backdrop-filter: blur(16px); border: 1px solid var(--g-border); box-shadow: 0 12px 28px -12px var(--g-shadow); }
 #composer-menu[hidden] { display: none; }
