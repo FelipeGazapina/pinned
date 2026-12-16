@@ -135,6 +135,68 @@ const later = (r, ms) => {
 };
 const promptCalls = (r) => r.calls.filter((c) => c.cmd === "prompt");
 
+/** The rig with Send now's Esc and the screen it reads: claude's working line goes `afterEsc` reads after the Esc. */
+function steerRig({ phase = "working", afterEsc = 1 } = {}) {
+  const r = rig();
+  const writes = [];
+  let reads = 0;
+  r.until = async (test) => {
+    for (let i = 0; i < 10; i++) if (test()) return true;
+    return false;
+  };
+  r.phaseOf = () => phase;
+  r.writeTo = (_tab, data) => (writes.push(data), Promise.resolve(null));
+  r.screenLines = () => (writes.length && ++reads >= afterEsc ? ["❯ "] : ["✻ Working… (esc to interrupt)"]);
+  return { r, writes, order: () => r.calls.map((c) => c.cmd) };
+}
+
+test("Send now presses Esc on a working thread, waits for the turn to end, then sends at once", async () => {
+  const { r, writes } = steerRig({ afterEsc: 3 });
+  const tab = open(r, tabOf("t1", { status: "working" }));
+  r.prompt.value = "stop, use the other file";
+  const sent = r.steer();
+  assert.deepEqual(writes, ["\x1b"]);
+  await sent;
+  assert.deepEqual(promptCalls(r).map((c) => c.text), ["stop, use the other file"]);
+  assert.equal(r.prompt.value, "");
+  assert.deepEqual(rows(r, tab).map((p) => p.text), ["stop, use the other file"]);
+});
+
+test("Send now leaves the thread opened while it waited alone", async () => {
+  const { r, writes } = steerRig({ afterEsc: 3 });
+  open(r, tabOf("t1", { status: "working" }));
+  r.prompt.value = "stop, use the other file";
+  const sent = r.steer();
+  open(r, tabOf("t2"));
+  r.prompt.value = "draft in another thread";
+  await sent;
+  assert.deepEqual(writes, ["\x1b"]);
+  assert.deepEqual(promptCalls(r), []);
+  assert.equal(r.prompt.value, "draft in another thread");
+});
+
+test("Send now on an idle thread, or under a menu, is a plain send with no Esc", async () => {
+  const { r, writes } = steerRig({ phase: "idle" });
+  open(r);
+  r.prompt.value = "rename the helper";
+  await r.steer();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(promptCalls(r).map((c) => c.text), ["rename the helper"]);
+});
+
+test("Send now with nothing typed, or while the machine is offline, presses nothing", async () => {
+  const { r, writes } = steerRig();
+  const tab = open(r, tabOf("t1", { status: "working" }));
+  await r.steer();
+  r.machines.set(tab.machine, { view: { online: false } });
+  r.prompt.value = "go";
+  await r.steer();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(promptCalls(r), []);
+  assert.equal(r.notes.at(-1).text, "Environment disconnected");
+  assert.equal(r.prompt.value, "go", "the draft stays");
+});
+
 test("a sent message is a pending row at once, whatever the thread is doing", async () => {
   const r = rig();
   const tab = open(r);

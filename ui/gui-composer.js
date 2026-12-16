@@ -108,10 +108,11 @@ function touchComposer(mq = matchMedia) {
 function platformEnterMod(e, isMac) {
   return isMac ? e.metaKey : e.ctrlKey;
 }
-function composerEnterIntent(e, { promptText, shortcut, touch, isMac }) {
+function composerEnterIntent(e, { promptText, shortcut, touch, isMac, working = false }) {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return "none";
   const mod = platformEnterMod(e, isMac);
   if (e.altKey && mod) return "new-thread";
+  if (mod && working) return "steer";
   if (touch && !mod) return "newline";
   return !enterNeedsMod(shortcut, promptText) || mod ? "send" : "newline";
 }
@@ -207,9 +208,13 @@ function renderSend(tab) {
   const keys = touch || needsMod(prompt.value) ? `${SEND_MOD}Enter` : "Enter";
   const compacting = tab && compactOffer(tab) && !t.keepHistory;
   const keyHint = keys ? ` (${keys})` : "";
-  send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
+  send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keys === `${SEND_MOD}Enter` ? "" : keyHint}` : `Send${keyHint}`);
   prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
+  const steerButton = document.getElementById("steer");
+  steerButton.disabled = !!blocked || spinning;
+  steerButton.title = `Send now: interrupt the turn and send it (${SEND_MOD}Enter)`;
+  steerButton.setAttribute("aria-label", steerButton.title);
 }
 
 function renderComposer(tab) {
@@ -1220,12 +1225,15 @@ prompt.addEventListener("keydown", (e) => {
   if (isTrigger() && triggerKey(e)) return e.preventDefault();
   if (deleteChip(e)) return e.preventDefault();
   if (promptCodeKey(e)) return e.preventDefault();
-  const enter = composerEnterIntent(e, { promptText: prompt.value, shortcut: sendShortcut, touch: touchComposer(), isMac: IS_MAC });
+  const enter = composerEnterIntent(e, { promptText: prompt.value, shortcut: sendShortcut, touch: touchComposer(), isMac: IS_MAC, working: !!active && phaseOf(active) === "working" });
   if (enter === "new-thread") {
     e.preventDefault();
     return sendAndNewThread();
   }
-  if (enter === "send") {
+  if (enter === "steer") {
+    e.preventDefault();
+    steer();
+  } else if (enter === "send") {
     e.preventDefault();
     send();
   } else if (e.key === "Escape" && active && phaseOf(active) === "working" && !prompt.value) {
@@ -1239,6 +1247,7 @@ prompt.addEventListener("keydown", (e) => {
   }
 });
 document.getElementById("send").onclick = () => send();
+document.getElementById("steer").onclick = () => steer();
 document.getElementById("stop").onclick = () => stop();
 // Keeping focus in the prompt on button press stops a phone keyboard from closing and moving the button out from under the tap before click fires.
 composer.querySelector(".tools").addEventListener("mousedown", (e) => {
@@ -1419,6 +1428,30 @@ function sendBlocked(tab) {
   if (tab.machine !== LOCAL && document.body.dataset.hub === "offline") return "Connecting";
   if (machines.get(tab.machine)?.view.online === false) return "Environment disconnected";
   return null;
+}
+
+/** The working line Claude Code and Codex show until Esc has ended the turn. */
+const INTERRUPTIBLE = /esc to interrupt/i;
+
+/** Send now: ends the running turn with Esc, as steering in the terminal does, then sends the prompt
+ * at once instead of queueing it. Anything else, an open menu or an idle thread, is a plain send. */
+async function steer() {
+  const tab = active;
+  if (!tab || tab.menu || phaseOf(tab) !== "working") return send();
+  if ((!prompt.value.trim() && !threadOf(tab).attachments?.length) || composer.dataset.sending === "true") return;
+  const why = sendBlocked(tab);
+  if (why) return showComposerNote(why, true);
+  const working = () => {
+    try {
+      return screenLines(tab).some((l) => INTERRUPTIBLE.test(l));
+    } catch {
+      return false;
+    }
+  };
+  await writeTo(tab, "\x1b");
+  await until(() => !working(), 3000);
+  // A thread opened meanwhile has its own draft, which this Send now must not send.
+  if (active === tab) await send();
 }
 
 /** T3 Code's ⌘⌥Enter: sends the prompt, then opens a new thread in the same project. */

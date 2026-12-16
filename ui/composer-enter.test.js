@@ -81,6 +81,19 @@ test("desktop send shortcut still sends on Enter when configured", () => {
   );
 });
 
+test("Cmd/Ctrl+Enter sends now while the agent works, and sends as before when it doesn't", () => {
+  const { composerEnterIntent } = loadComposerEnter();
+  const enter = { key: "Enter", shiftKey: false, isComposing: false, metaKey: false, ctrlKey: false };
+  for (const shortcut of ["enter", "mod-enter-multiline", "mod-enter"]) {
+    assert.equal(composerEnterIntent({ ...enter, metaKey: true }, { promptText: "hi", shortcut, touch: false, isMac: true, working: true }), "steer", shortcut);
+    assert.equal(composerEnterIntent({ ...enter, ctrlKey: true }, { promptText: "hi", shortcut, touch: false, isMac: false, working: true }), "steer", shortcut);
+    assert.equal(composerEnterIntent({ ...enter, metaKey: true }, { promptText: "hi", shortcut, touch: false, isMac: true, working: false }), "send", shortcut);
+  }
+  assert.equal(composerEnterIntent(enter, { promptText: "hi", shortcut: "enter", touch: false, isMac: true, working: true }), "send", "plain Enter still queues");
+  assert.equal(composerEnterIntent({ ...enter, ctrlKey: true }, { promptText: "hi", shortcut: "enter", touch: false, isMac: true, working: true }), "send", "Ctrl on a Mac is not the send modifier");
+  assert.equal(composerEnterIntent({ ...enter, metaKey: true, altKey: true }, { promptText: "hi", shortcut: "enter", touch: false, isMac: true, working: true }), "new-thread");
+});
+
 test("slash menu Enter still picks while touch would newline in the bare prompt", () => {
   const { triggerKey, picks, composerMenu } = loadTriggerKey();
   const handled = triggerKey({ key: "Enter", shiftKey: false });
@@ -580,13 +593,15 @@ test("prompt HTML defaults enterkeyhint to enter and composer tool buttons preve
   const end = src.indexOf("/** The thread's prompts", start);
   const sendBtn = { onclick: null };
   const stopBtn = { onclick: null };
+  const steerBtn = { onclick: null };
   const tools = new EventTarget();
   const sent = [];
   const context = {
-    document: { getElementById: (id) => (id === "send" ? sendBtn : id === "stop" ? stopBtn : null) },
+    document: { getElementById: (id) => (id === "send" ? sendBtn : id === "stop" ? stopBtn : id === "steer" ? steerBtn : null) },
     composer: { querySelector: (sel) => (sel === ".tools" ? tools : null) },
     send: () => sent.push("send"),
     stop: () => sent.push("stop"),
+    steer: () => sent.push("steer"),
   };
   vm.createContext(context);
   vm.runInContext(src.slice(start, end), context);
