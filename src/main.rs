@@ -14,7 +14,7 @@ mod ram;
 
 use background::{Background, Moment};
 use pinned_core::machine::{AppWindow, Launch, Machine, SelfUpdate};
-use pinned_core::wire::{Call, MachineEvent, TabId, UpdateStatus};
+use pinned_core::wire::{Call, MachineEvent, UpdateStatus};
 use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use pinned_core::{agent, connectors, reminders, telemetry, uploads};
 use std::path::PathBuf;
@@ -203,8 +203,8 @@ fn detach_tab(machine: State<Arc<Machine>>, tab: String) {
 }
 
 #[tauri::command]
-fn restore_tabs(machine: State<Arc<Machine>>) -> Vec<TabId> {
-    machine.restore_working()
+fn restore_tabs(machine: State<Arc<Machine>>) {
+    machine.restore_tabs();
 }
 
 #[tauri::command]
@@ -728,13 +728,10 @@ fn main() {
                 open_main(app.handle())?;
             } else {
                 // The window's boot reopens the sessions still going at the last quit; with no
-                // window the app does it, as a node does, and the window later finds them open.
+                // window the app does it, and the window later finds them open and asks whether to
+                // continue the ones that had work left.
                 std::thread::spawn(move || {
-                    for tab in machine.restore_working() {
-                        if let Err(e) = machine.start_claude(&tab, 120, 32) {
-                            eprintln!("pinned: could not resume {tab}: {e}");
-                        }
-                    }
+                    machine.restore_tabs();
                 });
             }
             #[cfg(debug_assertions)]

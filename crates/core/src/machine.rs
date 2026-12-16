@@ -1119,6 +1119,7 @@ const REACH: &[(&str, Reach)] = &[
     ("checkout_pr", Reach::Own),
     ("close_tab", Reach::Own),
     ("commands", Reach::Own),
+    ("decline_resume", Reach::Own),
     ("deliver_task", Reach::Own),
     ("favicon", Reach::Own),
     ("file_url", Reach::Own),
@@ -2092,6 +2093,7 @@ impl Machine {
             Call::OpenTab { path, bypass } => json(self.open_tab(path, bypass)?),
             Call::OpenScratch { bypass } => json(self.open_scratch(bypass)?),
             Call::AutoResume { tab, on } => json(self.auto_resume(&tab, on)?),
+            Call::DeclineResume { tab } => json(self.decline_resume(&tab)?),
             Call::StartClaude { tab, cols, rows } => json(self.start_claude(&tab, cols, rows)?),
             Call::Wake { tab, cols, rows } => json(self.wake(&tab, cols, rows)?),
             Call::SetBypass { tab, on, cols, rows } => json(self.set_bypass(&tab, on, cols, rows)?),
@@ -2993,6 +2995,18 @@ impl Machine {
         if on {
             self.continue_when_limit_lifts(tab);
         }
+        self.emit_tabs();
+        Ok(())
+    }
+
+    /// The user chose not to continue the turn a restored tab had running when pinned quit.
+    pub fn decline_resume(&self, tab: &str) -> Result<(), String> {
+        self.tab(tab, |t| {
+            (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) = (false, None, false, None);
+            t.launch.retain(|arg| arg != sessions::CONTINUE_PROMPT);
+            t.asleep |= t.session.is_none() && !t.starting;
+        })?;
+        self.save_sessions();
         self.emit_tabs();
         Ok(())
     }
@@ -11504,6 +11518,29 @@ pub(crate) mod tests {
         let view = m.view(&tabs[0]).unwrap();
         assert!(view.interrupted, "the UI prompts continuations from this flag");
         assert!(!view.running);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_declined_restored_tab_sleeps_without_the_continue_prompt() {
+        let root = temp("restore-declined");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/sessions.json"),
+            format!(r#"[{{"cwd": "{}", "session": "s1", "env": [], "bypass": false, "interrupted": true, "resume_at": null}}]"#, app.display()),
+        )
+        .unwrap();
+        let m = accounts_machine(&root);
+        let tab = m.restore_tabs().remove(0);
+        assert!(m.tab(&tab, |t| t.launch.iter().any(|a| a == sessions::CONTINUE_PROMPT)).unwrap());
+        m.call(Call::DeclineResume { tab: tab.clone() }).unwrap();
+        let view = m.view(&tab).unwrap();
+        assert!(!view.interrupted, "the UI would still offer to continue it");
+        assert!(m.tab(&tab, |t| t.asleep && !t.launch.iter().any(|a| a == sessions::CONTINUE_PROMPT)).unwrap(), "its next start would continue anyway");
+        assert!(sessions::load(&root.join("config/sessions.json")).iter().all(|s| !s.interrupted), "the next launch would ask again");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -286,11 +286,12 @@ on where you stopped. A session counts as finished when you close its tab or Cla
 (`/exit`), and pinned forgets it then. A tab where you never sent a prompt has nothing to
 resume, so it isn't kept.
 
-Continue where it stopped: if Claude was mid-turn when pinned quit, the reopened tab sends
-"Continue from where you left off." by itself. The same happens when a usage limit stops a
-turn: pinned reads the reset time from the session's transcript, shows `limit, continues
-HH:MM` on the tab, and types the prompt once the limit lifts. If pinned was closed across
-the reset, the session continues as soon as it reopens.
+Continue where it stopped: if Claude was mid-turn when pinned quit, the next launch asks
+whether to continue those sessions. **Continue** reopens them with "Continue from where you
+left off."; **Don't continue** leaves them stopped on their conversation until you send
+something. Closing the question keeps a banner on each of those threads that asks again. When
+a usage limit stops a turn, pinned reads the reset time from the session's transcript, shows
+`limit, continues HH:MM` on the tab, and types the prompt once the limit lifts.
 
 Drag a tab to reorder it. Drag the tab bar by its ⠿ handle or empty space to the top, bottom,
 left or right side of the panel; left and right stack the tabs vertically. pinned remembers
