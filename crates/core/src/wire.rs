@@ -1093,6 +1093,7 @@ impl Call {
                 | Call::Browse { .. }
                 | Call::Clone { .. }
                 | Call::ProjectScripts { .. }
+                | Call::Plan { .. }
         )
     }
 }
@@ -3172,8 +3173,9 @@ mod tests {
     }
 
     #[test]
-    fn a_project_s_scripts_are_read_off_the_sync_queue_and_a_start_keeps_its_place() {
+    fn a_project_s_scripts_and_a_plan_are_read_off_the_sync_queue_and_a_start_keeps_its_place() {
         assert!(Call::ProjectScripts { tab: "tab-1".into() }.may_wait());
+        assert!(Call::Plan { tab: "tab-1".into(), plan: None }.may_wait(), "a plan read changes nothing, so it need not wait behind keys");
         let starts = [Call::StartClaude { tab: "tab-1".into(), cols: 80, rows: 24 }, Call::Wake { tab: "tab-1".into(), cols: 80, rows: 24 }];
         assert!(starts.iter().all(|start| !start.may_wait()), "keys sent after a start reach the session it starts");
     }
