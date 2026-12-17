@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.3 (2026-12-17)
+
+### Added
+
+- The Global Orchestrator can now run on Antigravity accounts and switch between Claude Code and Antigravity directly from the tab, starting a fresh conversation on the new provider while keeping file reads confined through `pinned guard` and profile settings.
+- Send now lets you steer a working turn from the composer via its button or `Cmd/Ctrl+Enter`, interrupting the current turn and sending the new prompt immediately instead of queueing it (#835).
+
+### Changed
+
+- Sessions interrupted when `pinned` last quit now ask before continuing on startup instead of resuming automatically; sending a new prompt or attachment declines the old turn, and declining a restored worker ends its task or fails its room seat (#836).
+- Reading a Captain's plan now runs off the desktop app's main thread and outside the machine's ordered queue (#831, #832).
+
 ## 0.19.2 (2026-12-14)
 
 ### Changed
