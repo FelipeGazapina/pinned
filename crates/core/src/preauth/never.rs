@@ -115,9 +115,29 @@ pub struct NeverHit {
 pub(crate) enum Target {
     /// `entry`: what `rm` removes, its folder's links followed and its last name not.
     /// `literal`: the word is an absolute path with no `..`.
-    Path { path: PathBuf, entry: PathBuf, literal: bool },
+    Path { path: PathBuf, entry: PathBuf, literal: bool, by: Remover },
     /// The entries of `dir` whose name the glob `pattern` (lowercase) matches.
     Glob { dir: PathBuf, pattern: String },
+}
+
+/// The program that deletes a `Target::Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Remover {
+    Rm,
+    /// Removes an empty folder alone.
+    Rmdir,
+    /// `unlink`, `shred`, `find -delete` or `git clean`.
+    Other,
+}
+
+impl Remover {
+    fn of(prog: &str) -> Remover {
+        match prog {
+            "rm" => Remover::Rm,
+            "rmdir" => Remover::Rmdir,
+            _ => Remover::Other,
+        }
+    }
 }
 
 /// Whether only the user may approve `ask`, and why.
@@ -1611,7 +1631,7 @@ impl<'c, 'a> Scan<'c, 'a> {
             };
             if bad {
                 let target = t.path.filter(|_| w.var_at.is_none()).and_then(|path| match w.glob_at {
-                    None => entry.map(|entry| Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") }),
+                    None => entry.map(|entry| Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == ".."), by: Remover::of(what) }),
                     // A glob in a folder's name hides which folder.
                     Some(g) if text[g..].contains('/') => None,
                     Some(_) => Some(Target::Glob { dir: path, pattern: text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase() }),
@@ -1773,7 +1793,9 @@ impl<'c, 'a> Scan<'c, 'a> {
                     dir = if t.top_var || t.top_glob { None } else { t.path };
                 }
                 if dir.as_deref().is_none_or(|d| self.outside(d)) {
-                    self.hit(NeverItem::DeleteOutside, "git clean outside the worktree");
+                    // It deletes what the folder holds, so it is read as a delete of the folder.
+                    let target = dir.clone().map(|d| Target::Path { entry: d.clone(), path: d, literal: false, by: Remover::Other });
+                    self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why: "git clean outside the worktree".into(), target });
                 }
                 let pos = rest.positionals();
                 self.delete(&dir, &pos, false, "git clean");

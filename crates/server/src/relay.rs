@@ -117,7 +117,7 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
                     }
                     call(hub, account, &target_machine, Call::EscalationRequest { escalation }).await
                 }
-                Decider::Auto => Err("invalid escalation tier".into()),
+                Decider::Auto | Decider::Owner => Err("invalid escalation tier".into()),
             }
         }
         RelayTo::EscalationDecision { machine, id, tier, decision } => {
@@ -130,7 +130,7 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
                         }
                     }
                 }
-                Decider::Auto => return Err("invalid escalation tier".into()),
+                Decider::Auto | Decider::Owner => return Err("invalid escalation tier".into()),
             }
             call(hub, account, &machine, Call::EscalationDecision { id, tier, decision }).await
         }

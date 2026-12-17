@@ -653,7 +653,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "waiting",
-            "description": "List as JSON what waits on the user across every machine: threads that ask for input and threads that stopped on an error. Use it when the user asks what needs them. For everything that runs, use sessions.",
+            "description": "List as JSON what waits on the user across every machine: threads that ask for input, threads that stopped on an error, and escalations that wait on a Captain or on you, each titled with the id decide_permission takes. Use it when the user asks what needs them. For everything that runs, use sessions.",
             "inputSchema": no_args,
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
