@@ -4,7 +4,7 @@ use super::kit::Kit;
 use super::transcript::Picture;
 use base64::Engine;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The largest picture that goes along with a prompt.
 const PICTURE_BYTES: u64 = 10 << 20;
@@ -19,15 +19,16 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    pub fn read(typed: String, kit: &Kit) -> Prompt {
+    /// `typed`, with the pictures it names from `folders`.
+    pub fn read(typed: String, kit: &Kit, folders: &[PathBuf]) -> Prompt {
         if let Some((name, args)) = command(&typed) {
-            let (args, pictures) = pictures(args);
+            let (args, pictures) = pictures(args, folders);
             if let Some(told) = kit.expand(name, &args) {
                 let shown = format!("<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n<command-args>{args}</command-args>");
                 return Prompt { shown, pictures, told: Some(told), typed };
             }
         }
-        let (shown, pictures) = pictures(&typed);
+        let (shown, pictures) = pictures(&typed, folders);
         Prompt { shown, pictures, told: None, typed }
     }
 
@@ -53,9 +54,9 @@ pub fn command(typed: &str) -> Option<(&str, &str)> {
     named.then_some((name, args.trim()))
 }
 
-/// `typed` with the paths of pictures replaced by `[Image #1]`, and those pictures. The composer
-/// puts a backslash before every character of a path that a shell would read otherwise.
-fn pictures(typed: &str) -> (String, Vec<Picture>) {
+/// `typed` with the paths of pictures in `folders` replaced by `[Image #1]`, and those pictures. The
+/// composer puts a backslash before every character of a path that a shell would read otherwise.
+fn pictures(typed: &str, folders: &[PathBuf]) -> (String, Vec<Picture>) {
     let (mut shown, mut found) = (String::new(), vec![]);
     let mut rest = typed;
     while !rest.is_empty() {
@@ -66,7 +67,7 @@ fn pictures(typed: &str) -> (String, Vec<Picture>) {
             ends
         });
         let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
-        match picture(word) {
+        match picture(word, folders) {
             Some(picture) => {
                 found.push(picture);
                 shown.push_str(&format!("[Image #{}]", found.len()));
@@ -80,7 +81,9 @@ fn pictures(typed: &str) -> (String, Vec<Picture>) {
     (shown, found)
 }
 
-fn picture(word: &str) -> Option<Picture> {
+/// The picture at the path `word`, when pinned's guard lets a session that reaches `folders` read
+/// it. Read here, it goes past `agy`'s tools and the hooks that hold them, so no other file is read.
+fn picture(word: &str, folders: &[PathBuf]) -> Option<Picture> {
     let kind = match word.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -94,8 +97,11 @@ fn picture(word: &str) -> Option<Picture> {
         path.push(if c == '\\' { chars.next()? } else { c });
     }
     let path = Path::new(&path);
-    let fits = path.is_absolute() && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= PICTURE_BYTES);
-    let bytes = fits.then(|| std::fs::read(path).ok()).flatten()?;
+    let real = dunce::canonicalize(path).ok().filter(|_| path.is_absolute())?;
+    let reach = crate::repo_look::Roots { read: folders.to_vec(), write: vec![] };
+    crate::repo_look::guard(&reach, &real, "Read", &json!({ "file_path": real })).ok()?;
+    let fits = real.metadata().is_ok_and(|m| m.is_file() && m.len() <= PICTURE_BYTES);
+    let bytes = fits.then(|| std::fs::read(&real).ok()).flatten()?;
     Some(Picture { kind, base64: base64::engine::general_purpose::STANDARD.encode(bytes) })
 }
 
@@ -110,7 +116,8 @@ mod tests {
         let file = dir.path().join("my shot.PNG");
         std::fs::write(&file, b"hi").unwrap();
         let escaped = file.display().to_string().replace(' ', "\\ ");
-        let (shown, found) = pictures(&format!("Look at\n{escaped} and /nowhere/b.png or a\\ b.png now "));
+        let folders = [dir.path().to_owned()];
+        let (shown, found) = pictures(&format!("Look at\n{escaped} and /nowhere/b.png or a\\ b.png now "), &folders);
         assert_eq!(shown, "Look at\n[Image #1] and /nowhere/b.png or a\\ b.png now ");
         assert_eq!(found.iter().map(|p| (p.kind, p.base64.as_str())).collect::<Vec<_>>(), [("image/png", "aGk=")]);
 
@@ -118,7 +125,7 @@ mod tests {
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::write(commands.join("fix.md"), "Fix $ARGUMENTS.").unwrap();
         let kit = Kit::read(&dir.path().join("home"), dir.path(), &Default::default(), &Default::default());
-        let prompt = Prompt::read(format!("/fix what {escaped} shows"), &kit);
+        let prompt = Prompt::read(format!("/fix what {escaped} shows"), &kit, &folders);
         let picture = json!({ "type": "image", "mimeType": "image/png", "data": "aGk=" });
         assert_eq!(prompt.blocks(&[]), json!([{ "type": "text", "text": "Fix what [Image #1] shows." }, picture]), "also one a command is about");
     }

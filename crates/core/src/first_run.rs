@@ -51,8 +51,17 @@ pub fn seed(file: &Path, trust: Option<&Path>) -> Result<(), String> {
 
 /// Whether the user trusted `folder`, or one it is in, in the account config at `file`.
 pub fn trusted(file: &Path, folder: &Path) -> bool {
-    let config: Value = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let config = config(file);
     real(folder).ancestors().filter_map(Path::to_str).any(|dir| config["projects"][dir]["hasTrustDialogAccepted"] == true)
+}
+
+/// Whether the user trusted `folder` itself in the account config at `file`.
+pub fn trusted_itself(file: &Path, folder: &Path) -> bool {
+    config(file)["projects"][key(folder)]["hasTrustDialogAccepted"] == true
+}
+
+fn config(file: &Path) -> Value {
+    std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 /// The folder as claude names it in its `projects` map: the path its own working directory

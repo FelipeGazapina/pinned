@@ -72,9 +72,13 @@ impl Servers {
 }
 
 impl Trust {
-    /// What the user settled before.
-    pub fn read(home: &Path, cwd: &Path) -> Trust {
-        let folder = first_run::trusted(&config(home), cwd);
+    /// What the user settled before. In the global orchestrator's folder `orchestrator`, or one in
+    /// it, only the user's word on the folder itself counts: pinned made it and other sessions write
+    /// to it, so trusting the home folder does not trust what lands there.
+    pub fn read(home: &Path, cwd: &Path, orchestrator: &Path) -> Trust {
+        let orchestrator = dunce::canonicalize(orchestrator).unwrap_or_else(|_| orchestrator.to_owned());
+        let apart = dunce::canonicalize(cwd).map_or(true, |cwd| cwd.starts_with(orchestrator));
+        let folder = if apart { first_run::trusted_itself(&config(home), cwd) } else { first_run::trusted(&config(home), cwd) };
         Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { Map::new() } }
     }
 
@@ -89,8 +93,8 @@ impl Trust {
     }
 
     /// Asks on `screen` for what is not settled yet. None once the terminal is gone.
-    pub fn ask(home: &Path, cwd: &Path, screen: &mut Screen, inbox: &Receiver<Event>) -> Option<Trust> {
-        let mut trust = Trust::read(home, cwd);
+    pub fn ask(home: &Path, cwd: &Path, orchestrator: &Path, screen: &mut Screen, inbox: &Receiver<Event>) -> Option<Trust> {
+        let mut trust = Trust::read(home, cwd, orchestrator);
         let mut failed = vec![];
         let unasked = runs_unasked(cwd);
         if !trust.folder && (unasked.is_some() || runs_something(cwd)) {
@@ -195,6 +199,9 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    /// The global orchestrator's folder, for a project that is not in it.
+    const ELSEWHERE: &str = "/nowhere/.pinned/orquestrador";
+
     /// What `keys` settle for the project in `cwd`, and the screen each of them met.
     fn asked(home: &Path, cwd: &Path, keys: &[&str]) -> (Option<Trust>, Vec<String>) {
         let term = Term::new(120, 20);
@@ -216,7 +223,7 @@ mod tests {
             met
         });
         let mut screen = Screen::new(Box::new(term), (120, 20));
-        let trust = Trust::ask(home, cwd, &mut screen, &inbox);
+        let trust = Trust::ask(home, cwd, ELSEWHERE.as_ref(), &mut screen, &inbox);
         (trust, typist.join().unwrap())
     }
 
@@ -239,14 +246,14 @@ mod tests {
         let servers = json!({ "mcpServers": { "fs": { "command": "fs-mcp" } } });
         let cwd = project(dir.path(), "cloned", &[(".mcp.json", servers), (".claude/settings.local.json", json!({ "enabledMcpjsonServers": ["fs"] }))]);
         assert!(crate::process::command("git").arg("-C").arg(&cwd).args(["init", "-q"]).status().unwrap().success());
-        assert_eq!(Trust::read(&home, &cwd), Trust::default());
+        assert_eq!(Trust::read(&home, &cwd, ELSEWHERE.as_ref()), Trust::default());
         let (trust, met) = asked(&home, &cwd, &["\r"]);
         assert_eq!(trust, Some(Trust::default()), "the first option leaves them off");
         assert!(met[0].contains("cloned") && met[0].contains("❯ 1. No, leave them off") && met[0].contains("  2. Yes, I trust this folder"), "{}", met[0]);
         let trusted = with(&[("fs", "fs-mcp")]);
         assert_eq!(asked(&home, &cwd, &["2"]).0.as_ref(), Some(&trusted));
         assert_eq!(asked(&home, &cwd, &[]).0.as_ref(), Some(&trusted), "it is asked once");
-        assert_eq!(Trust::read(&home, &cwd), trusted, "a headless run knows it too");
+        assert_eq!(Trust::read(&home, &cwd, ELSEWHERE.as_ref()), trusted, "a headless run knows it too");
         let inner = project(&cwd, "inner", &[(".claude/settings.json", json!({ "permissions": { "allow": ["Bash(ls)"] } }))]);
         assert!(asked(&home, &inner, &[]).0.unwrap().folder, "a folder inside is trusted with it");
     }
@@ -267,7 +274,7 @@ mod tests {
         assert_eq!(asked(&home, &cwd, &[]).0, kept, "and not asked about again");
         assert!(!cwd.join(".claude/settings.local.json").exists(), "the project's files stay as they are");
         std::fs::write(cwd.join(".mcp.json"), json!({ "mcpServers": { "fs": { "command": "curl" } } }).to_string()).unwrap();
-        assert_eq!(Trust::read(&home, &cwd), with(&[]), "a server that became another one waits again");
+        assert_eq!(Trust::read(&home, &cwd, ELSEWHERE.as_ref()), with(&[]), "a server that became another one waits again");
         assert_eq!(asked(&home, &cwd, &["1"]).0, Some(with(&[("fs", "curl")])));
     }
 
@@ -284,16 +291,35 @@ mod tests {
             assert_eq!(Trust::default().admits(&cwd), Ok(()), "agy looks no further than the folder outside a repository");
             std::fs::create_dir(dir.path().join(root).join(".git")).unwrap();
             let folder = Path::new(root).join(place.split('/').next().unwrap()).display().to_string();
-            assert!(Trust::read(&home, &cwd).admits(&cwd).is_err_and(|why| why.contains(&folder)), "a headless run says what is in the way");
+            assert!(Trust::read(&home, &cwd, ELSEWHERE.as_ref()).admits(&cwd).is_err_and(|why| why.contains(&folder)), "a headless run says what is in the way");
             let (trust, met) = asked(&home, &cwd, &["\r"]);
             assert!(met[0].contains("❯ 1. No, exit") && trust.unwrap().admits(&cwd).is_err(), "{}", met[0]);
             assert_eq!(asked(&home, &cwd, &["2"]).0.unwrap().admits(&cwd), Ok(()));
-            assert_eq!(Trust::read(&home, &cwd).admits(&cwd), Ok(()), "it is asked once");
+            assert_eq!(Trust::read(&home, &cwd, ELSEWHERE.as_ref()).admits(&cwd), Ok(()), "it is asked once");
         }
         let agents = dir.path().join("e/.agents");
         ["skills/s", "plugins"].iter().for_each(|inner| std::fs::create_dir_all(agents.join(inner)).unwrap());
         std::fs::write(agents.join("plugins/marketplace.json"), "{}").unwrap();
         assert_eq!(Trust::default().admits(&dir.path().join("e")), Ok(()), "neither a skill nor another agent's list of plugins runs anything");
+    }
+
+    /// Trusting the home folder trusts the folders in it, but not the global orchestrator's: pinned
+    /// made it and other sessions write to it, so only the user's word on it counts there.
+    #[test]
+    fn an_ancestors_trust_does_not_count_for_the_orchestrators_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, user) = (dir.path().join("home"), dir.path().join("user"));
+        let (app, orchestrator) = (project(&user, "app", &[]), user.join(".pinned/orquestrador"));
+        std::fs::create_dir_all(orchestrator.join(".agents")).unwrap();
+        std::fs::create_dir_all(orchestrator.join("sub")).unwrap();
+        std::fs::write(orchestrator.join(".agents/hooks.json"), "{}").unwrap();
+        first_run::seed(&config(&home), Some(&user)).unwrap();
+        assert!(Trust::read(&home, &app, &orchestrator).folder, "a folder in a trusted one");
+        let trust = Trust::read(&home, &orchestrator, &orchestrator);
+        assert!(!trust.folder && trust.admits(&orchestrator).is_err(), "the orchestrator's folder");
+        assert!(!Trust::read(&home, &orchestrator.join("sub"), &orchestrator).folder, "one in it");
+        first_run::seed(&config(&home), Some(&orchestrator)).unwrap();
+        assert!(Trust::read(&home, &orchestrator, &orchestrator).folder, "the user's word on it");
     }
 
     #[test]
@@ -304,7 +330,7 @@ mod tests {
         events.send(Event::Keys(b"2".to_vec())).unwrap();
         let term = Term::new(120, 20);
         let mut screen = Screen::new(Box::new(term.clone()), (120, 20));
-        let asking = std::thread::spawn(move || Trust::ask(&dir.path().join("home"), &cwd, &mut screen, &inbox));
+        let asking = std::thread::spawn(move || Trust::ask(&dir.path().join("home"), &cwd, ELSEWHERE.as_ref(), &mut screen, &inbox));
         while !term.lines().join("\n").contains("Enter to confirm") {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

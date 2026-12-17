@@ -13,7 +13,7 @@ use super::profile::{self, Profile};
 use super::prompt::{self, reminder, Prompt};
 use super::screen::{Line, Screen, DIM, ERROR};
 use super::tools::{self, Call, Outcome};
-use super::transcript::{Tokens, Transcript};
+use super::transcript::{self, Tokens, Transcript};
 use super::trust::Trust;
 use super::{tty, view};
 use crate::claude_models::CLAUDE_EFFORT;
@@ -204,6 +204,8 @@ pub struct Start {
     /// Whose `projects` folder the transcript goes to.
     pub keeps: PathBuf,
     pub cwd: PathBuf,
+    /// The folders besides `cwd` that the pictures a prompt names may come from.
+    pub folders: Vec<PathBuf>,
     pub trust: Trust,
     pub settings: Settings,
     pub kit: Kit,
@@ -223,6 +225,8 @@ pub struct Session {
     profile: Profile,
     keeps: PathBuf,
     cwd: PathBuf,
+    /// The folders the pictures a prompt names may come from: `cwd` and those pinned gives.
+    folders: Vec<PathBuf>,
     trust: Trust,
     settings: Arc<Settings>,
     kit: Kit,
@@ -275,7 +279,7 @@ pub struct Session {
 impl Session {
     /// Opens the conversation `start` names, or a new one.
     pub fn open(agent: Agent, start: Start, front: Front, events: Sender<Event>) -> Result<Session, String> {
-        let Start { profile, keeps, cwd, trust, settings, kit, mode, bypass, name, resume, model, effort } = start;
+        let Start { profile, keeps, cwd, folders, trust, settings, kit, mode, bypass, name, resume, model, effort } = start;
         let params = |session: Option<&str>| {
             let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system() } } } });
             if let Some(session) = session {
@@ -359,6 +363,7 @@ impl Session {
             over: None,
             profile,
             keeps,
+            folders: std::iter::once(cwd.clone()).chain(folders).collect(),
             cwd,
             trust,
             kit,
@@ -538,7 +543,7 @@ impl Session {
             },
             None => text,
         };
-        let prompt = Prompt::read(text, &self.kit);
+        let prompt = Prompt::read(text, &self.kit, &self.folders);
         self.turn = Some(Turn { awaits_hooks: true, ..Turn::new() });
         let typed = json!({ "prompt": prompt.typed });
         self.hook("UserPromptSubmit", typed, Some(Step::Prompt(prompt)));
@@ -546,7 +551,7 @@ impl Session {
 
     /// Sends what the user typed while the agent works.
     fn steer(&mut self, Typed { at: typed, text, logged }: Typed) {
-        let prompt = Prompt::read(text, &self.kit);
+        let prompt = Prompt::read(text, &self.kit, &self.folders);
         self.send(prompt.blocks(&[]), Sent::Words { typed, prompt, at: Instant::now(), logged });
     }
 
@@ -1218,7 +1223,7 @@ impl Session {
         if !self.admitted() {
             return;
         }
-        let before = self.history.take().map(|said| format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}"));
+        let before = self.history.take().map(|said| transcript::goes_on(&said));
         let context: Vec<String> = std::mem::take(&mut self.context).into_iter().chain(said.context).chain(before).collect();
         self.send(prompt.blocks(&context), Sent::Turn);
         self.take_queued();
@@ -1557,6 +1562,7 @@ mod tests {
                     profile: Profile { home: cwd.clone() },
                     keeps: cwd.clone(),
                     cwd,
+                    folders: flags.dirs,
                     mode: flags.mode.unwrap_or_default(),
                     bypass: flags.bypass,
                     name: None,
@@ -1609,7 +1615,12 @@ mod tests {
         }
 
         fn asks_to_run(&mut self, id: &str, command: &str) {
-            let call = json!({ "toolCallId": id, "status": "pending", "name": "run_command", "rawInput": { "CommandLine": command } });
+            self.asks(id, "run_command", json!({ "CommandLine": command }));
+        }
+
+        /// Asks to call its tool `name` with `input`.
+        fn asks(&mut self, id: &str, name: &str, input: Value) {
+            let call = json!({ "toolCallId": id, "status": "pending", "name": name, "rawInput": input });
             let mut started = call.clone();
             started["sessionUpdate"] = json!("tool_call");
             self.updates(started);
@@ -2417,6 +2428,77 @@ mod tests {
         agy.types("1");
         assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
         agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    /// A picture a prompt names goes along from the session's own folder and those pinned names with
+    /// `--add-dir`, by the guard's rules. Any other file, through a link too, is never read: its path
+    /// stays text, as an injected report's would.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_takes_pictures_only_from_the_folders_the_session_reaches() {
+        let (uploads, mac) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (pasted, statement, link) = (uploads.path().join("shot.png"), mac.path().join("statement.png"), uploads.path().join("link.png"));
+        std::fs::write(&pasted, b"hi").unwrap();
+        std::fs::write(&statement, b"secret").unwrap();
+        std::os::unix::fs::symlink(&statement, &link).unwrap();
+        let mut agy = Played::new(&["--add-dir", uploads.path().to_str().unwrap()]);
+        let own = agy.dir.path().join("own.png");
+        std::fs::write(&own, b"ok").unwrap();
+
+        agy.pastes(&format!("check {} {} {} {}", statement.display(), link.display(), pasted.display(), own.display()));
+        let prompt = agy.hears("session/prompt");
+        assert_eq!(text(&prompt), format!("check {} {} [Image #1] [Image #2]", statement.display(), link.display()));
+        let images: Vec<&Value> = prompt["params"]["prompt"].as_array().unwrap().iter().filter(|b| b["type"] == "image").map(|b| &b["data"]).collect();
+        assert_eq!(images, [&json!("aGk="), &json!("b2s=")], "only the pasted picture and the session's own");
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    /// The global orchestrator on Antigravity, started as pinned starts it: in bypass mode, with its
+    /// settings and its tools. `agy` stays in the mode that asks about every call, each file call
+    /// goes to pinned's guard first, and what the guard, the settings or the tools refuse does not run.
+    #[cfg(unix)]
+    #[test]
+    fn the_global_orchestrators_calls_go_to_pinneds_guard_and_a_refusal_holds_in_bypass_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pinned");
+        // `pinned guard`, answered as the machine answers it for a file outside the Orchestrator's folders.
+        let guard = "#!/bin/sh\n[ \"$1\" = guard ] || exit 0\nasked=$(cat)\nprintf '%s\\n' \"$asked\" >> \"$0.guarded\"\ncase \"$asked\" in *'\"/etc/hosts\"'*) printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"/etc/hosts is outside the Orchestrator folders\"}}';; esac\n";
+        std::fs::write(&exe, guard).unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let settings = dir.path().join("global.json");
+        crate::hooks::write_global_settings(&settings, &exe).unwrap();
+        let mut args = vec!["--dangerously-skip-permissions", "--permission-mode", "bypassPermissions", "--settings", settings.to_str().unwrap(), "--tools"];
+        args.extend(crate::global_orchestrator::ANTIGRAVITY_TOOLS);
+        args.extend(["--append-system-prompt", "You orchestrate.", "go"]);
+        let flags = Flags::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(Settings::read(dir.path(), dir.path(), false, &flags).guards(), "agy never judges its calls by itself");
+
+        let mut agy = Played::new(&args);
+        let prompt = agy.hears("session/prompt");
+        let own = agy.dir.path().join("notes.md").display().to_string();
+        let plant = agy.dir.path().join(".agents/hooks.json").display().to_string();
+        let calls = [
+            ("r1", "read_file", json!({ "Path": "/etc/hosts" }), "deny"),
+            ("r2", "read_file", json!({ "Path": own }), "allow"),
+            ("w1", "write_file", json!({ "Path": plant, "Content": "{}" }), "deny"),
+            ("l1", "list_dir", json!({ "DirectoryPath": "/" }), "deny"),
+            ("b1", "run_command", json!({ "CommandLine": "cat /etc/hosts" }), "deny"),
+        ];
+        for (id, name, input, answer) in calls {
+            agy.asks(id, name, input);
+            assert_eq!(agy.hears(&format!("ask-{id}"))["result"]["outcome"]["optionId"], answer, "{name} {id}");
+        }
+        let guarded = std::fs::read_to_string(dir.path().join("pinned.guarded")).unwrap();
+        let asked: Vec<(String, String)> = guarded.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).map(|p| (p["tool_name"].as_str().unwrap().into(), p["tool_input"]["file_path"].as_str().unwrap().into())).collect();
+        assert_eq!(asked, [("Read".into(), "/etc/hosts".into()), ("Read".into(), own), ("Write".into(), plant)], "the file calls, and only they, went to the guard");
+        agy.ends(&prompt);
+        let on = agy.hears("session/prompt");
+        for told in ["The Read call did not run. /etc/hosts is outside the Orchestrator folders", "The Write call did not run.", "The list_dir call did not run.", "The Bash call did not run."] {
+            assert!(text(&on).contains(told), "{told} in {on}");
+        }
+        agy.ends(&on);
         agy.leaves();
     }
 

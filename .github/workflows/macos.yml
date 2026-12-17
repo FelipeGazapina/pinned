@@ -50,3 +50,21 @@ jobs:
           plutil -p "$app/Contents/Info.plist" | grep UsageDescription
           echo "== helper --permissions, answering for this runner's shell"
           "$helper" --permissions
+      # A manual run also builds pinned-dev, to try a pull request on a Mac where pinned runs. Its own
+      # bundle id gives it its own data folder and single instance, and with no update endpoint it never
+      # replaces itself with a release. ditto keeps the ad-hoc signature and the executable bits.
+      - name: Build pinned-dev
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          npx tauri build --bundles app --config '{"productName":"pinned-dev","identifier":"dev.personal-harness.pinned-dev","bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"endpoints":[]}}}'
+          app=target/release/bundle/macos/pinned-dev.app
+          plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" | tee identifier.txt
+          grep -qx dev.personal-harness.pinned-dev identifier.txt
+          codesign --verify --strict --verbose=2 "$app"
+          ditto -c -k --keepParent "$app" pinned-dev.zip
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: pinned-dev
+          path: pinned-dev.zip
+          retention-days: 3
