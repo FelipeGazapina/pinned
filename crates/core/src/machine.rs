@@ -3655,10 +3655,13 @@ impl Machine {
         }
         // Where the conversation that ended can't go along, the tab starts a new one.
         let session = held.clone().or_else(|| ended.clone().filter(|ended| to.provider == from.provider && self.find_transcript(&from, ended).is_some()));
-        let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
-        if to.provider != from.provider && !fresh {
+        let cross_provider = to.provider != from.provider;
+        let both_harness = from.provider.spec().harness && to.provider.spec().harness;
+        let fresh = both_harness && (session.is_none() || global);
+        if cross_provider && !fresh {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
+        let session = session.filter(|_| !cross_provider);
         if to.id == from.id {
             return self.tab(tab, |t| t.cwd.display().to_string());
         }
@@ -3688,7 +3691,15 @@ impl Machine {
             }
             t.account = to;
             t.resume_at = None;
-            if session.is_some() {
+            if cross_provider {
+                t.launch.clear();
+                t.launching.clear();
+                t.status = None;
+                t.message = None;
+                t.interrupted = false;
+                t.held_at_limit = false;
+                t.cut_by_sleep = None;
+            } else if session.is_some() {
                 t.reopen(model);
             }
             Ok(())
@@ -4334,8 +4345,8 @@ impl Machine {
             return Ok(id);
         }
         let account = self.account_for(None, &folder)?;
-        // Its settings hold its file tools to its folders. Antigravity reads some files without asking them.
-        if account.provider != Provider::Claude {
+        // Its tools and the Captains' reports reach it through pinned's MCP server and hooks, and its prompt through a flag, which Codex and Cursor lack.
+        if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't be the global orchestrator", account.id, account.provider.spec().name));
         }
         let id = self.add_tab(folder, account, vec![], global::env(), true, None);
@@ -4529,7 +4540,7 @@ impl Machine {
         let brief = approver::brief(&approver::prompt(&profile, &settings.approval_profile), &live.pr, &diff, &taste.escalate_areas);
         // A prompt that starts with a dash would be read as a flag.
         let brief = if brief.starts_with('-') { format!("\n{brief}") } else { brief };
-        let effort = profile.effort.filter(|effort| account.provider == Provider::Claude && crate::delegate::token_ok(effort)).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]);
+        let effort = profile.effort.filter(|effort| account.provider.spec().harness && crate::delegate::token_ok(effort)).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]);
         let args = ["--name".to_owned(), title.clone()].into_iter().chain(effort).chain([brief]).collect();
         let id = self.add_tab(tree.clone(), account, args, vec![], false, None);
         let _ = self.tab(&id, |t| {
@@ -5880,8 +5891,16 @@ impl Machine {
             return Ok(String::new());
         }
         let projects: Vec<PathBuf> = self.projects.lock().unwrap().iter().map(|p| p.path.clone()).collect();
-        let config = self.accounts.env(&account).into_iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), |(_, v)| PathBuf::from(v));
-        let roots = orchestrator_roots(&cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects);
+        let config = self.accounts.home(&account);
+        let mut roots = orchestrator_roots(&cwd, self.uploads.as_deref(), &config, &claude_tmp(), &projects);
+        roots.read.push(self.launch.plugin_dir.clone());
+        roots.read.extend(self.shared_plugin_dirs(&account));
+        roots.read.push(config.join("skills"));
+        roots.read.push(config.join("commands"));
+        if account.provider == Provider::Antigravity {
+            roots.read.push(config.join("gemini").join("antigravity-cli").join("skills"));
+            roots.read.push(config.join("gemini").join("config").join("skills"));
+        }
         crate::repo_look::guard(&roots, &cwd, tool, input).map(|()| String::new())
     }
 
@@ -16937,6 +16956,83 @@ pub(crate) mod tests {
         m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
         let away = m.call(Call::SwitchAccount { tab: tab.clone(), account: "antigravity".into(), cols: 80, rows: 24 });
         assert_eq!(away, Err("Antigravity is working in this tab. Switch accounts when the turn ends.".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrator_runs_on_antigravity_switches_between_providers_and_guards_its_roots() {
+        let dir = temp("antigravity-global");
+        let (app, agy, claude, pinned) = (dir.join("app"), dir.join("agy"), dir.join("claude"), dir.join("pinned"));
+        let (config, plugin_dir) = (dir.join("config"), dir.join("plugin"));
+        let uploads = config.join("uploads");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("skills/pendencias")).unwrap();
+        std::fs::write(&agy, "").unwrap();
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\nprintf '%s\\0' \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &pinned,
+            "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3 $PINNED_ANTIGRAVITY_HOME\" in\n--status*/google) echo '{\"loggedIn\":true}'; exit;;\n--status*) exit 1;;\n-p*) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(
+            Launch {
+                exe: pinned.clone(),
+                bins: BTreeMap::from([(Provider::Claude, claude.clone()), (Provider::Antigravity, agy)]),
+                plugin_dir: plugin_dir.clone(),
+                ..launch()
+            },
+            Some(config.clone()),
+            None,
+            |_| {},
+        );
+        m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Google".into(), auth: None, key: None }).unwrap();
+        m.open_project(app.clone());
+
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        m.tab(&global, |t| t.claude_session = Some("s1".into())).unwrap();
+        m.call(Call::SetModel { tab: global.clone(), model: "gemini-3.8-flash".into(), cols: 80, rows: 24, account: Some("google".into()) }).unwrap();
+        let agy_args = started(&pinned, &global);
+        assert!(agy_args.windows(2).any(|w| w[0] == "--settings" && w[1].ends_with(hooks::GLOBAL_SETTINGS)), "{agy_args:?}");
+        assert!(agy_args.windows(2).any(|w| w == ["--model", "gemini-3.8-flash"]), "{agy_args:?}");
+        assert!(agy_args.iter().any(|a| a == "--append-system-prompt"), "{agy_args:?}");
+        assert!(!agy_args.iter().any(|a| a == "--resume"), "cross-provider switch starts fresh: {agy_args:?}");
+        assert_eq!(m.tab(&global, |t| (t.account.id.clone(), t.claude_session.clone(), t.model.clone())).unwrap(), ("google".into(), None, Some("gemini-3.8-flash".into())));
+
+        m.call(Call::SetModel { tab: global.clone(), model: "gemini-3.1-pro".into(), cols: 80, rows: 24, account: Some("google".into()) }).unwrap();
+        assert_eq!(m.tab(&global, |t| t.held.clone()).unwrap(), vec!["/model gemini-3.1-pro".to_owned()]);
+
+        m.tab(&global, |t| t.claude_session = Some("s2".into())).unwrap();
+        m.call(Call::SwitchAccount { tab: global.clone(), account: "claude".into(), cols: 80, rows: 24 }).unwrap();
+        let claude_args = started(&claude, &global);
+        assert!(!claude_args.iter().any(|a| a == "--resume"), "switching back to Claude starts fresh: {claude_args:?}");
+        assert_eq!(m.tab(&global, |t| (t.account.id.clone(), t.claude_session.clone(), t.model.clone())).unwrap(), ("claude".into(), None, None));
+
+        // Check `guard()` on an Antigravity Global Orchestrator.
+        m.call(Call::SwitchAccount { tab: global.clone(), account: "google".into(), cols: 80, rows: 24 }).unwrap();
+        let cwd = m.tab(&global, |t| t.cwd.clone()).unwrap();
+        let google_home = config.join("accounts/google");
+        let memory_file = google_home.join("projects").join(claude_slug(&cwd)).join("memory/MEMORY.md");
+        let captain_scratch = claude_tmp().join(claude_slug(&app)).join("plan.md");
+        let skill_file = plugin_dir.join("skills/pendencias/SKILL.md");
+        let upload_file = uploads.join("shot.png");
+        let project_file = app.join("src/main.rs");
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": cwd.join("notes.md") })), Ok(String::new()));
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": memory_file })), Ok(String::new()));
+        assert_eq!(m.guard(&global, "Write", &json!({ "file_path": memory_file })), Ok(String::new()));
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": upload_file })), Ok(String::new()));
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": captain_scratch })), Ok(String::new()));
+        assert_eq!(m.guard(&global, "Read", &json!({ "file_path": skill_file })), Ok(String::new()));
+        assert!(m.guard(&global, "Write", &json!({ "file_path": skill_file })).is_err(), "skills are read-only");
+        assert!(m.guard(&global, "Read", &json!({ "file_path": project_file })).is_err(), "project files stay blocked");
+        assert!(m.guard(&global, "Write", &json!({ "file_path": project_file })).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

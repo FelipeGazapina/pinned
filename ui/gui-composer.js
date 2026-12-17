@@ -1741,9 +1741,16 @@ function pickModel(tab, model, account) {
   };
   if (!same || !model.menu) {
     refit(tab);
+    const changedProvider = account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
     return whenIdle(tab, () =>
       callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id })
-        .then(() => refreshTabs(tab.machine))
+        .then(() => {
+          if (changedProvider) {
+            resetThreadConversation(tab);
+            if (tab === active && typeof renderThread === "function") renderThread();
+          }
+          return refreshTabs(tab.machine);
+        })
         .then(() => done(true), (e) => showComposerNote(String(e), true)));
   }
   whenIdle(tab, async () =>

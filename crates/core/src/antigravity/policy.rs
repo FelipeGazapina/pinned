@@ -181,8 +181,11 @@ impl Settings {
         if edits && edited.is_none_or(|file| self.protects(file, cwd)) {
             return ask();
         }
+        let reads_cwd = call.name == "Read"
+            && mode != Mode::DontAsk
+            && call.file().map(Path::new).filter(|file| file.is_absolute()).is_some_and(|file| real(file).starts_with(real(cwd)));
         let free = matches!(mode, Mode::AcceptEdits | Mode::Auto) && edited.is_some_and(|file| real(file).starts_with(real(cwd)));
-        if free || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) { Verdict::Allow } else { ask() }
+        if reads_cwd || free || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) { Verdict::Allow } else { ask() }
     }
 
     /// Whether the user's word that `again` stands for answers for the next call like this one.
@@ -801,5 +804,35 @@ mod tests {
         assert_eq!(bash_said.block.as_deref(), Some("blocked by Captain"));
         let write_said = settings.run("PermissionRequest", &json!({ "tool_name": "Write", "tool_input": {} }));
         assert!(!write_said.allows() && write_said.block.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_reads_follow_denials_asks_hooks_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("app");
+        let outside = dir.path().join("secret");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(cwd.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(cwd.join(".env"), "KEY=1\n").unwrap();
+        std::fs::write(outside.join("key"), "k").unwrap();
+        std::os::unix::fs::symlink(outside.join("key"), cwd.join("link")).unwrap();
+
+        let settings = Settings {
+            deny: vec!["Read(.env)".into()],
+            ask: vec!["Read(asked.txt)".into()],
+            ..Settings::default()
+        };
+        let read = |name: &str, mode, said: Said| settings.verdict(&call("Read", json!({ "file_path": cwd.join(name).display().to_string() })), &cwd, mode, &[], said);
+
+        for mode in [Mode::Manual, Mode::AcceptEdits, Mode::Auto, Mode::Plan] {
+            assert_eq!(read("main.rs", mode, Said::default()), Verdict::Allow, "{mode:?}");
+        }
+        assert!(matches!(read("main.rs", Mode::DontAsk, Said::default()), Verdict::Deny(_)));
+        assert_eq!(read("link", Mode::Manual, Said::default()), Verdict::Ask, "a symlink leading outside cwd still asks");
+        assert!(matches!(read(".env", Mode::Manual, Said::default()), Verdict::Deny(_)));
+        assert_eq!(read("asked.txt", Mode::Manual, Said::default()), Verdict::Ask);
+        assert_eq!(read("main.rs", Mode::Manual, Said { block: Some("blocked".into()), ..Said::default() }), Verdict::Deny("blocked".into()));
     }
 }

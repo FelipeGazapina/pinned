@@ -102,14 +102,39 @@ impl Profile {
         crate::private::dir(&self.home)?;
         crate::private::dir(&self.gemini())?;
         crate::private::dir(&self.gemini().join(APP_DIR))?;
-        if !self.settings().is_file() {
-            std::fs::write(self.settings(), json!({ "auth": { "type": GOOGLE_LOGIN } }).to_string())?;
-        }
+        self.ensure_settings()?;
         #[cfg(unix)]
         for shared in ["AGENTS.md", "GEMINI.md", "config/skills.json", "config/skills", "antigravity-cli/skills"] {
             link(&crate::machine::home().join(".gemini").join(shared), &self.gemini().join(shared));
         }
         Ok(())
+    }
+
+    /// Ensures `agy`'s own settings send every `read_file` call through `session/request_permission`
+    /// so `pinned`'s policy and hooks decide which folders a session may read.
+    fn ensure_settings(&self) -> std::io::Result<()> {
+        const READ_ASK: &str = "read_file(*)";
+        let path = self.settings();
+        if !path.is_file() {
+            return std::fs::write(path, json!({ "auth": { "type": GOOGLE_LOGIN }, "permissions": { "ask": [READ_ASK] } }).to_string());
+        }
+        let Ok(mut value) = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(Value::is_object).ok_or(()) else {
+            return Ok(());
+        };
+        let perms = value.as_object_mut().unwrap().entry("permissions").or_insert_with(|| json!({}));
+        if !perms.is_object() {
+            *perms = json!({});
+        }
+        let ask = perms.as_object_mut().unwrap().entry("ask").or_insert_with(|| json!([]));
+        if !ask.is_array() {
+            *ask = json!([]);
+        }
+        let list = ask.as_array_mut().unwrap();
+        if list.iter().any(|item| item.as_str() == Some(READ_ASK)) {
+            return Ok(());
+        }
+        list.push(json!(READ_ASK));
+        std::fs::write(path, value.to_string())
     }
 
     /// `agy acp` on this profile, with nothing of another login around it.
@@ -382,5 +407,22 @@ mod tests {
         assert_eq!(set(&key, "GEMINI_API_KEY"), None, "the key is this profile's login");
         assert_eq!(set(&key, "SSH_CONNECTION"), None);
         assert_eq!(set(&key, "GOOGLE_CLOUD_PROJECT"), Some(None));
+    }
+
+    #[test]
+    fn prepare_routes_read_file_through_ask_while_keeping_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile { home: dir.path().join("antigravity") };
+        profile.prepare().unwrap();
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(profile.settings()).unwrap()).unwrap();
+        assert_eq!(read(), json!({ "auth": { "type": "oauth-personal" }, "permissions": { "ask": ["read_file(*)"] } }));
+
+        std::fs::write(profile.settings(), r#"{"auth":{"type":"gemini-api-key"},"permissions":{"deny":["command(rm)"]}}"#).unwrap();
+        profile.prepare().unwrap();
+        profile.prepare().unwrap();
+        assert_eq!(
+            read(),
+            json!({ "auth": { "type": "gemini-api-key" }, "permissions": { "deny": ["command(rm)"], "ask": ["read_file(*)"] } })
+        );
     }
 }

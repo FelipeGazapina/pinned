@@ -54,7 +54,7 @@ function thread(view, items = []) {
     callOn: async (_machine, call) => sent.push({ ...call }),
   };
   vm.createContext(context);
-  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets", "async function switchAccount"];
+  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets", "const resetThreadConversation", "async function switchAccount"];
   const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const providerLabel", "function renderModels", "function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
   vm.runInContext([...fromMain.map((d) => decl(main, d)), ...fromComposer.map((d) => decl(composer, d))].join("\n"), context);
   const run = (code) => vm.runInContext(code, Object.assign(context, { tab }));
@@ -66,7 +66,9 @@ test("a new thread may start on any signed-in account, and a conversation only o
   assert.deepEqual(Array.from(thread({ account: "claude" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"]);
   assert.deepEqual(Array.from(thread({ account: "claude", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"]);
   assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity"]);
-  assert.deepEqual(Array.from(thread({ account: "claude", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"], "the Orchestrator runs on Claude Code");
+  assert.deepEqual(Array.from(thread({ account: "claude", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "the Orchestrator offers any harness provider");
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "an active Orchestrator still switches between harness providers");
+  assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity", "claude"]);
 });
 
 test("Antigravity's models are listed under its mark, with no empty Legacy row", () => {
@@ -109,4 +111,22 @@ test("the Reasoning menu lists the model's own levels, and picking one sends /ef
 test("a model the account has not listed offers none of Claude's levels or its fast mode", () => {
   const { run } = thread({ account: "antigravity" }, [{ kind: "model", name: "Gemini 5" }]);
   assert.deepEqual(Array.from(run("traitEntries(tab)")), []);
+});
+
+test("switching an active Global Orchestrator between providers clears stale session items", async () => {
+  const first = thread({ account: "claude", session: "s1", orchestrator_global: true }, [{ kind: "user", text: "hi" }]);
+  first.state.session = "s1";
+  await first.run(`switchAccount(tab, "antigravity")`);
+  assert.deepEqual(first.sent, [{ cmd: "switch_account", tab: "t1", account: "antigravity", cols: 80, rows: 24 }]);
+  assert.equal(first.state.session, null);
+  assert.deepEqual(Array.from(first.state.items), []);
+
+  const second = thread({ account: "claude", session: "s1", orchestrator_global: true }, [{ kind: "user", text: "hi" }]);
+  second.state.session = "s1";
+  second.run(`pickModel(tab, accountOf("mac", "antigravity").models[1], accountOf("mac", "antigravity"))`);
+  await second.settled();
+  assert.deepEqual(second.sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.8-flash", cols: 80, rows: 24, account: "antigravity" }]);
+  assert.equal(second.state.session, null);
+  assert.deepEqual(Array.from(second.state.items), []);
+  assert.equal(second.state.picked, "Gemini 3.8 Flash");
 });

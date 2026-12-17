@@ -839,27 +839,41 @@ async function setBypass(tab, on) {
 }
 
 /** The other accounts signed in on the tab's machine that can take it over. Only one of the same
- * provider can take over a conversation. */
+ * provider can take over a conversation, except the Global Orchestrator, which starts fresh on any
+ * harness provider. */
 const switchTargets = (tab) => {
   if (tab.view.program === "sign-in" || terminalOnly(tab)) return [];
   const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
-  const takes = (a) => (tab.view.session || tab.view.orchestrator_global ? a.provider === provider : HARNESS.has(a.provider));
+  const takes = (a) => (tab.view.session && !tab.view.orchestrator_global ? a.provider === provider : HARNESS.has(a.provider));
   return (machines.get(tab.machine)?.accounts ?? []).filter((a) => takes(a) && a.signed_in && a.id !== tab.view.account);
 };
 
 /** Session menu items that move the tab's conversation to another account, to continue past a usage limit. */
-const switchItems = (tab) =>
-  switchTargets(tab).map((a) => ({
+const switchItems = (tab) => {
+  const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
+  return switchTargets(tab).map((a) => ({
     label: tab.view.resume_at ? `Continue under ${a.name}` : `Move to ${a.name}`,
-    hint: "Copies this conversation to the account and resumes it there",
+    hint: a.provider === provider ? "Copies this conversation to the account and resumes it there" : "Starts a new conversation under this account",
     run: () => switchAccount(tab, a.id),
   }));
+};
+
+const resetThreadConversation = (tab) => {
+  Object.assign(threadOf(tab), { session: null, items: [], next: 0, start: 0, opening: null, history: null, todos: null, branch: null, context: null, picked: null, loaded: true });
+};
 
 async function switchAccount(tab, account) {
   refit(tab);
+  const fromProvider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
+  const toProvider = accountOf(tab.machine, account)?.provider ?? null;
   try {
     await callOn(tab.machine, { cmd: "switch_account", tab: tab.view.id, account, cols: tab.term.cols, rows: tab.term.rows });
-    threadOf(tab).picked = null;
+    if (toProvider && toProvider !== fromProvider) {
+      resetThreadConversation(tab);
+      if (tab === active && typeof renderThread === "function") renderThread();
+    } else {
+      threadOf(tab).picked = null;
+    }
     await refreshTabs(tab.machine);
   } catch (e) {
     tab.term.write(`\r\n\x1b[31m[could not switch accounts: ${e}]\x1b[0m\r\n`);
