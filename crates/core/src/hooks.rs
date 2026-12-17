@@ -22,7 +22,18 @@ pub const ESCALATE_SUBCOMMAND: &str = "escalate";
 /// What sessions run as `BROWSER`: `pinned open-url <url>` opens the page on the device the user is on.
 pub const OPEN_URL_SUBCOMMAND: &str = "open-url";
 pub const ESCALATION_HOOK_TIMEOUT_SECS: u64 = 240;
-const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
+pub(crate) const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
+/// The `timeout` of a worker's `PermissionRequest` hook, above Claude Code's 600 s default, which
+/// would cut the hook off inside `escalation::HOLD`.
+pub const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 960;
+/// How long a worker's permission hook waits on the machine: 30 s past `HOLD` (900 s), so the
+/// machine's answer at the end of the hold still reaches it, and 30 s before Claude Code cancels
+/// the hook at `PERMISSION_HOOK_TIMEOUT_SECS`, so no decision lands after Claude Code gave up.
+const PERMISSION_SOCK_WAIT: Duration = Duration::from_secs(crate::escalation::HOLD.as_secs() + 30);
+const _: () = assert!(
+    crate::escalation::HOLD.as_secs() + 30 <= PERMISSION_SOCK_WAIT.as_secs() && PERMISSION_SOCK_WAIT.as_secs() + 30 <= PERMISSION_HOOK_TIMEOUT_SECS,
+    "a decision must never land after the hook or Claude Code stopped waiting"
+);
 /// Claude Code's compaction hooks, each with the `hook` arg it runs and whether it marks the session compacting.
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
 /// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
@@ -119,14 +130,16 @@ pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 /// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
 /// permission prompts escalated to the Global Orchestrator, and the `PROTECTED` files kept out of its writes.
 pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
-    let mut settings = with_captain_hooks(settings(exe), exe);
+    let mut settings = with_captain_hooks(settings(exe), exe, ESCALATION_HOOK_TIMEOUT_SECS);
     let mut deny = protected_edits();
     deny.extend(protected_bash());
     settings["permissions"]["deny"] = serde_json::json!(deny);
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
 }
 
-fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
+/// `settings` with question and permission escalation, the permission hook cut off after
+/// `permission_timeout` seconds: a Captain's own permission is never held.
+fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path, permission_timeout: u64) -> serde_json::Value {
     let question = serde_json::json!({
         "matcher": "AskUserQuestion",
         "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "question"], ESCALATION_HOOK_TIMEOUT_SECS)],
@@ -136,7 +149,7 @@ fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json
         None => settings["hooks"]["PreToolUse"] = serde_json::json!([question]),
     }
     settings["hooks"]["PermissionRequest"] = serde_json::json!([{
-        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "permission"], ESCALATION_HOOK_TIMEOUT_SECS)],
+        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "permission"], permission_timeout)],
     }]);
     settings
 }
@@ -152,7 +165,7 @@ fn with_worker_guard(mut settings: serde_json::Value, exe: &Path) -> serde_json:
         Some(entries) => entries.push(entry),
         None => settings["hooks"]["PreToolUse"] = serde_json::json!([entry]),
     }
-    with_captain_hooks(settings, exe)
+    with_captain_hooks(settings, exe, PERMISSION_HOOK_TIMEOUT_SECS)
 }
 
 /// The inline `--settings` of a headless Claude worker: the worker guard on Bash and question
@@ -224,15 +237,15 @@ fn subcommand_timeout(exe: &Path, args: &[&str], timeout_secs: u64) -> serde_jso
     entry
 }
 
-/// Sends an escalation subject to the machine over `PINNED_SOCK` and waits up to
-/// `ESCALATION_SOCK_WAIT` for the resolved `Outcome`. Returns `None` on any error or when not
-/// inside a pinned tab so the caller falls back cleanly to the human prompt.
-pub fn ask_escalation(subject: crate::escalation::Subject) -> Option<crate::escalation::Outcome> {
+/// Sends an escalation subject to the machine over `PINNED_SOCK` and waits up to `wait` for the
+/// resolved `Outcome`. Returns `None` on any error or when not inside a pinned tab so the caller
+/// falls back cleanly to the human prompt.
+pub fn ask_escalation(subject: crate::escalation::Subject, wait: Duration) -> Option<crate::escalation::Outcome> {
     let sock = std::env::var(SOCK_ENV).ok().filter(|s| !s.is_empty())?;
     let tab = std::env::var(TAB_ENV).ok().filter(|t| !t.is_empty())?;
     let mut stream = UnixStream::connect(sock).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_read_timeout(Some(ESCALATION_SOCK_WAIT));
+    let _ = stream.set_read_timeout(Some(wait));
     let msg = Message::Escalate { tab, subject };
     writeln!(stream, "{}", serde_json::to_string(&msg).ok()?).ok()?;
     let mut reply = String::new();
@@ -263,12 +276,14 @@ pub fn escalate_cli(kind: Option<&str>) {
                 return;
             }
             let detail = crate::escalation::summarize_tool(&tool, &input);
-            ask_escalation(crate::escalation::Subject::ToolPermission { tool, input, detail })
+            // Only a worker's permission is held, so only a worker's hook waits past the ladder.
+            let wait = if role.as_deref() == Some("worker") { PERMISSION_SOCK_WAIT } else { ESCALATION_SOCK_WAIT };
+            ask_escalation(crate::escalation::Subject::ToolPermission { tool, input, detail }, wait)
                 .and_then(|out| crate::escalation::render_permission_request(&out))
         }
         Some("question") if tool == "AskUserQuestion" => {
             let summary = crate::escalation::summarize_questions(&input);
-            ask_escalation(crate::escalation::Subject::Question { questions: input, summary })
+            ask_escalation(crate::escalation::Subject::Question { questions: input, summary }, ESCALATION_SOCK_WAIT)
                 .and_then(|out| crate::escalation::render_question(&out))
         }
         _ => None,
@@ -800,14 +815,38 @@ impl From<Reply> for Answer {
     }
 }
 
+/// The connection a message came on, which tells when its client hangs up.
+pub struct Peer(Option<UnixStream>);
+
+impl Peer {
+    /// Calls `gone` once the client closed the connection, from a thread of its own. Only for a
+    /// client that sends nothing after its line and waits for the answer, as an escalation hook
+    /// does: whatever else it sent would be read here and lost.
+    pub fn on_hangup(self, gone: impl FnOnce() + Send + 'static) {
+        let Some(mut stream) = self.0 else { return };
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            gone();
+        });
+    }
+}
+
 /// Answers every line on the socket with `on_message`'s reply. Each connection gets its own
 /// thread, so a slow Linear call for one session doesn't hold up another session's hooks.
 pub fn listen(sock: PathBuf, on_message: impl Fn(Message) -> Reply + Send + Sync + 'static) -> std::io::Result<()> {
-    answer(sock, move |message| on_message(message).into())
+    answer(sock, move |message, _| on_message(message).into())
 }
 
-/// `listen`, with an `Answer` that learns whether its reply was sent.
-pub fn answer(sock: PathBuf, on_message: impl Fn(Message) -> Answer + Send + Sync + 'static) -> std::io::Result<()> {
+/// `listen`, with an `Answer` that learns whether its reply was sent, and the `Peer` that asked.
+pub fn answer(sock: PathBuf, on_message: impl Fn(Message, Peer) -> Answer + Send + Sync + 'static) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
     let on_message = Arc::new(on_message);
@@ -818,7 +857,7 @@ pub fn answer(sock: PathBuf, on_message: impl Fn(Message) -> Answer + Send + Syn
                 let Ok(reader) = stream.try_clone() else { return };
                 for line in BufReader::new(reader).lines().map_while(Result::ok) {
                     let answer = match serde_json::from_str(&line) {
-                        Ok(message) => on_message(message),
+                        Ok(message) => on_message(message, Peer(stream.try_clone().ok())),
                         Err(e) => Answer::from(Err(format!("bad message {line:?}: {e}"))),
                     };
                     let reply = serde_json::to_string(&answer.reply).unwrap();
@@ -1292,11 +1331,11 @@ mod tests {
         let (shared, mut worker, mut captain) = (read(&shared_file), read(&worker_file), read(&captain_file));
         let guard = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
         let question = serde_json::json!({ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate question", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
-        let permission = serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate permission", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] }]);
+        let permission = |timeout: u64| serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate permission", "timeout": timeout }] }]);
         assert_eq!(worker["hooks"]["PreToolUse"], serde_json::json!([guard, question]));
-        assert_eq!(worker["hooks"]["PermissionRequest"], permission);
+        assert_eq!(worker["hooks"]["PermissionRequest"], permission(960), "a worker's permission is held up to 15 min");
         assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
-        assert_eq!(captain["hooks"]["PermissionRequest"], permission);
+        assert_eq!(captain["hooks"]["PermissionRequest"], permission(240), "a Captain's own permission is never held");
         assert_eq!(shared["hooks"]["PreToolUse"], serde_json::Value::Null, "outside a team box the shared file has no PreToolUse");
         captain["permissions"].as_object_mut().unwrap().remove("deny");
         for obj in [&mut worker, &mut captain] {
@@ -1393,5 +1432,33 @@ mod tests {
         let event = event_from(Some("done"), stop).unwrap();
         assert_eq!(serde_json::from_str::<AgentEvent>(&serde_json::to_string(&event).unwrap()).unwrap().reply, event.reply, "it survives the socket to the machine");
         assert!(!serde_json::to_string(&AgentEvent { reply: None, ..event }).unwrap().contains("reply"), "an event sent on carries no reply field");
+    }
+
+    #[test]
+    fn a_workers_permission_waits_line_up_so_no_decision_lands_after_claude_code_gave_up() {
+        use crate::escalation::{CAPTAIN_WAIT, HOLD};
+        assert_eq!((CAPTAIN_WAIT.as_secs(), HOLD.as_secs(), PERMISSION_SOCK_WAIT.as_secs(), PERMISSION_HOOK_TIMEOUT_SECS), (90, 900, 930, 960));
+        assert!(CAPTAIN_WAIT < HOLD, "the Captain's first turn is part of the hold");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_handler_learns_when_the_client_that_asked_hangs_up() {
+        let sock = std::env::temp_dir().join(format!("pinned-peer-{}.sock", std::process::id()));
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        let gone_tx = std::sync::Mutex::new(gone_tx);
+        answer(sock.clone(), move |_, peer| {
+            let gone_tx = gone_tx.lock().unwrap().clone();
+            peer.on_hangup(move || gone_tx.send(()).unwrap());
+            std::thread::sleep(Duration::from_millis(300));
+            Answer::from(Ok("late".to_owned()))
+        })
+        .unwrap();
+        let mut client = UnixStream::connect(&sock).unwrap();
+        writeln!(client, "{}", serde_json::to_string(&Message::RefreshUsage { account: "work".into() }).unwrap()).unwrap();
+        assert!(gone_rx.recv_timeout(Duration::from_millis(100)).is_err(), "a client that waits is still there");
+        drop(client);
+        assert_eq!(gone_rx.recv_timeout(Duration::from_secs(5)), Ok(()), "told once the client hung up, before the answer");
+        let _ = std::fs::remove_file(sock);
     }
 }

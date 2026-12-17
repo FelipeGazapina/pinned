@@ -642,6 +642,18 @@ pub struct Waiting {
     /// `ask` stays `question`, which every node reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<String>,
+    /// The worker's permission the machine holds for its Captain and the Global Orchestrator, or
+    /// held until its hook ended. Listed by the machine that holds it, for up to a day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<WaitingEscalation>,
+}
+
+/// A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or
+/// "decidido na tela do usuário" once the user answered Claude Code's own dialog for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct WaitingEscalation {
+    pub id: String,
+    pub state: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
@@ -839,6 +851,7 @@ pub fn overview_at(machines: &[MachineSnapshot], now: u64) -> Overview {
                     message: session.message.clone(),
                     since: tab.updated,
                     questions: tab.questions.as_ref().filter(|_| kind == WaitingKind::NeedsInput).map(|q| q.id.clone()),
+                    escalation: None,
                 });
             }
             sessions.push(session);
