@@ -4796,7 +4796,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -12991,7 +12991,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -21295,7 +21295,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -29275,7 +29275,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -41858,7 +41858,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -46027,7 +46027,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -54924,7 +54924,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -58901,7 +58901,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -66039,7 +66039,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -66167,7 +66167,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -66260,7 +66260,7 @@
             "default": false
           },
           "approve_every_pr": {
-            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
             "type": "boolean",
             "default": true
           },
@@ -66363,7 +66363,7 @@
             "default": false
           },
           "approve_every_pr": {
-            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+            "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
             "type": "boolean",
             "default": true
           },
@@ -81012,7 +81012,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -82226,7 +82226,7 @@
                 "default": true
               },
               "auto_merge": {
-                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests, its\nworkers' and the ones opened outside pinned alike, within `auto_merge_limits`. Off by\ndefault. The global orchestrator's Auto-merge must be on too. Only the user sets it.",
+                "description": "Whether the Approver may turn GitHub auto-merge on for this project's pull requests within\n`auto_merge_limits`: only one a Captain or a worker opened as this machine's GitHub user,\nnever one opened outside pinned (`approver::origin_rule`). Off by default. The global\norchestrator's Auto-merge must be on too. Only the user sets it.",
                 "type": "boolean",
                 "default": false
               },
@@ -101801,7 +101801,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
@@ -107950,7 +107950,7 @@
                 "default": false
               },
               "approve_every_pr": {
-                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. Auto-merge and the project's own\nrule decide whether either merges (`approver::project_rule`).",
+                "description": "Every pull request opened in a project of the machine that hosts the global orchestrator, a\nperson's or another agent's included, that is not a draft, opened within the last day and\nhas no Approver report or last word yet gets one Approver run (`approver::unjudged`), as\nevery pull request a Captain or a worker finishes does. A swept pull request is only scored\nand never merges by itself; one a Captain or a worker finished merges by Auto-merge and the\nproject's own rule (`approver::project_rule`, `approver::origin_rule`).",
                 "type": "boolean",
                 "default": true
               },
