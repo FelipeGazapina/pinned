@@ -18,6 +18,7 @@ async function opened(link, { accounts = [CLAUDE, GOOGLE], account = "claude", s
   const context = {
     accountsOf: async () => (known = accounts),
     modelAccounts: () => known,
+    startsOver: (tab, a) => !!(tab.view.session || tab.view.conversation) && a.provider !== accounts.find((x) => x.id === tab.view.account)?.provider,
     modelsForAccount: (account) => account.models,
     agentOf: () => "Claude",
     tabByKey: () => tab,
@@ -36,6 +37,11 @@ test("a link's model is picked on an account of the provider it names", async ()
   assert.deepEqual(await opened({ provider: "claudeagent", model: "opus" }, { session: "s1" }), { notes: [], picked: [["claude-opus-5-5", "claude"]] });
   assert.deepEqual(await opened({ provider: "antigravity", model: "gemini-3.1-pro" }), { notes: [], picked: [["gemini-3.1-pro", "google"]] });
   assert.deepEqual(await opened({ model: "opus" }), { notes: [], picked: [] });
+});
+
+test("a link to another provider in a thread with a conversation goes through the model pick, which asks first", async () => {
+  assert.deepEqual(await opened({ provider: "antigravity", model: "gemini-3.1-pro" }, { session: "s1" }), { notes: [], picked: [["gemini-3.1-pro", "google"]] });
+  assert.deepEqual(await opened({ provider: "antigravity" }, { session: "s1" }), { notes: ["The link asks for antigravity; this thread runs Claude."], picked: [] }, "without a model it switches no account");
 });
 
 test("what the machine sets is set before the thread's first prompt, a model of claude's menu once claude is up", async () => {
