@@ -1341,6 +1341,7 @@ async fn forward_team_box(hub: Arc<Hub>, account: Arc<Account>, machine: String,
         call,
         HubCall::Stage { .. }
             | HubCall::SlackReply { .. }
+            | HubCall::SlackDownload { .. }
             | HubCall::LinearCreate { .. }
             | HubCall::LinearTake { .. }
             | HubCall::RunSet { .. }
@@ -1378,6 +1379,7 @@ pub(crate) fn run_work(call: &HubCall) -> Option<(String, Subject)> {
         // An observability run's filing acts for its own subject, which has no Slack thread.
         HubCall::LinearCreate { connector, subject: Some(issue), .. } => Some((connector.clone(), Subject::LinearIssue { issue: issue.clone() })),
         HubCall::SlackReply { connector, channel, thread, .. }
+        | HubCall::SlackDownload { connector, channel, thread, .. }
         | HubCall::LinearCreate { connector, channel, thread, .. }
         | HubCall::LinearTake { connector, channel, thread, .. } => {
             Some((connector.clone(), Subject::SlackThread { channel: channel.clone(), thread: thread.clone() }))

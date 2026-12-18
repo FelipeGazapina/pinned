@@ -1,9 +1,100 @@
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 const API: &str = "https://slack.com/api/";
+/// Maximum size of one image attached to or downloaded from Slack (8 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 8 << 20;
+/// Maximum number of images attached to one Slack reply.
+pub const MAX_ATTACHMENTS: usize = 5;
+const IMAGE_EXTS: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+/// An image attached to a Slack reply or downloaded from a Slack thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct Attachment {
+    pub name: String,
+    /// Raw image bytes, base64-encoded.
+    pub data: String,
+}
+
+fn image_mime_for_name(name: &str) -> Option<&'static str> {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    IMAGE_EXTS.iter().find(|(e, _)| *e == ext).map(|(_, mime)| *mime)
+}
+
+fn is_allowed_image_mime(mime: &str) -> bool {
+    let mime = mime.trim().to_ascii_lowercase();
+    IMAGE_EXTS.iter().any(|(_, m)| *m == mime)
+}
+
+/// Reads and validates a local image file for uploading to Slack.
+pub fn load_attachment(path: &Path) -> Result<Attachment, String> {
+    if !path.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{} has no valid file name", path.display()))?.to_owned();
+    if image_mime_for_name(&name).is_none() {
+        return Err(format!("{name} is not a supported image: use png, jpg, jpeg, webp or gif"));
+    }
+    let size = std::fs::metadata(path).map_err(|e| format!("could not read {}: {e}", path.display()))?.len();
+    if size == 0 {
+        return Err(format!("{name} is empty"));
+    }
+    if size > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!("{name} is over {} MB, the largest image pinned attaches to Slack", MAX_ATTACHMENT_BYTES >> 20));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    Ok(Attachment { name, data: base64::engine::general_purpose::STANDARD.encode(bytes) })
+}
+
+/// Validates and decodes an image attachment at the hub boundary.
+pub fn decode_attachment(att: &Attachment) -> Result<(String, Vec<u8>), String> {
+    let base = att.name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if base.is_empty() || image_mime_for_name(base).is_none() {
+        return Err(format!("{:?} is not a supported image: use png, jpg, jpeg, webp or gif", att.name));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(att.data.trim()).map_err(|e| format!("{base} is not valid base64: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{base} is empty"));
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!("{base} is over {} MB, the largest image pinned attaches to Slack", MAX_ATTACHMENT_BYTES >> 20));
+    }
+    Ok((base.to_owned(), bytes))
+}
+
+/// Whether `channel` is a Slack direct message channel (ids start with `D`).
+pub fn is_dm_channel(channel: &str) -> bool {
+    channel.starts_with('D')
+}
+
+/// Appends the channel mention hint to the bot's first post in a channel or channel thread.
+/// Direct messages and posts that already mention `<@bot_user_id>` stay unchanged.
+pub fn with_mention_hint(channel: &str, bot_user_id: &str, text: &str) -> String {
+    let bot_user_id = bot_user_id.trim();
+    if is_dm_channel(channel) || bot_user_id.is_empty() {
+        return text.to_owned();
+    }
+    let mention = format!("<@{bot_user_id}>");
+    if text.contains(&mention) {
+        return text.to_owned();
+    }
+    let body = text.trim_end();
+    if body.is_empty() {
+        format!("_To continue talking with me in this thread, mention {mention} in your reply._")
+    } else {
+        format!("{body}\n\n_To continue talking with me in this thread, mention {mention} in your reply._")
+    }
+}
 /// How far back a channel's history is read to find threads that got a new reply. A thread
 /// older than this, or past the newest `HISTORY_PAGES` pages, that gets a new mention or reply
 /// is missed. Slack's history lists only top-level messages, each with its thread's latest reply,
@@ -751,6 +842,25 @@ fn user_ids(messages: &Value) -> Vec<String> {
     ids
 }
 
+/// Formats raster image attachments carried by a Slack message so the session sees their file ids
+/// and can fetch them with `pinned slack download <id>`.
+fn image_attachment_lines(message: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for file in message["files"].as_array().into_iter().flatten() {
+        let Some(id) = file["id"].as_str().filter(|id| !id.trim().is_empty()) else { continue };
+        let mime = file["mimetype"].as_str().unwrap_or_default();
+        let name = file["name"].as_str().or(file["title"].as_str()).unwrap_or("image");
+        if !is_allowed_image_mime(mime) && image_mime_for_name(name).is_none() {
+            continue;
+        }
+        let kb = file["size"].as_u64().map(|b| format!(", {} KB", (b + 1023) / 1024)).unwrap_or_default();
+        let shown_mime = if mime.is_empty() { image_mime_for_name(name).unwrap_or("image") } else { mime };
+        let safe_name = crate::pinned_lines::flat(name, 80);
+        out.push(format!("[attached image: {safe_name} (id: {id}, {shown_mime}{kb})]"));
+    }
+    out
+}
+
 /// The thread's messages with user ids replaced by the names in `names`.
 fn posts(messages: &Value, names: &HashMap<String, String>) -> Vec<Post> {
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
@@ -766,6 +876,13 @@ fn posts(messages: &Value, names: &HashMap<String, String>) -> Vec<Post> {
             let mut text = m["text"].as_str().unwrap_or_default().to_owned();
             for (id, n) in names {
                 text = text.replace(&format!("<@{id}>"), &format!("@{n}"));
+            }
+            let images = image_attachment_lines(m);
+            if !images.is_empty() {
+                if !text.trim().is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&images.join("\n"));
             }
             Post { ts: m["ts"].as_str().unwrap_or_default().to_owned(), author, text }
         })
@@ -803,6 +920,156 @@ pub async fn permalink(token: &str, channel: &str, thread: &str) -> Result<Strin
 
 pub async fn post(token: &str, channel: &str, thread: &str, text: &str) -> Result<(), String> {
     write(token, "chat.postMessage", json!({ "channel": channel, "thread_ts": thread, "text": text })).await.map(drop)
+}
+
+/// Posts `text` in `thread`, attaching `files` via Slack's external upload flow when present.
+pub async fn post_with_files(token: &str, channel: &str, thread: &str, text: &str, files: &[Attachment]) -> Result<(), String> {
+    if files.is_empty() {
+        return post(token, channel, thread, text).await;
+    }
+    if files.len() > MAX_ATTACHMENTS {
+        return Err(format!("at most {MAX_ATTACHMENTS} images may be attached to one Slack reply"));
+    }
+    let scope_err = |e: String| {
+        if e == "Slack: missing_scope" {
+            "Slack won't let the bot upload files: add the files:write scope to the Slack app and reinstall it".to_owned()
+        } else {
+            e
+        }
+    };
+    let client = reqwest::Client::new();
+    let mut completed = Vec::with_capacity(files.len());
+    for att in files {
+        let (name, bytes) = decode_attachment(att)?;
+        let len = bytes.len().to_string();
+        let meta = call(token, "files.getUploadURLExternal", &[("filename", &name), ("length", &len)]).await.map_err(scope_err)?;
+        let upload_url = meta["upload_url"].as_str().filter(|u| !u.is_empty()).ok_or_else(|| "Slack returned no upload_url".to_owned())?;
+        let file_id = meta["file_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| "Slack returned no file_id".to_owned())?;
+        let resp = client
+            .post(upload_url)
+            .timeout(crate::connectors::CALL_TIMEOUT)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| format!("Slack file upload failed for {name}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Slack file upload failed for {name}: HTTP {}", resp.status()));
+        }
+        completed.push(json!({ "id": file_id, "title": name }));
+    }
+    write(
+        token,
+        "files.completeUploadExternal",
+        json!({ "files": completed, "channel_id": channel, "thread_ts": thread, "initial_comment": text }),
+    )
+    .await
+    .map_err(scope_err)
+    .map(drop)
+}
+
+/// Whether `url` belongs to an official Slack file host (or the active dev/test loopback API root),
+/// so Bearer tokens are never sent to arbitrary external hosts.
+pub fn is_slack_file_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    let root = api_root();
+    if root != API {
+        if let Ok(dev) = reqwest::Url::parse(&root) {
+            if parsed.scheme() == dev.scheme() && parsed.host_str() == dev.host_str() && parsed.port_or_known_default() == dev.port_or_known_default() {
+                return true;
+            }
+        }
+    }
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false };
+    let host = host.to_ascii_lowercase();
+    host == "slack.com" || host.ends_with(".slack.com") || host.ends_with(".slack-edge.com")
+}
+
+/// Checks whether a `files.info` object lists `expected_channel` among its shared channels when
+/// channel membership is reported.
+fn file_in_channel(file: &Value, expected_channel: &str) -> bool {
+    let lists = [&file["channels"], &file["groups"], &file["ims"]];
+    let any_listed = lists.iter().any(|l| l.as_array().is_some_and(|a| !a.is_empty()))
+        || file["shares"]["public"].as_object().is_some_and(|m| !m.is_empty())
+        || file["shares"]["private"].as_object().is_some_and(|m| !m.is_empty());
+    if !any_listed {
+        return true;
+    }
+    lists.iter().any(|l| l.as_array().is_some_and(|a| a.iter().any(|c| c.as_str() == Some(expected_channel))))
+        || file["shares"]["public"].as_object().is_some_and(|m| m.contains_key(expected_channel))
+        || file["shares"]["private"].as_object().is_some_and(|m| m.contains_key(expected_channel))
+}
+
+/// Downloads an image attached to `expected_channel` by its Slack `file_id`. Refuses non-images,
+/// oversized files, files outside `expected_channel`, and never sends the bot token to non-Slack hosts.
+pub async fn download_file(token: &str, file_id: &str, expected_channel: &str) -> Result<Attachment, String> {
+    let file_id = file_id.trim();
+    if file_id.is_empty() || !file_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("invalid Slack file id {file_id:?}"));
+    }
+    let info = match call(token, "files.info", &[("file", file_id)]).await {
+        Ok(body) => body,
+        Err(e) if e == "Slack: missing_scope" => {
+            return Err("Slack won't let the bot read files: add the files:read scope to the Slack app and reinstall it".into())
+        }
+        Err(e) => return Err(e),
+    };
+    let file = &info["file"];
+    if !file_in_channel(file, expected_channel) {
+        return Err(format!("Slack file {file_id} does not belong to this channel"));
+    }
+    let name = file["name"].as_str().or(file["title"].as_str()).unwrap_or("image.png").to_owned();
+    let mime = file["mimetype"].as_str().unwrap_or_default();
+    if !is_allowed_image_mime(mime) && image_mime_for_name(&name).is_none() {
+        return Err(format!("{name} is not a supported image (mimetype {mime:?})"));
+    }
+    if file["size"].as_u64().is_some_and(|s| s > MAX_ATTACHMENT_BYTES as u64) {
+        return Err(format!("{name} is over {} MB, the largest image pinned downloads from Slack", MAX_ATTACHMENT_BYTES >> 20));
+    }
+    let url = file["url_private_download"]
+        .as_str()
+        .or_else(|| file["url_private"].as_str())
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| format!("Slack returned no download URL for {file_id}"))?;
+    if !is_slack_file_host(url) {
+        return Err(format!("refused to send Slack token to non-Slack host for {file_id}"));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::connectors::CALL_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut current = url.to_owned();
+    let mut send_auth = true;
+    for _ in 0..5 {
+        let mut req = client.get(&current);
+        if send_auth && is_slack_file_host(&current) {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(|e| format!("Slack file download failed for {file_id}: {e}"))?;
+        if resp.status().is_redirection() {
+            let loc = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).ok_or("Slack file redirect missing Location")?;
+            let next = reqwest::Url::parse(&current).and_then(|base| base.join(loc)).map_err(|e| e.to_string())?.to_string();
+            send_auth = is_slack_file_host(&next);
+            current = next;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("Slack file download failed for {file_id}: HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("could not read Slack file {file_id}: {e}"))?;
+        if bytes.is_empty() {
+            return Err(format!("Slack file {file_id} was empty"));
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!("{name} is over {} MB, the largest image pinned downloads from Slack", MAX_ATTACHMENT_BYTES >> 20));
+        }
+        let final_name = if image_mime_for_name(&name).is_some() { name } else { format!("{name}.png") };
+        return Ok(Attachment { name: final_name, data: base64::engine::general_purpose::STANDARD.encode(bytes) });
+    }
+    Err(format!("too many redirects downloading Slack file {file_id}"))
 }
 
 /// A new message in `channel`, not in a thread.
@@ -1261,5 +1528,67 @@ mod tests {
         let root = api_root();
         std::env::remove_var(RETIRED);
         assert_eq!(root, "https://slack.com/api/");
+    }
+
+    #[test]
+    fn mention_hint_appends_in_channels_skips_dms_and_does_not_duplicate() {
+        let hinted = with_mention_hint("C0BUGS01", "U0BOT123", "Looking into this.");
+        assert_eq!(hinted, "Looking into this.\n\n_To continue talking with me in this thread, mention <@U0BOT123> in your reply._");
+        assert_eq!(with_mention_hint("C0BUGS01", "U0BOT123", &hinted), hinted, "already has mention");
+        assert_eq!(with_mention_hint("D0123DM", "U0BOT123", "Direct message."), "Direct message.", "DMs need no mention");
+        assert_eq!(with_mention_hint("C0BUGS01", "", "No bot id."), "No bot id.");
+    }
+
+    #[test]
+    fn attachments_validate_images_and_reject_svg_empty_or_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNGdata").unwrap();
+        let att = load_attachment(&png).unwrap();
+        assert_eq!(att.name, "shot.png");
+        let (name, bytes) = decode_attachment(&att).unwrap();
+        assert_eq!((name.as_str(), bytes.as_slice()), ("shot.png", b"\x89PNGdata".as_slice()));
+
+        let svg = dir.path().join("bad.svg");
+        std::fs::write(&svg, b"<svg/>").unwrap();
+        assert!(load_attachment(&svg).unwrap_err().contains("not a supported image"));
+
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(load_attachment(&empty).unwrap_err().contains("empty"));
+        assert!(load_attachment(&dir.path().join("missing.png")).unwrap_err().contains("not a file"));
+    }
+
+    #[test]
+    fn posts_surface_raster_image_attachments_and_skip_svg_or_pdf() {
+        let messages = json!([
+            {
+                "ts": "1.1", "user": "U1", "text": "Button is clipped",
+                "files": [
+                    { "id": "F01IMG", "name": "clip.png", "mimetype": "image/png", "size": 2048 },
+                    { "id": "F02SVG", "name": "icon.svg", "mimetype": "image/svg+xml", "size": 512 },
+                    { "id": "F03PDF", "name": "spec.pdf", "mimetype": "application/pdf", "size": 4096 }
+                ]
+            }
+        ]);
+        let names = HashMap::from([("U1".to_owned(), "Chris".to_owned())]);
+        let parsed = posts(&messages, &names);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "Button is clipped\n[attached image: clip.png (id: F01IMG, image/png, 2 KB)]");
+    }
+
+    #[test]
+    fn slack_file_host_and_channel_checks_guard_downloads() {
+        let _guard = lock_api();
+        set_api_root(None);
+        assert!(is_slack_file_host("https://files.slack.com/files-pri/T1-F1/download/shot.png"));
+        assert!(is_slack_file_host("https://a.slack-edge.com/img.png"));
+        assert!(!is_slack_file_host("http://files.slack.com/insecure.png"));
+        assert!(!is_slack_file_host("https://evil.example.com/steal"));
+        assert!(!is_slack_file_host("https://slack.com.evil.example/steal"));
+
+        let file = json!({ "channels": ["C0BUGS01"] });
+        assert!(file_in_channel(&file, "C0BUGS01"));
+        assert!(!file_in_channel(&file, "C0OTHER"));
     }
 }

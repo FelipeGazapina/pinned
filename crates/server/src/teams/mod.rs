@@ -375,6 +375,7 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         // A workflow session's callbacks, which only its machine sends.
         | HubCall::Stage { .. }
         | HubCall::SlackReply { .. }
+        | HubCall::SlackDownload { .. }
         | HubCall::LinearCreate { .. }
         | HubCall::LinearTake { .. }
         | HubCall::RunSet { .. }

@@ -720,14 +720,53 @@ fn subject() -> Result<Subject, String> {
     }
 }
 
-/// Runs when a Slack connector's session calls `pinned slack reply <text>`: asks the harness to
-/// post `text` in the session's thread and returns what the harness answered.
+/// Runs when a Slack connector's session calls:
+/// - `pinned slack reply [--file <image>]... <text>`: posts `text` (and optional images) in the thread.
+/// - `pinned slack download <file_id>`: downloads an image attachment from the thread into a private local folder and prints its path.
 pub fn slack(args: &[String]) -> Reply {
-    let text = match args {
-        [verb, text @ ..] if verb == "reply" && !text.is_empty() => text.join(" "),
-        _ => return Err(format!("usage: pinned {SLACK_SUBCOMMAND} reply <text>")),
-    };
-    ask(Message::SlackReply { connector: env(CONNECTOR_ENV)?, channel: env(SLACK_CHANNEL_ENV)?, thread: env(SLACK_THREAD_ENV)?, text })
+    let usage = || format!("usage: pinned {SLACK_SUBCOMMAND} reply [--file <image>]... <text> | download <file_id>");
+    match args {
+        [verb, rest @ ..] if verb == "reply" => {
+            let mut files = vec![];
+            let mut text_parts = vec![];
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--file" {
+                    let path = iter.next().ok_or_else(usage)?;
+                    if files.len() >= crate::slack::MAX_ATTACHMENTS {
+                        return Err(format!("at most {} images may be attached to one Slack reply", crate::slack::MAX_ATTACHMENTS));
+                    }
+                    files.push(crate::slack::load_attachment(Path::new(path))?);
+                } else {
+                    text_parts.push(arg.as_str());
+                }
+            }
+            if text_parts.is_empty() {
+                return Err(usage());
+            }
+            ask(Message::SlackReply {
+                connector: env(CONNECTOR_ENV)?,
+                channel: env(SLACK_CHANNEL_ENV)?,
+                thread: env(SLACK_THREAD_ENV)?,
+                text: text_parts.join(" "),
+                files,
+            })
+        }
+        [verb, file_id] if verb == "download" && !file_id.trim().is_empty() => {
+            let raw = ask(Message::SlackDownload {
+                connector: env(CONNECTOR_ENV)?,
+                channel: env(SLACK_CHANNEL_ENV)?,
+                thread: env(SLACK_THREAD_ENV)?,
+                file_id: file_id.trim().to_owned(),
+            })?;
+            let att: crate::slack::Attachment = serde_json::from_str(&raw).map_err(|e| format!("bad Slack download response: {e}"))?;
+            let (name, bytes) = crate::slack::decode_attachment(&att)?;
+            let dir = std::env::temp_dir().join("pinned-slack-downloads");
+            let saved = crate::uploads::save(&dir, &name, &bytes)?;
+            Ok(saved.display().to_string())
+        }
+        _ => Err(usage()),
+    }
 }
 
 /// Runs when a Slack connector's session calls `pinned linear create [--assignee <who>] <title>
@@ -926,7 +965,18 @@ mod tests {
             Message::Stage { connector, subject: Subject::SlackThread { channel, thread }, stage } => {
                 Ok(format!("{connector} moved the issue of {channel}:{thread} to {stage:?}"))
             }
-            Message::SlackReply { connector, channel, thread, text } => Ok(format!("{connector} posted {text:?} in {channel}:{thread}")),
+            Message::SlackReply { connector, channel, thread, text, files } => {
+                if files.is_empty() {
+                    Ok(format!("{connector} posted {text:?} in {channel}:{thread}"))
+                } else {
+                    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+                    Ok(format!("{connector} posted {text:?} with {names:?} in {channel}:{thread}"))
+                }
+            }
+            Message::SlackDownload { file_id, .. } => {
+                let att = crate::slack::Attachment { name: format!("{file_id}.png"), data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"\x89PNG") };
+                Ok(serde_json::to_string(&att).unwrap())
+            }
             Message::LinearCreate { connector, subject: Some(subject), channel, thread, title, .. } => {
                 Ok(format!("{connector} filed {title:?} for {subject} with {channel:?}:{thread:?}"))
             }
@@ -975,8 +1025,23 @@ mod tests {
             slack(&args(&["reply", "It's *fixed* in v2"])),
             Ok("c1 posted \"It's *fixed* in v2\" in C0123ABCD:1792400050.000200".to_owned())
         );
-        assert_eq!(slack(&args(&["reply"])), Err("usage: pinned slack reply <text>".to_owned()));
-        assert_eq!(slack(&args(&["post", "hi"])), Err("usage: pinned slack reply <text>".to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("preview.png");
+        std::fs::write(&shot, b"\x89PNGpreview").unwrap();
+        let bad_svg = dir.path().join("bad.svg");
+        std::fs::write(&bad_svg, b"<svg/>").unwrap();
+        assert_eq!(
+            slack(&args(&["reply", "--file", shot.to_str().unwrap(), "Preview ready"])),
+            Ok("c1 posted \"Preview ready\" with [\"preview.png\"] in C0123ABCD:1792400050.000200".to_owned())
+        );
+        assert!(slack(&args(&["reply", "--file", bad_svg.to_str().unwrap(), "Preview"])).unwrap_err().contains("not a supported image"));
+        let downloaded = slack(&args(&["download", "F01IMG"])).unwrap();
+        assert!(Path::new(&downloaded).is_file(), "{downloaded}");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), b"\x89PNG");
+        let _ = std::fs::remove_file(&downloaded);
+        let expected_usage = "usage: pinned slack reply [--file <image>]... <text> | download <file_id>".to_owned();
+        assert_eq!(slack(&args(&["reply"])), Err(expected_usage.clone()));
+        assert_eq!(slack(&args(&["post", "hi"])), Err(expected_usage));
 
         assert_eq!(stage(Some("review")), Ok("c1 moved the issue of C0123ABCD:1792400050.000200 to Review".to_owned()));
         assert_eq!(

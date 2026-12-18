@@ -336,7 +336,7 @@ pub trait Local: Send + Sync {
 fn copy_answers_while_up(call: &HubCall, local: &dyn Local) -> bool {
     match call {
         HubCall::GetSettings | HubCall::ListMcpServers | HubCall::LoadMcpServers | HubCall::GetTastes => true,
-        HubCall::Stage { .. } | HubCall::SlackReply { .. } | HubCall::LinearCreate { .. } | HubCall::LinearTake { .. } | HubCall::RunSet { .. } => {
+        HubCall::Stage { .. } | HubCall::SlackReply { .. } | HubCall::SlackDownload { .. } | HubCall::LinearCreate { .. } | HubCall::LinearTake { .. } | HubCall::RunSet { .. } => {
             local.own_callback(call)
         }
         _ => false,
@@ -398,7 +398,8 @@ impl Link {
     pub fn forward(&self, message: Message) -> Result<String, String> {
         let call = match message {
             Message::Stage { connector, subject, stage } => HubCall::Stage { connector, subject, stage },
-            Message::SlackReply { connector, channel, thread, text } => HubCall::SlackReply { connector, channel, thread, text },
+            Message::SlackReply { connector, channel, thread, text, files } => HubCall::SlackReply { connector, channel, thread, text, files },
+            Message::SlackDownload { connector, channel, thread, file_id } => HubCall::SlackDownload { connector, channel, thread, file_id },
             Message::LinearCreate { connector, channel, thread, title, description, assignee, subject } => {
                 HubCall::LinearCreate { connector, channel, thread, title, description, assignee, subject }
             }

@@ -7046,6 +7046,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "files": {
+                    "description": "Optional image attachments uploaded to the thread alongside `text`.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Attachment"
+                    }
                   }
                 },
                 "required": [
@@ -7054,6 +7061,34 @@
                   "channel",
                   "thread",
                   "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "slack_download"
+                  },
+                  "connector": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  },
+                  "file_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "connector",
+                  "channel",
+                  "thread",
+                  "file_id"
                 ]
               },
               {
@@ -9994,6 +10029,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -11657,6 +11696,23 @@
                 "type": "string",
                 "const": "review"
               }
+            ]
+          },
+          "Attachment": {
+            "description": "An image attached to a Slack reply or downloaded from a Slack thread.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "data": {
+                "description": "Raw image bytes, base64-encoded.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "data"
             ]
           },
           "AgentProject": {
@@ -23492,6 +23548,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "files": {
+                    "description": "Optional image attachments uploaded to the thread alongside `text`.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Attachment"
+                    }
                   }
                 },
                 "required": [
@@ -23500,6 +23563,34 @@
                   "channel",
                   "thread",
                   "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "slack_download"
+                  },
+                  "connector": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  },
+                  "file_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "connector",
+                  "channel",
+                  "thread",
+                  "file_id"
                 ]
               },
               {
@@ -26379,6 +26470,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -27975,6 +28070,23 @@
                 "type": "string",
                 "const": "review"
               }
+            ]
+          },
+          "Attachment": {
+            "description": "An image attached to a Slack reply or downloaded from a Slack thread.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "data": {
+                "description": "Raw image bytes, base64-encoded.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "data"
             ]
           },
           "AgentProject": {
@@ -35534,6 +35646,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "files": {
+                    "description": "Optional image attachments uploaded to the thread alongside `text`.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Attachment"
+                    }
                   }
                 },
                 "required": [
@@ -35542,6 +35661,34 @@
                   "channel",
                   "thread",
                   "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "slack_download"
+                  },
+                  "connector": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  },
+                  "file_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "connector",
+                  "channel",
+                  "thread",
+                  "file_id"
                 ]
               },
               {
@@ -38447,6 +38594,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -40119,6 +40270,23 @@
                 "type": "string",
                 "const": "review"
               }
+            ]
+          },
+          "Attachment": {
+            "description": "An image attached to a Slack reply or downloaded from a Slack thread.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "data": {
+                "description": "Raw image bytes, base64-encoded.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "data"
             ]
           },
           "AgentProject": {
@@ -48770,6 +48938,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "files": {
+                    "description": "Optional image attachments uploaded to the thread alongside `text`.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Attachment"
+                    }
                   }
                 },
                 "required": [
@@ -48778,6 +48953,34 @@
                   "channel",
                   "thread",
                   "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "slack_download"
+                  },
+                  "connector": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  },
+                  "file_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "connector",
+                  "channel",
+                  "thread",
+                  "file_id"
                 ]
               },
               {
@@ -51622,6 +51825,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -53227,6 +53434,23 @@
                 "type": "string",
                 "const": "review"
               }
+            ]
+          },
+          "Attachment": {
+            "description": "An image attached to a Slack reply or downloaded from a Slack thread.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "data": {
+                "description": "Raw image bytes, base64-encoded.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "data"
             ]
           },
           "AgentProject": {
@@ -61677,6 +61901,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -63743,6 +63971,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -73007,6 +73239,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -76282,6 +76518,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -87848,6 +88088,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -93776,6 +94020,10 @@
                 "description": "Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.",
                 "type": "boolean",
                 "default": false
+              },
+              "hinted": {
+                "description": "The bot already sent its first channel-thread reply (with the mention hint) in this thread.",
+                "type": "boolean"
               }
             },
             "required": [

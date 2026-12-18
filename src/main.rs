@@ -709,8 +709,11 @@ fn main() {
                         pinned_core::local_hub::SignedOut::Stage { connector, subject, stage } => tauri::async_runtime::block_on(
                             handle.state::<Arc<connectors::Connectors>>().stage(&connector, &subject, stage),
                         ),
-                        pinned_core::local_hub::SignedOut::SlackReply { connector, channel, thread, text } => tauri::async_runtime::block_on(
-                            handle.state::<Arc<connectors::Connectors>>().slack_reply(&connector, &channel, &thread, &text),
+                        pinned_core::local_hub::SignedOut::SlackReply { connector, channel, thread, text, files } => tauri::async_runtime::block_on(
+                            handle.state::<Arc<connectors::Connectors>>().slack_reply_with_files(&connector, &channel, &thread, &text, &files),
+                        ),
+                        pinned_core::local_hub::SignedOut::SlackDownload { connector, channel, thread, file_id } => tauri::async_runtime::block_on(
+                            handle.state::<Arc<connectors::Connectors>>().slack_download(&connector, &channel, &thread, &file_id),
                         ),
                         pinned_core::local_hub::SignedOut::LinearCreate { connector, channel, thread, title, description, assignee, subject } => {
                             tauri::async_runtime::block_on(handle.state::<Arc<connectors::Connectors>>().linear_create(

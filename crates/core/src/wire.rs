@@ -1540,7 +1540,21 @@ pub enum HubCall {
         subject: Subject,
         stage: Stage,
     },
-    SlackReply { connector: String, channel: String, thread: String, text: String },
+    SlackReply {
+        connector: String,
+        channel: String,
+        thread: String,
+        text: String,
+        /// Optional image attachments uploaded to the thread alongside `text`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<crate::slack::Attachment>,
+    },
+    SlackDownload {
+        connector: String,
+        channel: String,
+        thread: String,
+        file_id: String,
+    },
     LinearCreate {
         connector: String,
         channel: String,
@@ -3057,7 +3071,7 @@ mod tests {
             json!({ "type": "event", "event": { "kind": "exit", "tab": "tab-1" } }),
         );
         round_trip(
-            MachineFrame::Call { id: 7, call: HubCall::SlackReply { connector: "c2".into(), channel: "C1".into(), thread: "1.2".into(), text: "done".into() } },
+            MachineFrame::Call { id: 7, call: HubCall::SlackReply { connector: "c2".into(), channel: "C1".into(), thread: "1.2".into(), text: "done".into(), files: vec![] } },
             json!({ "type": "call", "id": 7, "call": { "cmd": "slack_reply", "connector": "c2", "channel": "C1", "thread": "1.2", "text": "done" } }),
         );
         round_trip(MachineFrame::Reply(Reply::new(3, Ok(json!("tab-4")))), json!({ "type": "reply", "id": 3, "ok": "tab-4" }));

@@ -210,15 +210,50 @@ const BUILD_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+/// Classification of a git worktree managed by pinned under `<repo>/.claude/worktrees/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeKind {
+    /// Temporary worktree created by `new_worktree` or `detached_worktree` (`pinned-*`).
+    PinnedTask,
+    /// Worktree created by a workflow connector session (`slack-*`, `gh-*`, `posthog-*`).
+    WorkflowRun,
+}
+
+/// Outcome of attempting to clean up a workflow worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupOutcome {
+    Removed,
+    AlreadyGone,
+    Preserved(crate::auto_archive::Keeps),
+    Refused,
+}
+
+/// Classifies `dir` when it sits under `<repo>/.claude/worktrees/` with a pinned-managed prefix.
+/// Main checkouts and user-named worktrees return None.
+pub fn worktree_kind(dir: &Path) -> Option<WorktreeKind> {
+    let name = dir.file_name().and_then(|n| n.to_str())?;
+    let parent = dir.parent()?;
+    if !parent.ends_with(".claude/worktrees") || history::project_of(dir) == dir {
+        return None;
+    }
+    if name.starts_with("pinned-") {
+        Some(WorktreeKind::PinnedTask)
+    } else if name.starts_with("slack-") || name.starts_with("gh-") || name.starts_with("posthog-") {
+        Some(WorktreeKind::WorkflowRun)
+    } else {
+        None
+    }
+}
+
 /// Whether `dir` is a temporary worktree `new_worktree` or `detached_worktree` made under
 /// `<repo>/.claude/worktrees/pinned-*`. Main checkouts and user-named worktrees return false.
 pub fn is_pinned_worktree(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
-    if !name.starts_with("pinned-") {
-        return false;
-    }
-    let Some(parent) = dir.parent() else { return false };
-    parent.ends_with(".claude/worktrees") && history::project_of(dir) != dir
+    worktree_kind(dir) == Some(WorktreeKind::PinnedTask)
+}
+
+/// Whether `dir` is a workflow worktree made under `<repo>/.claude/worktrees/{slack-,gh-,posthog-}*`.
+pub fn is_workflow_worktree(dir: &Path) -> bool {
+    worktree_kind(dir) == Some(WorktreeKind::WorkflowRun)
 }
 
 fn remove_build_dirs(dir: &Path) {
@@ -271,6 +306,41 @@ pub fn cleanup_worktree(dir: &Path, path: Option<&str>) -> bool {
         let _ = run(&root, path, "git", &["branch", "-D", &branch]);
     }
     removed
+}
+
+/// Deletes a workflow session's managed worktree (`slack-*`, `gh-*`, `posthog-*`), its regenerable
+/// build folders (`BUILD_DIRS`), and its temporary branch. When `force` is false, preserves any
+/// worktree with uncommitted changes or unpushed commits (`auto_archive::unpushed`). Refuses main
+/// checkouts and user-named worktrees. Idempotent when the folder is already gone.
+pub fn cleanup_workflow_worktree(dir: &Path, path: Option<&str>, force: bool) -> CleanupOutcome {
+    if !is_workflow_worktree(dir) {
+        return CleanupOutcome::Refused;
+    }
+    let root = history::project_of(dir);
+    if !dir.exists() {
+        let _ = run(&root, path, "git", &["worktree", "prune"]);
+        return CleanupOutcome::AlreadyGone;
+    }
+    if !force {
+        if let Some(keeps) = crate::auto_archive::unpushed(dir, path) {
+            return CleanupOutcome::Preserved(keeps);
+        }
+    }
+    let branch = run(dir, path, "git", &["symbolic-ref", "--short", "-q", "HEAD"]).map(|b| b.trim().to_owned()).unwrap_or_default();
+    remove_build_dirs(dir);
+    let removed = run(&root, path, "git", &["worktree", "remove", "--force", &dir.display().to_string()]).is_ok()
+        || (std::fs::remove_dir_all(dir).is_ok() && {
+            let _ = run(&root, path, "git", &["worktree", "prune"]);
+            true
+        });
+    let safe_branch = branch.starts_with("worktree-slack-")
+        || branch.starts_with("worktree-gh-")
+        || branch.starts_with("worktree-posthog-")
+        || branch.starts_with("pinned/");
+    if removed && safe_branch {
+        let _ = run(&root, path, "git", &["branch", "-D", &branch]);
+    }
+    if removed { CleanupOutcome::Removed } else { CleanupOutcome::Preserved(crate::auto_archive::Keeps::Unknown) }
 }
 
 /// One step of the header's Git action, which the page runs in order to show where it is.
@@ -551,6 +621,57 @@ mod tests {
         assert!(named.exists());
         assert!(!is_pinned_worktree(&repo));
         assert!(!cleanup_worktree(&repo, None), "main checkout is untouched");
+        assert!(repo.exists());
+    }
+
+    #[test]
+    fn cleanup_workflow_worktree_removes_clean_pushed_preserves_dirty_or_ahead_and_forces_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        git(dir.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Clean pushed workflow worktree with build dirs is removed.
+        let wt = named_worktree(&repo, "slack-1792400050-000200").unwrap();
+        assert!(is_workflow_worktree(&wt));
+        git(&wt, &["push", "-q", "-u", "origin", "worktree-slack-1792400050-000200"]);
+        std::fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        std::fs::write(wt.join("node_modules/pkg/a.js"), "x").unwrap();
+        std::fs::create_dir_all(wt.join(".next/cache")).unwrap();
+        std::fs::write(wt.join(".next/cache/b"), "y").unwrap();
+        // Dirty worktree is preserved when force=false (even with build dirs untracked? add .gitignore for build dirs).
+        std::fs::write(wt.join(".gitignore"), "node_modules/\n.next/\n").unwrap();
+        git(&wt, &["add", ".gitignore"]);
+        git(&wt, &["commit", "-q", "-m", "ignore builds"]);
+        assert_eq!(cleanup_workflow_worktree(&wt, None, false), CleanupOutcome::Preserved(crate::auto_archive::Keeps::Ahead));
+        assert!(wt.exists(), "unpushed commits are preserved");
+
+        git(&wt, &["push", "-q"]);
+        assert_eq!(cleanup_workflow_worktree(&wt, None, false), CleanupOutcome::Removed);
+        assert!(!wt.exists(), "clean pushed workflow worktree and builds are deleted");
+        assert!(!of(&repo, None).unwrap().refs.iter().any(|r| r.name == "worktree-slack-1792400050-000200"));
+        assert_eq!(cleanup_workflow_worktree(&wt, None, false), CleanupOutcome::AlreadyGone, "idempotent rerun");
+
+        // Dirty worktree is preserved with force=false and removed with force=true (explicit cancel).
+        let wt2 = named_worktree(&repo, "slack-1792400099-000100").unwrap();
+        std::fs::write(wt2.join("wip.txt"), "uncommitted").unwrap();
+        assert_eq!(cleanup_workflow_worktree(&wt2, None, false), CleanupOutcome::Preserved(crate::auto_archive::Keeps::Dirty));
+        assert!(wt2.exists());
+        assert_eq!(cleanup_workflow_worktree(&wt2, None, true), CleanupOutcome::Removed);
+        assert!(!wt2.exists());
+
+        // Main checkout and user-named worktrees are always refused.
+        let manual = named_worktree(&repo, "meu-experimento").unwrap();
+        assert_eq!(cleanup_workflow_worktree(&manual, None, true), CleanupOutcome::Refused);
+        assert!(manual.exists());
+        assert_eq!(cleanup_workflow_worktree(&repo, None, true), CleanupOutcome::Refused);
         assert!(repo.exists());
     }
 

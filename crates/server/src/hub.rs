@@ -1404,8 +1404,11 @@ impl Hub {
                 }
                 (json(c().await?.stage(&connector, &subject, stage).await?), false)
             }
-            HubCall::SlackReply { connector, channel, thread, text } => {
-                (json(c().await?.slack_reply(&connector, &channel, &thread, &text).await?), false)
+            HubCall::SlackReply { connector, channel, thread, text, files } => {
+                (json(c().await?.slack_reply_with_files(&connector, &channel, &thread, &text, &files).await?), false)
+            }
+            HubCall::SlackDownload { connector, channel, thread, file_id } => {
+                (json(c().await?.slack_download(&connector, &channel, &thread, &file_id).await?), false)
             }
             HubCall::LinearCreate { connector, channel, thread, title, description, assignee, subject } => {
                 (json(c().await?.linear_create(&connector, &channel, &thread, subject.as_deref(), &title, &description, &assignee).await?), true)

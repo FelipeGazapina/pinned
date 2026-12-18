@@ -84,6 +84,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         // it, its own task records and tabs, and a team's box asking the team's people.
         HubCall::Stage { .. }
         | HubCall::SlackReply { .. }
+        | HubCall::SlackDownload { .. }
         | HubCall::LinearCreate { .. }
         | HubCall::LinearTake { .. }
         | HubCall::RunSet { .. }

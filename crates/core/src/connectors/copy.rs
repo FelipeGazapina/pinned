@@ -738,7 +738,7 @@ mod tests {
         zebra.since = "2026-01-01T00:00:00Z".into();
         zebra.handled = vec!["ISSUE-1".into()];
         zebra.created.insert("C9:1".into(), Filed { id: "i1".into(), identifier: "ENG-1".into(), url: "https://linear.app/eng-1".into() });
-        zebra.followed.insert("C9:1".into(), Followed { cursor: "2".into(), seen: Some("3".into()), replied: true });
+        zebra.followed.insert("C9:1".into(), Followed { cursor: "2".into(), seen: Some("3".into()), replied: true, hinted: false });
         zebra.paged.insert("C9:1".into(), Paged { at: "2026-01-02T00:00:00Z".into(), ping: true });
         let alpha = workflow("c1", "Alpha", "/work/alpha");
         let second = "xoxb-round-trip-second-SSSS";

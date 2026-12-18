@@ -602,6 +602,7 @@ impl link::Local for Standby {
             HubCall::Stage { connector, subject, .. } | HubCall::RunSet { connector, subject, .. } => self.connectors.has_run(connector, subject),
             HubCall::LinearCreate { connector, subject: Some(issue), .. } => self.connectors.has_run(connector, &Subject::LinearIssue { issue: issue.clone() }),
             HubCall::SlackReply { connector, channel, thread, .. }
+            | HubCall::SlackDownload { connector, channel, thread, .. }
             | HubCall::LinearCreate { connector, channel, thread, .. }
             | HubCall::LinearTake { connector, channel, thread, .. } => {
                 self.connectors.has_run(connector, &Subject::SlackThread { channel: channel.clone(), thread: thread.clone() })
@@ -640,7 +641,7 @@ fn stamp_diff(edited: &mut BTreeMap<Item, u64>, base: &BTreeMap<Item, Version>, 
 fn is_callback(call: &HubCall) -> bool {
     matches!(
         call,
-        HubCall::Stage { .. } | HubCall::SlackReply { .. } | HubCall::LinearCreate { .. } | HubCall::LinearTake { .. } | HubCall::RunSet { .. }
+        HubCall::Stage { .. } | HubCall::SlackReply { .. } | HubCall::SlackDownload { .. } | HubCall::LinearCreate { .. } | HubCall::LinearTake { .. } | HubCall::RunSet { .. }
     )
 }
 

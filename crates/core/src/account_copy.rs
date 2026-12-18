@@ -341,7 +341,12 @@ fn earlier_filed(a: &Filed, b: &Filed) -> Filed {
 
 fn further_followed(a: &Followed, b: &Followed) -> Followed {
     let further = if a.cursor >= b.cursor { a } else { b };
-    Followed { cursor: further.cursor.clone(), seen: later_seen(a.seen.as_deref(), b.seen.as_deref()), replied: a.replied || b.replied }
+    Followed {
+        cursor: further.cursor.clone(),
+        seen: later_seen(a.seen.as_deref(), b.seen.as_deref()),
+        replied: a.replied || b.replied,
+        hinted: a.hinted || b.hinted,
+    }
 }
 
 fn later_seen(a: Option<&str>, b: Option<&str>) -> Option<String> {
@@ -617,7 +622,7 @@ mod tests {
     }
 
     fn followed(rng: &mut Rng) -> Followed {
-        Followed { cursor: format!("170000000{}.00010{}", rng.below(4), rng.below(3)), seen: (rng.below(2) == 0).then(|| format!("170000000{}.000200", rng.below(3))), replied: rng.below(2) == 0 }
+        Followed { cursor: format!("170000000{}.00010{}", rng.below(4), rng.below(3)), seen: (rng.below(2) == 0).then(|| format!("170000000{}.000200", rng.below(3))), replied: rng.below(2) == 0, hinted: rng.below(2) == 0 }
     }
 
     fn paged(rng: &mut Rng) -> Paged {

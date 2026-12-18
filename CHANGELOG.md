@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.4 (2026-12-18)
+
+### Added
+
+- `pinned evidence` now supports proof photos (`png`, `jpg`, `jpeg`, `webp`, `gif`) and multiple files in one `## Proof` pull request comment (embedded inline, without requiring `ffmpeg`), in addition to videos.
+- Slack workflow sessions can now attach screenshots directly in a thread (`pinned slack reply --file <image>... "<message>"`), download image attachments shared by people in the thread (`pinned slack download <file_id>`), automatically append a mention hint (`<@bot>`) on the bot's first reply in a channel thread, and post a single queued notice in Slack when a machine holds a session for low memory.
+- Workflow worktrees (`slack-*`, `gh-*`, `posthog-*`) and temporary proof/download folders now clean up automatically with build caches once archived and pushed (preserving dirty or unpushed work), and non-router `SlackMessage` workflows resume closed threads through fallback.
+
 ## 0.19.3 (2026-12-17)
 
 ### Added

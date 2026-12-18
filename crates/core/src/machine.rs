@@ -4253,6 +4253,31 @@ impl Machine {
         }
     }
 
+    /// Cleans up a workflow worktree when `cleanup_worktrees` is enabled for its project and no
+    /// open tab uses it. Preserves dirty or unpushed worktrees.
+    fn cleanup_workflow_dir(&self, cwd: &Path) {
+        if !branches::is_workflow_worktree(cwd) {
+            return;
+        }
+        let project = history::project_of(cwd);
+        if !self.tastes().resolve(&captain_scope(&project)).cleanup_worktrees {
+            return;
+        }
+        let in_use = self.tabs.lock().unwrap().values().any(|t| t.cwd == cwd || t.made.as_deref() == Some(cwd));
+        if in_use {
+            return;
+        }
+        match branches::cleanup_workflow_worktree(cwd, self.launch.path_env.as_deref(), false) {
+            branches::CleanupOutcome::Removed => {
+                eprintln!("pinned: cleaned workflow worktree {}", cwd.display());
+            }
+            branches::CleanupOutcome::Preserved(keeps) => {
+                eprintln!("pinned: preserved workflow worktree {} ({keeps})", cwd.display());
+            }
+            branches::CleanupOutcome::AlreadyGone | branches::CleanupOutcome::Refused => {}
+        }
+    }
+
     /// Moves the tab to the folder at `path`, recorded as a project, and returns it canonical.
     /// The next `start_claude` runs there.
     pub fn set_folder(&self, tab: &str, path: &str) -> Result<String, String> {
@@ -4969,8 +4994,11 @@ impl Machine {
                 continue;
             }
             eprintln!("pinned: auto-archived {} ({})", view.id, view.title.as_deref().or(view.prompt_title.as_deref()).unwrap_or("untitled"));
+            self.cleanup_workflow_dir(Path::new(&view.cwd));
             archived.push(view.id);
         }
+        crate::evidence::sweep_stale_staging(&std::env::temp_dir());
+        crate::uploads::sweep(&std::env::temp_dir().join("pinned-slack-downloads"));
         if !archived.is_empty() {
             self.emit_tabs();
         }

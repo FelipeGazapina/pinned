@@ -68,7 +68,7 @@ impl Settings {
 
     /// The grace period that applies to `tab`, in minutes.
     fn grace_of(&self, tab: &TabView) -> Option<u32> {
-        if tab.role == Some(Role::Worker) {
+        if tab.role == Some(Role::Worker) || tab.connector.is_some() {
             self.workers
         } else {
             self.sessions
@@ -335,6 +335,9 @@ mod tests {
         assert_eq!(verdict(&user, &[], 0, &Settings { workers: None, sessions: Some(120) }), Some(Keeps::Grace), "two hours, idle for 40 minutes");
         assert_eq!(verdict(&user, &[], 0, &Settings { workers: None, sessions: Some(10) }), None);
         assert_eq!(verdict(&tab(), &delivered, 0, &Settings { workers: None, sessions: Some(10) }), Some(Keeps::Off), "never, for workers");
+        let mut workflow_tab = user;
+        workflow_tab.connector = Some("wf-slack".into());
+        assert_eq!(verdict(&workflow_tab, &[], 0, &defaults), None, "workflow tabs use the workers grace period by default");
     }
 
     #[test]

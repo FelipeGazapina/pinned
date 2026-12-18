@@ -1044,6 +1044,9 @@ pub struct Followed {
     /// Someone mentioned the bot in the thread after its session started, which `Fix::Ask` waits for.
     #[serde(default)]
     pub replied: bool,
+    /// The bot already sent its first channel-thread reply (with the mention hint) in this thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hinted: bool,
 }
 
 /// A Linear issue a Slack thread's session filed.
@@ -1873,7 +1876,7 @@ impl Store {
                 Found::Mention { channel, channel_name, mention, posts } => {
                     let Some(connector) = self.claim_thread(&id, &key) else { continue };
                     let cursor = posts.last().map_or_else(|| mention.thread.clone(), |p| p.ts.clone());
-                    connector.followed.insert(key.clone(), Followed { cursor, seen: None, replied: false });
+                    connector.followed.insert(key.clone(), Followed { cursor, seen: None, replied: false, hinted: false });
                     let note = mention_note(&mention, now);
                     let run = thread_session(connector, &channel, &channel_name, &mention.thread, &posts, note, exe, framed);
                     settled.work.push(Work::Run(Run { mentioned: vec![mention.ts], ..run }));
@@ -1928,7 +1931,7 @@ impl Store {
                     let framed = team || self.reads_apps(&workflow);
                     let Some(target) = self.claim_thread(&workflow, &key) else { continue };
                     let cursor = posts.last().map_or_else(|| thread.clone(), |p| p.ts.clone());
-                    target.followed.insert(key.clone(), Followed { cursor, seen: None, replied: false });
+                    target.followed.insert(key.clone(), Followed { cursor, seen: None, replied: false, hinted: false });
                     let run = thread_session(target, &channel, &channel_name, &thread, &posts, Some(&note), exe, framed);
                     settled.work.push(Work::Run(Run { mentioned: vec![thread.clone()], ..run }));
                     self.record_thread_bot(&key, &bot);
@@ -3814,6 +3817,12 @@ pub struct Connectors {
     checks_state: Mutex<HashMap<String, github::ChecksState>>,
     /// Earliest retry timestamp for GitHub runs that failed pre-session (`Session::None`), keyed by `(workflow_id, subject_key)`.
     pre_session_retry_after: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+    /// Threads that already received the bot's first-post mention hint (`<channel>:<thread>`).
+    hinted_threads: Mutex<std::collections::HashSet<String>>,
+    /// Slack threads already notified once that the machine is waiting for free memory (`<channel>:<thread>`).
+    memory_notified: Mutex<std::collections::HashSet<String>>,
+    /// Idempotency keys of Slack replies with attachments posted in this process.
+    sent_file_replies: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -3998,6 +4007,9 @@ impl Connectors {
             scan_cursors: Mutex::new(HashMap::new()),
             checks_state: Mutex::new(HashMap::new()),
             pre_session_retry_after: Mutex::new(HashMap::new()),
+            hinted_threads: Mutex::new(std::collections::HashSet::new()),
+            memory_notified: Mutex::new(std::collections::HashSet::new()),
+            sent_file_replies: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -5065,13 +5077,19 @@ impl Connectors {
                 }
                 d.messages = self.shown_replies(self.framed(&d.connector), d.messages);
                 let cursor = if open(Work::Delivery(d.clone())).await.taken().is_ok() {
+                    self.clear_memory_notified(&Subject::SlackThread { channel: d.channel.clone(), thread: d.thread.clone() });
                     d.cursor.clone()
                 } else {
                     let (run, newest) = self.fallback(&d).await?;
                     let folder = run.cwd.clone();
+                    let subject = run.subject.clone();
                     if let Err(why) = open(Work::Run(run)).await.taken() {
+                        if waits_for_memory(&why) {
+                            self.notify_memory_wait(&d.connector, &subject).await;
+                        }
                         return Err(thread_open_failed(&folder, &why));
                     }
+                    self.clear_memory_notified(&subject);
                     newest
                 };
                 self.follow(&d.connector, &d.channel, &d.thread, cursor)?;
@@ -5163,9 +5181,13 @@ impl Connectors {
             return self.keep_stopped(&connector, &subject);
         }
         if let Err(why) = answer.taken() {
+            if waits_for_memory(&why) {
+                self.notify_memory_wait(&connector, &subject).await;
+            }
             not_started();
             return Err(self.unclaim_fire(&connector, &subject, &folder, &why, fire.as_ref()));
         }
+        self.clear_memory_notified(&subject);
         if let Some(fire) = &fire {
             self.fire_started(&connector, fire);
         }
@@ -5319,6 +5341,7 @@ impl Connectors {
         let c = self.store.lock().unwrap().connector(&d.connector)?.clone();
         let watched = match &c.trigger {
             Trigger::SlackMention { channel } => Some(channel.as_str()),
+            Trigger::SlackMessage { channel, decide, .. } if c.graph.is_some() || decide.categories.is_empty() => Some(channel.as_str()),
             Trigger::Called => None,
             Trigger::LinearLabel { .. }
             | Trigger::SlackMessage { .. }
@@ -5360,7 +5383,9 @@ impl Connectors {
     fn follow(&self, connector: &str, channel: &str, thread: &str, cursor: String) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
         let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) else { return Ok(()) };
-        c.followed.insert(thread_key(channel, thread), Followed { cursor, seen: None, replied: true });
+        let key = thread_key(channel, thread);
+        let hinted = c.followed.get(&key).is_some_and(|f| f.hinted);
+        c.followed.insert(key, Followed { cursor, seen: None, replied: true, hinted });
         self.save(&store)
     }
 
@@ -6924,17 +6949,134 @@ impl Connectors {
         format!("reply:{channel}:{thread}:{text}")
     }
 
+    fn reply_files_key(channel: &str, thread: &str, text: &str, files: &[slack::Attachment]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(channel.as_bytes());
+        hasher.update(b":");
+        hasher.update(thread.as_bytes());
+        hasher.update(b":");
+        hasher.update(text.as_bytes());
+        for f in files {
+            hasher.update(b":");
+            hasher.update(f.name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(f.data.as_bytes());
+        }
+        let digest = hasher.finalize();
+        format!("reply-files:{:x}", digest)
+    }
+
+    fn should_hint(&self, connector: &str, channel: &str, thread: &str) -> bool {
+        if slack::is_dm_channel(channel) {
+            return false;
+        }
+        let key = thread_key(channel, thread);
+        if self.hinted_threads.lock().unwrap().contains(&key) {
+            return false;
+        }
+        let store = self.store.lock().unwrap();
+        let already = store
+            .connectors
+            .iter()
+            .find(|c| c.id == connector)
+            .and_then(|c| c.followed.get(&key))
+            .is_some_and(|f| f.hinted);
+        !already
+    }
+
+    fn mark_hinted(&self, connector: &str, channel: &str, thread: &str) {
+        let key = thread_key(channel, thread);
+        self.hinted_threads.lock().unwrap().insert(key.clone());
+        let mut store = self.store.lock().unwrap();
+        if let Some(followed) = store.connectors.iter_mut().find(|c| c.id == connector).and_then(|c| c.followed.get_mut(&key)) {
+            if !followed.hinted {
+                followed.hinted = true;
+                let _ = self.save(&store);
+            }
+        }
+    }
+
     /// Posts `text` in the Slack thread the connector's session answers.
     pub async fn slack_reply(&self, connector: &str, channel: &str, thread: &str, text: &str) -> Result<String, String> {
+        self.slack_reply_with_files(connector, channel, thread, text, &[]).await
+    }
+
+    /// Posts `text` and optional image `files` in the Slack thread the connector's session answers.
+    /// Appends the channel mention hint on the bot's first reply in a channel thread.
+    pub async fn slack_reply_with_files(
+        &self,
+        connector: &str,
+        channel: &str,
+        thread: &str,
+        text: &str,
+        files: &[slack::Attachment],
+    ) -> Result<String, String> {
         if !self.store.lock().unwrap().connectors.iter().any(|c| c.id == connector) {
             return Err("the workflow was deleted".into());
         }
-        if self.runs.lock().unwrap().iter().any(|run| runner::already_sent(run, &Self::reply_key(channel, thread, text))) {
+        if files.is_empty() && self.runs.lock().unwrap().iter().any(|run| runner::already_sent(run, &Self::reply_key(channel, thread, text))) {
             return Ok("that reply is already posted by the workflow run".into());
         }
-        let token = self.thread_bot(Some(connector), channel, thread)?.token;
-        slack::post(&token, channel, thread, text).await?;
+        let files_key = (!files.is_empty()).then(|| Self::reply_files_key(channel, thread, text, files));
+        if let Some(key) = &files_key {
+            if self.sent_file_replies.lock().unwrap().contains(key) {
+                return Ok("that reply with attachments is already posted in the Slack thread".into());
+            }
+        }
+        let bot = self.thread_bot(Some(connector), channel, thread)?;
+        let hint = self.should_hint(connector, channel, thread);
+        let posted = if hint { slack::with_mention_hint(channel, &bot.user_id, text) } else { text.to_owned() };
+        slack::post_with_files(&bot.token, channel, thread, &posted, files).await?;
+        if hint {
+            self.mark_hinted(connector, channel, thread);
+        }
+        if let Some(key) = files_key {
+            self.sent_file_replies.lock().unwrap().insert(key);
+        }
         Ok("posted the reply in the Slack thread".into())
+    }
+
+    /// Downloads an image attached to the session's Slack channel and returns it serialized as JSON `slack::Attachment`.
+    pub async fn slack_download(&self, connector: &str, channel: &str, thread: &str, file_id: &str) -> Result<String, String> {
+        if !self.store.lock().unwrap().connectors.iter().any(|c| c.id == connector) {
+            return Err("the workflow was deleted".into());
+        }
+        let bot = self.thread_bot(Some(connector), channel, thread)?;
+        let att = slack::download_file(&bot.token, file_id, channel).await?;
+        serde_json::to_string(&att).map_err(|e| e.to_string())
+    }
+
+    /// Sends one concise notice in the Slack thread when a session cannot start yet because the
+    /// machine is short on memory. Never spams across retries and never blocks future retries if Slack fails.
+    async fn notify_memory_wait(&self, connector: &str, subject: &Subject) {
+        let Subject::SlackThread { channel, thread } = subject else { return };
+        let key = thread_key(channel, thread);
+        {
+            let mut notified = self.memory_notified.lock().unwrap();
+            if !notified.insert(key) {
+                return;
+            }
+        }
+        let Ok(bot) = self.thread_bot(Some(connector), channel, thread) else { return };
+        let base = "I received your request, but this machine does not have enough free memory to start a session right now. Your request is queued and I will start automatically as soon as memory frees up.";
+        let hint = self.should_hint(connector, channel, thread);
+        let text = if hint { slack::with_mention_hint(channel, &bot.user_id, base) } else { base.to_owned() };
+        match slack::post(&bot.token, channel, thread, &text).await {
+            Ok(()) => {
+                if hint {
+                    self.mark_hinted(connector, channel, thread);
+                }
+            }
+            Err(e) => {
+                eprintln!("pinned: could not notify Slack thread {channel}:{thread} of memory wait: {e}");
+            }
+        }
+    }
+
+    fn clear_memory_notified(&self, subject: &Subject) {
+        if let Subject::SlackThread { channel, thread } = subject {
+            self.memory_notified.lock().unwrap().remove(&thread_key(channel, thread));
+        }
     }
 
     /// Posts one message in the Slack channel the workflow `workflow` watches, through the bot it is
@@ -7329,17 +7471,18 @@ fn append_answers(run: &mut Run, ask: &Ask, answers: &[(String, String)]) {
 /// The proof goes on the pull request as a comment, never into the repository.
 fn proof_of_work(exe: &str) -> String {
     format!(
-        "\n\nProof of work. Prove on the pull request that the change works. Never `git add` the video or the script: nothing from the recording is committed.\n\
-         - If the change has behavior a user can see in a running web UI, record it with Playwright. Write the script in a new temporary directory outside the repository. \
+        "\n\nProof of work. Prove on the pull request that the change works. Never `git add` screenshots, videos or recording scripts: nothing from the proof capture is committed.\n\
+         - If the change is visual or static (layout fix, styling, Storybook prototype, before/after state), capture PNG screenshot(s) with Playwright in a new temporary directory outside the repository, inspect them, and run `'{}' evidence <image.png>... --caption \"<two lines on what the image(s) show>\"` once the pull request is open.\n\
+         - If the change is an interactive multi-step flow in a running web UI, record it with Playwright in a new temporary directory outside the repository. \
          If the project has Playwright installed, load it from there (`createRequire('<repo>/')`); otherwise run `npm init -y && npm i -D playwright && npx playwright install chromium` in the temporary directory.\n\
-         - Invoke the `pinned:tutorial-video` skill and record with its helper. The video must teach: start the app the way the project documents, then reach the feature by clicking the sidebar, nav bar and tabs on camera, never by pasting a URL, so the viewer sees where each link lives. The helper fails the run if the page changes without a click. Drive exactly the flow the change affects and hold the final state for a second.\n\
-        - Run the script for real, then look at frames from the video (`ffmpeg`) and check that every page change follows a ringed click and that the last frame shows the fixed behavior. If the run fails because of the change, fix the change. Never hide the failure.\n\
-        - Once the pull request is open, run `'{}' evidence <video> --caption \"<two lines on what the video shows>\"`. It uploads the video to the repository's `pinned-evidence` prerelease, posts a `## Proof` comment that links it on the pull request, and prints the comment link. \
-         Running it again with the same file posts nothing new. Explain the bug path, before and after, in the pull request body.\n\
-         - If a browser cannot show the change (a library, a CLI, backend only, no runnable UI), or the app cannot start here, do not fake a video. \
-         Post the proof with `gh pr comment <number> --body-file <file>`: a `## Proof` heading, \"No video: <one-line reason>\", then the exact test or command output that proves the change.\n\
-         - Never show secrets or real user data in the recording.",
-        exe
+         - For videos, invoke the `pinned:tutorial-video` skill and record with its helper. The video must teach: start the app the way the project documents, then reach the feature by clicking the sidebar, nav bar and tabs on camera, never by pasting a URL, so the viewer sees where each link lives. The helper fails the run if the page changes without a click. Drive exactly the flow the change affects and hold the final state for a second.\n\
+         - Run the script for real, then inspect the screenshots or extracted frames (`ffmpeg`) and verify the final state shows the fixed behavior. If the run fails because of the change, fix the change. Never hide the failure.\n\
+         - Once the pull request is open, run `'{}' evidence <image-or-video>... --caption \"<two lines on what the proof shows>\"`. It uploads photos or videos to the repository's `pinned-evidence` prerelease, posts a `## Proof` comment on the pull request (embedding photos inline and linking videos), and prints the comment link. \
+         Running it again with the same file set posts nothing new. Explain the bug path, before and after, in the pull request body.\n\
+         - If a browser cannot show the change (a library, a CLI, backend only, no runnable UI), or the app cannot start here, do not fake a screenshot or video. \
+         Post the proof with `gh pr comment <number> --body-file <file>`: a `## Proof` heading, \"No visual proof: <one-line reason>\", then the exact test or command output that proves the change.\n\
+         - Remove temporary capture directories when done and never show secrets or real user data in any capture.",
+        exe, exe
     )
 }
 
@@ -7440,8 +7583,12 @@ fn thread_session(
     let mut args = claude_args(c, &format!("slack-{}", thread.replace('.', "-")), name);
     let mut prompt = c.instructions.trim().to_owned();
     prompt += &format!(
-        "\n\nAnswer in the Slack thread below by running `'{}' slack reply \"<message>\"`. Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. \
+        "\n\nAnswer in the Slack thread below by running `'{}' slack reply \"<message>\"` (or `'{}' slack reply --file <screenshot.png> \"<message>\"` to attach one or more screenshots in the thread). Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. \
+         When a message in the thread lists `[attached image: ... (id: <file_id>, ...)]`, run `'{}' slack download <file_id>` to save it locally and inspect it before answering. \
+         If requirements are ambiguous, ask concise clarifying questions in the thread and wait before changing code. For visual or UI changes, send a progress screenshot (and preview link when a Draft PR preview exists) in the thread so the requester can steer or approve before you finalize the PR; if they ask to cancel, acknowledge it and stop without opening a PR. \
          Later messages in the thread reach you only when one of them mentions you, as `{}` blocks with every message written since the last one you got; answer them in the thread the same way.",
+        exe,
+        exe,
         exe,
         reply_header("<name>")
     );
@@ -8515,7 +8662,7 @@ fn note_followed(store: &mut Store, connector: &str, run: &runner::Run) {
         return;
     }
     let cursor = posts.last().map(|post| post.ts.clone()).unwrap_or_else(|| thread.clone());
-    connector.followed.insert(key, Followed { cursor, seen: None, replied: false });
+    connector.followed.insert(key, Followed { cursor, seen: None, replied: false, hinted: false });
 }
 
 /// The run's tab, by id. A different tab with the same subject is not this one.
@@ -9878,6 +10025,7 @@ impl Connectors {
         }
         match answer.taken() {
             Ok(place) => {
+                self.clear_memory_notified(&run.subject);
                 if let Subject::SlackThread { channel, thread } = &run.subject {
                     let _ = self.acknowledge(owner, channel, thread, &mentioned).await;
                 }
@@ -9893,6 +10041,7 @@ impl Connectors {
             // Every machine waits for memory: the run keeps its subject at this step, and a later
             // pass opens it once a machine has room, as a worker waits.
             Err(why) if waits_for_memory(&why) => {
+                self.notify_memory_wait(owner, &run.subject).await;
                 self.restore_inbox(inbox);
                 Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
             }
@@ -9934,10 +10083,16 @@ impl Connectors {
                 return Ok(Supplied::NoConversation);
             }
             Err(why) => {
+                if waits_for_memory(&why) {
+                    self.notify_memory_wait(owner, &run.subject).await;
+                }
                 self.restore_inbox(inbox);
                 return Err(why);
             }
-            Ok(place) => place.unwrap_or(Placement { machine: "local".into(), tab: "local".into() }),
+            Ok(place) => {
+                self.clear_memory_notified(&run.subject);
+                place.unwrap_or(Placement { machine: "local".into(), tab: "local".into() })
+            }
         };
         if let Err(why) = self.type_into(run, owner, &text, &inbox_text(&inbox), open).await {
             self.restore_inbox(inbox);
@@ -13451,7 +13606,7 @@ mod tests {
         linear.handled = vec!["uuid".into(), "older".into()];
         let mut slack = Connector { id: "c2".into(), ..slack_connector() };
         slack.handled = vec!["C0123ABCD:1792400050.000200".into()];
-        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
         let (connectors, dir) = stored("unclaim", vec![linear, slack]);
         let refuse = |_: Work| async { Err::<(), String>("Upstash Box: the bootstrap failed: curl: (22) 404".to_owned()) };
 
@@ -13499,7 +13654,7 @@ mod tests {
 
         let mut slack = Connector { id: "c2".into(), ask: Some(ask), ..slack_connector() };
         slack.handled = vec!["C0123ABCD:1792400050.000200".into()];
-        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
         let (connectors, dir) = stored("ask-stop", vec![slack]);
         std::fs::write(dir.join("vercel-key"), "vck_testa1b2").unwrap();
         let _reply = TestReply::set(r#"{"kind":"bug","agent":"No"}"#.into());
@@ -13551,7 +13706,7 @@ mod tests {
     fn claimed_thread(name: &str, ask: Option<Ask>) -> (Connectors, PathBuf) {
         let mut slack = Connector { id: "c2".into(), ask, ..slack_connector() };
         slack.handled = vec!["C0123ABCD:1792400050.000200".into()];
-        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        slack.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
         stored(name, vec![slack])
     }
 
@@ -13623,7 +13778,7 @@ mod tests {
         let key = format!("C0123ABCD:{THREAD}");
         let linear = Connector { handled: vec!["uuid".into()], ..linear_connector() };
         let mut slack = Connector { handled: vec![key.clone()], ..slack_connector() };
-        slack.followed.insert(key.clone(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        slack.followed.insert(key.clone(), Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
         let (connectors, dir) = stored("consumed", vec![linear, slack]);
         for (name, secret) in [("slack-key", "xoxb-test"), ("linear-key", "lin-test")] {
             std::fs::write(dir.join(name), secret).unwrap();
@@ -14052,7 +14207,7 @@ mod tests {
                 "plan",
                 "--name",
                 "#support @pinned export 500s since today",
-                "Triage the thread.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"`. Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\nThis workflow only triages: never change code, and never file or take a Linear issue. `pinned linear create` and `pinned linear take` are turned off for it.\n\nSlack thread in #support, oldest first:\nana: @pinned export 500s since today\nsee the log\nbruno: same here",
+                "Triage the thread.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"` (or `'/bin/pinned' slack reply --file <screenshot.png> \"<message>\"` to attach one or more screenshots in the thread). Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. When a message in the thread lists `[attached image: ... (id: <file_id>, ...)]`, run `'/bin/pinned' slack download <file_id>` to save it locally and inspect it before answering. If requirements are ambiguous, ask concise clarifying questions in the thread and wait before changing code. For visual or UI changes, send a progress screenshot (and preview link when a Draft PR preview exists) in the thread so the requester can steer or approve before you finalize the PR; if they ask to cancel, acknowledge it and stop without opening a PR. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\nThis workflow only triages: never change code, and never file or take a Linear issue. `pinned linear create` and `pinned linear take` are turned off for it.\n\nSlack thread in #support, oldest first:\nana: @pinned export 500s since today\nsee the log\nbruno: same here",
             ]
         );
         assert_eq!(run.input, "ana: @pinned export 500s since today\nsee the log\nbruno: same here");
@@ -14075,7 +14230,7 @@ mod tests {
         let prompt = connector_thread_run(&fixing_connector(), "2026-10-19T10:00:00Z", "2026-10-19T10:01:00Z").args.pop().unwrap();
         assert_eq!(
             prompt,
-            "Fix what you can.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"`. Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\n\
+            "Fix what you can.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"` (or `'/bin/pinned' slack reply --file <screenshot.png> \"<message>\"` to attach one or more screenshots in the thread). Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. When a message in the thread lists `[attached image: ... (id: <file_id>, ...)]`, run `'/bin/pinned' slack download <file_id>` to save it locally and inspect it before answering. If requirements are ambiguous, ask concise clarifying questions in the thread and wait before changing code. For visual or UI changes, send a progress screenshot (and preview link when a Draft PR preview exists) in the thread so the requester can steer or approve before you finalize the PR; if they ask to cancel, acknowledge it and stop without opening a PR. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\n\
              Decide what the thread needs, then act:\n\
              - Not a bug, or existing behavior or a known fix already answers it: reply with the answer and stop.\n\
              - A bug that is obvious, because you reproduced it or found it in the code, and whose fix is small and low-risk: fix it, in this order:\n\
@@ -14094,7 +14249,7 @@ mod tests {
         let prompt = connector_thread_run(&asking, "2026-10-19T10:00:00Z", "2026-10-19T10:01:00Z").args.pop().unwrap();
         assert_eq!(
             prompt,
-            "Fix what you can.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"`. Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\n\
+            "Fix what you can.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"` (or `'/bin/pinned' slack reply --file <screenshot.png> \"<message>\"` to attach one or more screenshots in the thread). Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. When a message in the thread lists `[attached image: ... (id: <file_id>, ...)]`, run `'/bin/pinned' slack download <file_id>` to save it locally and inspect it before answering. If requirements are ambiguous, ask concise clarifying questions in the thread and wait before changing code. For visual or UI changes, send a progress screenshot (and preview link when a Draft PR preview exists) in the thread so the requester can steer or approve before you finalize the PR; if they ask to cancel, acknowledge it and stop without opening a PR. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\n\
              Decide what the thread needs, then act:\n\
              - Not a bug, or existing behavior or a known fix already answers it: reply with the answer and stop.\n\
              - A bug: reply with your analysis and what you would change, ask in the thread whether to file a Linear issue and fix it, telling them to mention you in their answer, and stop without filing an issue or changing code.\n\
@@ -14137,7 +14292,7 @@ mod tests {
         let with = |fix, followed: Option<bool>| {
             let mut c = Connector { fix, ..fixing_connector() };
             if let Some(replied) = followed {
-                c.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied });
+                c.followed.insert("C0123ABCD:1792400050.000200".into(), Followed { cursor: "1792400060.000000".into(), seen: None, replied, hinted: false });
             }
             c.filing("C0123ABCD", "1792400050.000200")
         };
@@ -14415,16 +14570,17 @@ mod tests {
         assert!(!serde_json::from_value::<Connector>(off).unwrap().proof);
     }
 
-    const PROOF: &str = "\n\nProof of work. Prove on the pull request that the change works. Never `git add` the video or the script: nothing from the recording is committed.\n\
-        - If the change has behavior a user can see in a running web UI, record it with Playwright. Write the script in a new temporary directory outside the repository. \
-        If the project has Playwright installed, load it from there (`createRequire('<repo>/')`); otherwise run `npm init -y && npm i -D playwright && npx playwright install chromium` in the temporary directory.\n\
-        - Invoke the `pinned:tutorial-video` skill and record with its helper. The video must teach: start the app the way the project documents, then reach the feature by clicking the sidebar, nav bar and tabs on camera, never by pasting a URL, so the viewer sees where each link lives. The helper fails the run if the page changes without a click. Drive exactly the flow the change affects and hold the final state for a second.\n\
-        - Run the script for real, then look at frames from the video (`ffmpeg`) and check that every page change follows a ringed click and that the last frame shows the fixed behavior. If the run fails because of the change, fix the change. Never hide the failure.\n\
-        - Once the pull request is open, run `'/bin/pinned' evidence <video> --caption \"<two lines on what the video shows>\"`. It uploads the video to the repository's `pinned-evidence` prerelease, posts a `## Proof` comment that links it on the pull request, and prints the comment link. \
-        Running it again with the same file posts nothing new. Explain the bug path, before and after, in the pull request body.\n\
-        - If a browser cannot show the change (a library, a CLI, backend only, no runnable UI), or the app cannot start here, do not fake a video. \
-        Post the proof with `gh pr comment <number> --body-file <file>`: a `## Proof` heading, \"No video: <one-line reason>\", then the exact test or command output that proves the change.\n\
-        - Never show secrets or real user data in the recording.";
+    const PROOF: &str = "\n\nProof of work. Prove on the pull request that the change works. Never `git add` screenshots, videos or recording scripts: nothing from the proof capture is committed.\n\
+         - If the change is visual or static (layout fix, styling, Storybook prototype, before/after state), capture PNG screenshot(s) with Playwright in a new temporary directory outside the repository, inspect them, and run `'/bin/pinned' evidence <image.png>... --caption \"<two lines on what the image(s) show>\"` once the pull request is open.\n\
+         - If the change is an interactive multi-step flow in a running web UI, record it with Playwright in a new temporary directory outside the repository. \
+         If the project has Playwright installed, load it from there (`createRequire('<repo>/')`); otherwise run `npm init -y && npm i -D playwright && npx playwright install chromium` in the temporary directory.\n\
+         - For videos, invoke the `pinned:tutorial-video` skill and record with its helper. The video must teach: start the app the way the project documents, then reach the feature by clicking the sidebar, nav bar and tabs on camera, never by pasting a URL, so the viewer sees where each link lives. The helper fails the run if the page changes without a click. Drive exactly the flow the change affects and hold the final state for a second.\n\
+         - Run the script for real, then inspect the screenshots or extracted frames (`ffmpeg`) and verify the final state shows the fixed behavior. If the run fails because of the change, fix the change. Never hide the failure.\n\
+         - Once the pull request is open, run `'/bin/pinned' evidence <image-or-video>... --caption \"<two lines on what the proof shows>\"`. It uploads photos or videos to the repository's `pinned-evidence` prerelease, posts a `## Proof` comment on the pull request (embedding photos inline and linking videos), and prints the comment link. \
+         Running it again with the same file set posts nothing new. Explain the bug path, before and after, in the pull request body.\n\
+         - If a browser cannot show the change (a library, a CLI, backend only, no runnable UI), or the app cannot start here, do not fake a screenshot or video. \
+         Post the proof with `gh pr comment <number> --body-file <file>`: a `## Proof` heading, \"No visual proof: <one-line reason>\", then the exact test or command output that proves the change.\n\
+         - Remove temporary capture directories when done and never show secrets or real user data in any capture.";
 
     #[test]
     fn a_linear_run_must_prove_its_pull_request_unless_proof_is_off() {
@@ -14483,7 +14639,7 @@ mod tests {
     }
 
     const THREAD: &str = "C0123ABCD:1792400050.000200";
-    const ROUTED: &str = "Triage the thread.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"`. Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\nThis workflow only triages: never change code, and never file or take a Linear issue. `pinned linear create` and `pinned linear take` are turned off for it.\n\nSlack thread in #support, oldest first:\nana: @pinned export 500s since today\nsee the log\nbruno: same here\n\nWorkflow \"Support router\" handed you this thread: its decision model put the first message in the category \"error\".";
+    const ROUTED: &str = "Triage the thread.\n\nAnswer in the Slack thread below by running `'/bin/pinned' slack reply \"<message>\"` (or `'/bin/pinned' slack reply --file <screenshot.png> \"<message>\"` to attach one or more screenshots in the thread). Run it once per answer, and write the message as plain Slack mrkdwn. Keep every answer short. Before each `slack reply`, invoke the `pinned:bro` skill on your draft and post the message it gives you, not the draft. When a message in the thread lists `[attached image: ... (id: <file_id>, ...)]`, run `'/bin/pinned' slack download <file_id>` to save it locally and inspect it before answering. If requirements are ambiguous, ask concise clarifying questions in the thread and wait before changing code. For visual or UI changes, send a progress screenshot (and preview link when a Draft PR preview exists) in the thread so the requester can steer or approve before you finalize the PR; if they ask to cancel, acknowledge it and stop without opening a PR. Later messages in the thread reach you only when one of them mentions you, as `[Slack reply from <name> in the thread]` blocks with every message written since the last one you got; answer them in the thread the same way.\n\nThis workflow only triages: never change code, and never file or take a Linear issue. `pinned linear create` and `pinned linear take` are turned off for it.\n\nSlack thread in #support, oldest first:\nana: @pinned export 500s since today\nsee the log\nbruno: same here\n\nWorkflow \"Support router\" handed you this thread: its decision model put the first message in the category \"error\".";
 
     fn category(name: &str, description: &str, workflow: Option<&str>, mention: Option<&str>) -> Category {
         Category { name: name.into(), description: description.into(), workflow: workflow.map(Into::into), mention: mention.map(Into::into) }
@@ -14590,7 +14746,7 @@ mod tests {
         assert_eq!((settled.errors.len(), settled.pages.len(), settled.needs_save), (0, 0, true));
         let [kept, target, _] = &store.connectors[..] else { unreachable!() };
         assert_eq!(target.handled, [THREAD], "the target owns the thread");
-        assert_eq!(target.followed[THREAD], Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        assert_eq!(target.followed[THREAD], Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
         assert_eq!((kept.handled.len(), kept.followed.len()), (0, 0), "the router keeps nothing it handed on");
         assert_eq!(kept.since, "2026-10-19T10:00:00+00:00", "the watermark waits until a session takes the message");
 
@@ -14789,7 +14945,7 @@ mod tests {
 
     #[test]
     fn a_workflow_follows_up_on_threads_outside_the_channel_it_watches() {
-        let at = |cursor: &str| Followed { cursor: cursor.into(), seen: None, replied: false };
+        let at = |cursor: &str| Followed { cursor: cursor.into(), seen: None, replied: false, hinted: false };
         let followed = BTreeMap::from([
             ("C0123ABCD:1792400050.000200".to_owned(), at("1792400060.000000")),
             ("C0123ABCD:1792400070.000000".to_owned(), Followed { seen: Some("1792400090.000000".into()), ..at("1792400080.000000") }),
@@ -21929,7 +22085,10 @@ mod tests {
         let shared = ticket_request_beside_a_bug_session(false);
         assert_filed_from_the_follow_up(&shared);
         // The bug reply went out at the end of the thread run's own turn, before the mention.
-        assert_eq!(shared.posted, [BUG_REPLY, TRIAGE_ACK, "Ticket: https://linear.example/BLO-1"]);
+        assert_eq!(
+            shared.posted,
+            [slack::with_mention_hint("C0123ABCD", "UBOT", BUG_REPLY), TRIAGE_ACK.to_owned(), "Ticket: https://linear.example/BLO-1".to_owned()]
+        );
         // The turn the follow-up typed ended: only the follow-up moved. The thread's run, Done
         // with its tab still live, is exactly as it was.
         let (original, follow_up) = original_and_follow_up(&shared.before);
@@ -21946,7 +22105,10 @@ mod tests {
         let (original, follow_up) = original_and_follow_up(&shared.before);
         assert_eq!((&original.status, nodes_run(original)), (&Status::Waiting, vec!["t", "route", "session"]));
         assert_eq!((&follow_up.status, nodes_run(follow_up)), (&Status::Waiting, vec!["t", "route", "ack", "triage"]));
-        assert_eq!(shared.posted, [TRIAGE_ACK, BUG_REPLY, "Ticket: https://linear.example/BLO-1"]);
+        assert_eq!(
+            shared.posted,
+            [slack::with_mention_hint("C0123ABCD", "UBOT", TRIAGE_ACK), BUG_REPLY.to_owned(), "Ticket: https://linear.example/BLO-1".to_owned()]
+        );
     }
 
     #[test]
@@ -22053,7 +22215,7 @@ mod tests {
             .filter(|request| request.starts_with("/chat.postMessage"))
             .map(|request| serde_json::from_str::<Value>(request.split_once(' ').unwrap().1).unwrap()["text"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(posted, [FORGED_RAW]);
+        assert_eq!(posted, [slack::with_mention_hint("C0123ABCD", "UBOT", FORGED_RAW)]);
         // The replay key is the rendered text, not the guarded one: the saved run knows it sent
         // the render, and typing the template again finds that and sends nothing.
         let mut run = midway.lock().unwrap().clone().expect("the prompt reached the tab");
@@ -24190,6 +24352,257 @@ mod tests {
                 assert!(storage.key(&bunny::key_name("backup-zone")).is_none());
                 assert_eq!(connectors.get_settings().bunny.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(), ["media-zone"]);
             });
+        }
+    }
+
+    mod slack_e2e_tests {
+        use super::*;
+
+        #[test]
+        fn first_channel_reply_adds_mention_hint_once_and_skips_dm() {
+            let _api = slack::lock_api();
+            install_rustls();
+            let posted = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = posted.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let (_head, body) = super::multi_trigger_tests::read_http_request(&mut stream);
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        seen.lock().unwrap().push(v);
+                    }
+                    let resp = r#"{"ok":true,"ts":"1.9"}"#;
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes(),
+                    );
+                }
+            });
+            slack::set_api_root(Some(format!("http://{addr}/")));
+            let _restore = RestoreSlack;
+
+            let (connectors, dir) = stored("slack-hint", vec![slack_connector()]);
+            {
+                let mut store = connectors.store.lock().unwrap();
+                store.slack = Some(slack::Account { team: "Acme".into(), user_id: "U0BOT123".into(), name: "pinned".into() });
+                store.connectors[0].followed.insert(
+                    "C0BUGS01:1792400050.000200".into(),
+                    Followed { cursor: "1792400050.000200".into(), seen: None, replied: false, hinted: false },
+                );
+                connectors.save(&store).unwrap();
+            }
+            connectors.storage.write_key(SLACK_KEY, "xoxb-test").unwrap();
+
+            block_on(connectors.slack_reply("c2", "C0BUGS01", "1792400050.000200", "Analisando o erro.")).unwrap();
+            block_on(connectors.slack_reply("c2", "C0BUGS01", "1792400050.000200", "Abri o PR.")).unwrap();
+            block_on(connectors.slack_reply("c2", "D0123DM", "1792400099.000100", "Oi no DM.")).unwrap();
+
+            let texts: Vec<String> = posted.lock().unwrap().iter().map(|v| v["text"].as_str().unwrap_or_default().to_owned()).collect();
+            assert_eq!(texts.len(), 3);
+            assert!(texts[0].starts_with("Analisando o erro.") && texts[0].contains("<@U0BOT123>"), "{}", texts[0]);
+            assert_eq!(texts[1], "Abri o PR.", "second reply does not repeat mention hint");
+            assert_eq!(texts[2], "Oi no DM.", "DM does not add channel mention hint");
+            assert!(connectors.store.lock().unwrap().connectors[0].followed["C0BUGS01:1792400050.000200"].hinted);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn memory_short_sends_one_slack_notice_without_spam_and_clears_after_open() {
+            let _api = slack::lock_api();
+            install_rustls();
+            let posted = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = posted.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let (_head, body) = super::multi_trigger_tests::read_http_request(&mut stream);
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        seen.lock().unwrap().push(v);
+                    }
+                    let resp = r#"{"ok":true,"ts":"1.9"}"#;
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes(),
+                    );
+                }
+            });
+            slack::set_api_root(Some(format!("http://{addr}/")));
+            let _restore = RestoreSlack;
+
+            let mut c = slack_connector();
+            c.graph = Some(talks(&["Handle it."]));
+            let (connectors, dir) = stored("slack-mem", vec![c]);
+            {
+                let mut store = connectors.store.lock().unwrap();
+                store.slack = Some(slack::Account { team: "Acme".into(), user_id: "U0BOT123".into(), name: "pinned".into() });
+                connectors.save(&store).unwrap();
+            }
+            connectors.storage.write_key(SLACK_KEY, "xoxb-test").unwrap();
+
+            let subject = Subject::SlackThread { channel: "C0BUGS01".into(), thread: "1792400050.000200".into() };
+            let trigger = TriggerInput::Slack {
+                channel: "C0BUGS01".into(),
+                channel_name: "bugs".into(),
+                thread: "1792400050.000200".into(),
+                posts: vec![TriggerPost { ts: "1792400050.000200".into(), author: "Chris".into(), text: "fix button".into() }],
+                mentioned: vec!["1792400050.000200".into()],
+                request: None,
+                note: None,
+            };
+            connectors.begin("c2".into(), subject, trigger, "2026-12-18T10:00:00Z").unwrap();
+
+            let short = format!("mac has 1.0 GB free. {} 4.8 GB (15%)", crate::load::HELD_FOR_MEMORY);
+            let fail = |_: Work| {
+                let short = short.clone();
+                async move { Err::<Option<Placement>, String>(short) }
+            };
+            assert!(block_on(connectors.drive(&fail)).is_err());
+            assert!(block_on(connectors.drive(&fail)).is_err());
+            assert!(block_on(connectors.drive(&fail)).is_err());
+
+            let msgs: Vec<String> = posted.lock().unwrap().iter().map(|v| v["text"].as_str().unwrap_or_default().to_owned()).collect();
+            assert_eq!(msgs.len(), 1, "memory wait notice is sent once across retries: {msgs:?}");
+            assert!(msgs[0].contains("not have enough free memory") && msgs[0].contains("<@U0BOT123>"), "{}", msgs[0]);
+
+            let ok_open = |_: Work| async { Ok::<Option<Placement>, String>(Some(Placement { machine: "m1".into(), tab: "t1".into() })) };
+            block_on(connectors.drive(&ok_open)).unwrap();
+            assert!(connectors.memory_notified.lock().unwrap().is_empty(), "cleared after open");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn slack_reply_with_files_uploads_deduplicates_and_downloads_channel_images() {
+            let _api = slack::lock_api();
+            install_rustls();
+            let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = calls.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let (head, _body) = super::multi_trigger_tests::read_http_request(&mut stream);
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    let method = path.trim_start_matches('/').split('?').next().unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push(method.clone());
+                    let (ctype, payload): (&str, Vec<u8>) = match method.as_str() {
+                        "files.getUploadURLExternal" => (
+                            "application/json",
+                            format!(r#"{{"ok":true,"upload_url":"http://{addr}/upload-bin","file_id":"F_UP_1"}}"#).into_bytes(),
+                        ),
+                        "upload-bin" => ("text/plain", b"OK".to_vec()),
+                        "files.completeUploadExternal" => ("application/json", br#"{"ok":true}"#.to_vec()),
+                        "files.info" if path.contains("F0OTHER1") => (
+                            "application/json",
+                            format!(r#"{{"ok":true,"file":{{"id":"F0OTHER1","name":"secret.png","mimetype":"image/png","size":8,"channels":["C999"],"url_private_download":"http://{addr}/dl-bin"}}}}"#).into_bytes(),
+                        ),
+                        "files.info" => (
+                            "application/json",
+                            format!(r#"{{"ok":true,"file":{{"id":"F0OK0001","name":"bug.png","mimetype":"image/png","size":8,"channels":["C0BUGS01"],"url_private_download":"http://{addr}/dl-bin"}}}}"#).into_bytes(),
+                        ),
+                        "dl-bin" => ("image/png", b"\x89PNGdata".to_vec()),
+                        _ => ("application/json", br#"{"ok":true}"#.to_vec()),
+                    };
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n", payload.len()).as_bytes(),
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, &payload);
+                }
+            });
+            slack::set_api_root(Some(format!("http://{addr}/")));
+            let _restore = RestoreSlack;
+
+            let (connectors, dir) = stored("slack-files", vec![slack_connector()]);
+            {
+                let mut store = connectors.store.lock().unwrap();
+                store.slack = Some(slack::Account { team: "Acme".into(), user_id: "U0BOT123".into(), name: "pinned".into() });
+                connectors.save(&store).unwrap();
+            }
+            connectors.storage.write_key(SLACK_KEY, "xoxb-test").unwrap();
+
+            let att = slack::Attachment {
+                name: "preview.png".into(),
+                data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"\x89PNGshot"),
+            };
+            block_on(connectors.slack_reply_with_files("c2", "C0BUGS01", "1.2", "Check this out", &[att.clone()])).unwrap();
+            let dup = block_on(connectors.slack_reply_with_files("c2", "C0BUGS01", "1.2", "Check this out", &[att])).unwrap();
+            assert!(dup.contains("already posted"), "{dup}");
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                ["files.getUploadURLExternal", "upload-bin", "files.completeUploadExternal"]
+            );
+
+            let dl = block_on(connectors.slack_download("c2", "C0BUGS01", "1.2", "F0OK0001")).unwrap();
+            let got: slack::Attachment = serde_json::from_str(&dl).unwrap();
+            assert_eq!(got.name, "bug.png");
+            assert_eq!(slack::decode_attachment(&got).unwrap().1, b"\x89PNGdata");
+
+            let refused = block_on(connectors.slack_download("c2", "C0BUGS01", "1.2", "F0OTHER1")).unwrap_err();
+            assert!(refused.contains("does not belong to this channel"), "{refused}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn slack_message_workflow_resumes_closed_thread_via_fallback() {
+            let _api = slack::lock_api();
+            install_rustls();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let (head, _body) = super::multi_trigger_tests::read_http_request(&mut stream);
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    let resp = if path.contains("conversations.info") {
+                        r#"{"ok":true,"channel":{"name":"bugs"}}"#
+                    } else if path.contains("conversations.replies") {
+                        r#"{"ok":true,"messages":[{"ts":"1.1","user":"U1","text":"button broken"},{"ts":"1.2","user":"U1","text":"<@U0BOT123> try blue"}]}"#
+                    } else if path.contains("users.info") {
+                        r#"{"ok":true,"user":{"name":"chris","profile":{"display_name":"Chris"}}}"#
+                    } else {
+                        r#"{"ok":true}"#
+                    };
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes(),
+                    );
+                }
+            });
+            slack::set_api_root(Some(format!("http://{addr}/")));
+            let _restore = RestoreSlack;
+
+            let mut msg_wf = slack_connector();
+            msg_wf.trigger = Trigger::SlackMessage {
+                channel: "#bugs".into(),
+                decide: Decide { model: String::new(), instructions: String::new(), categories: vec![], fallback: None },
+                apps: false,
+            };
+            let (connectors, dir) = stored("slack-msg-resume", vec![msg_wf]);
+            {
+                let mut store = connectors.store.lock().unwrap();
+                store.slack = Some(slack::Account { team: "Acme".into(), user_id: "U0BOT123".into(), name: "pinned".into() });
+                connectors.save(&store).unwrap();
+            }
+            connectors.storage.write_key(SLACK_KEY, "xoxb-test").unwrap();
+
+            let delivery = Delivery {
+                connector: "c2".into(),
+                channel: "C0BUGS01".into(),
+                thread: "1.1".into(),
+                messages: vec!["[Slack reply from Chris in the thread]\n@pinned try blue".into()],
+                cursor: "1.2".into(),
+                mentioned: vec!["1.2".into()],
+            };
+            let (run, newest) = block_on(connectors.fallback(&delivery)).unwrap();
+            assert_eq!(newest, "1.2");
+            assert_eq!(run.subject, Subject::SlackThread { channel: "C0BUGS01".into(), thread: "1.1".into() });
+            assert!(run.input.contains("try blue"), "{}", run.input);
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

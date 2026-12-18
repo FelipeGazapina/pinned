@@ -76,6 +76,13 @@ pub enum SignedOut {
         channel: String,
         thread: String,
         text: String,
+        files: Vec<crate::slack::Attachment>,
+    },
+    SlackDownload {
+        connector: String,
+        channel: String,
+        thread: String,
+        file_id: String,
     },
     LinearCreate {
         connector: String,
@@ -111,11 +118,24 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
             channel,
             thread,
             text,
+            files,
         } => SignedOut::SlackReply {
             connector,
             channel,
             thread,
             text,
+            files,
+        },
+        Message::SlackDownload {
+            connector,
+            channel,
+            thread,
+            file_id,
+        } => SignedOut::SlackDownload {
+            connector,
+            channel,
+            thread,
+            file_id,
         },
         Message::LinearCreate {
             connector,
@@ -257,7 +277,12 @@ impl LocalHub<'_> {
                 }
             }
             HubCall::Stage { connector, subject, stage } => done(self.connectors.stage(&connector, &subject, stage).await),
-            HubCall::SlackReply { connector, channel, thread, text } => done(self.connectors.slack_reply(&connector, &channel, &thread, &text).await),
+            HubCall::SlackReply { connector, channel, thread, text, files } => {
+                done(self.connectors.slack_reply_with_files(&connector, &channel, &thread, &text, &files).await)
+            }
+            HubCall::SlackDownload { connector, channel, thread, file_id } => {
+                done(self.connectors.slack_download(&connector, &channel, &thread, &file_id).await)
+            }
             HubCall::LinearCreate { connector, channel, thread, title, description, assignee, subject } => {
                 done(self.connectors.linear_create(&connector, &channel, &thread, subject.as_deref(), &title, &description, &assignee).await)
             }

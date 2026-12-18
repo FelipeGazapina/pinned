@@ -451,6 +451,15 @@ pub enum Message {
         channel: String,
         thread: String,
         text: String,
+        /// Optional image attachments uploaded to the thread alongside `text`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<crate::slack::Attachment>,
+    },
+    SlackDownload {
+        connector: String,
+        channel: String,
+        thread: String,
+        file_id: String,
     },
     LinearCreate {
         connector: String,

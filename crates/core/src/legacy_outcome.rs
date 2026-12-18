@@ -94,7 +94,7 @@ fn legacy_outcome(connectors: &[Connector], fixture: Fixture, scripted: Scripted
         if !workflow.handled.contains(&key) {
             workflow.handled.push(key.clone());
         }
-        workflow.followed.entry(key).or_insert(Followed { cursor: "1792400060.000000".into(), seen: None, replied: false });
+        workflow.followed.entry(key).or_insert(Followed { cursor: "1792400060.000000".into(), seen: None, replied: false, hinted: false });
     }
     let source_id = fixture.source();
     let source = owned.iter().find(|c| c.id == source_id).expect("connector").clone();
