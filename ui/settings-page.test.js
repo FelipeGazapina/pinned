@@ -16,11 +16,16 @@ const fn = (src, name) => {
 };
 const registration = (name) => lines(settingsSrc, `settingsSection({ page: "${name}"`, `settingsSection({ page: "${name}"`);
 
-/** Settings with General remembered as the last page, and General's slow part (asking every machine
+/** Settings with `remembered` as the last page, and General's slow part (asking every machine
  * for the global orchestrator settings) held until the test lets it answer. */
-function settings() {
+function settings(remembered = "general") {
   let answerMachines;
   const machinesAnswer = new Promise((resolve) => (answerMachines = resolve));
+  const drawn = [];
+  const page = (name, html) => () => {
+    drawn.push(name);
+    settingsPage.innerHTML = html;
+  };
   const settingsPage = { innerHTML: "", dataset: {}, scrollTop: 0 };
   const nav = { innerHTML: "" };
   const context = {
@@ -28,7 +33,7 @@ function settings() {
     document: { body: { dataset: {} }, querySelector: () => nav },
     picker: {},
     active: null,
-    load: (key) => (key === "settings-page" ? "general" : null),
+    load: (key) => (key === "settings-page" ? remembered : null),
     save: () => {},
     icon: () => "",
     esc: (text) => String(text),
@@ -48,8 +53,8 @@ function settings() {
     bindCompactionSettings: () => {},
     refreshCompactionSettings: () => {},
     bindBrowserSettings: () => {},
-    showArchive: () => (settingsPage.innerHTML = "<h2>Archive</h2>"),
-    showMachinesAndRecheckSync: () => (settingsPage.innerHTML = "<h2>Machines</h2>"),
+    showArchive: page("archive", "<h2>Archive</h2>"),
+    showMachinesAndRecheckSync: page("machines", "<h2>Machines</h2>"),
   };
   vm.createContext(context);
   vm.runInContext(
@@ -72,7 +77,15 @@ function settings() {
     answerMachines();
     await settle();
   };
-  return { context, settingsPage, nav, answer, settle };
+  return { context, settingsPage, nav, drawn, answer, settle };
+}
+
+for (const remembered of ["archive", "machines"]) {
+  test(`opening closed Settings on Archive draws Archive once and nothing else, with ${remembered} remembered`, async () => {
+    const { context, drawn } = settings(remembered);
+    await context.openSettings("archive");
+    assert.deepEqual(drawn, ["archive"]);
+  });
 }
 
 for (const [name, heading] of [["archive", "Archive"], ["machines", "Machines"]]) {

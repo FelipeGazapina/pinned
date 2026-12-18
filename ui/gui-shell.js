@@ -309,8 +309,10 @@ function backToPalette() {
   renderPalette();
 }
 async function openSettings(name) {
+  // Opening draws `page`, so the asked page goes there first and is the only one drawn.
+  if (name) page = name;
   if (!settingsOpen()) await toggleSettings();
-  if (name) showPage(name);
+  else if (name) showPage(name);
 }
 
 /** CommandPalette.logic's linked-thread search: the threads a pull request's link names, while the query is its URL. */
