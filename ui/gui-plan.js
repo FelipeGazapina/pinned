@@ -3,15 +3,15 @@
 // render dispatch; this file draws the surfaces, keeps their data current and owns their clicks. Loaded after
 // gui-surfaces.js.
 
-/** The zoom levels: the cell width and row height of one main step, in px. */
-const PLAN_ZOOMS = [
-  { name: "Dots", cell: 24, row: 30 },
-  { name: "Steps", cell: 92, row: 52 },
-  { name: "Details", cell: 132, row: 74 },
-];
+/** A dots track's cell width and row height for one main step, in px: the Captains surface's tree in place. */
+const PLAN_DOTS = { cell: 24, row: 30 };
 
 /** The words a step and a Captain's plan show. Every surface that names a state reads them from here. */
 const PLAN_STEP_WORD = { done: "Done", running: "Running now", failed: "Failed", waiting: "Waiting for your go", pending: "Not started" };
+/** The short tag a step row carries beside its name; a done or upcoming step carries none. */
+const PLAN_STEP_TAG = { running: "Now", failed: "Failed", waiting: "Needs you" };
+/** What the top card says about the step that matters now, by its state. */
+const PLAN_NOW_WORD = { waiting: "Needs you", failed: "Fixing a problem", running: "Working on now" };
 const PLAN_CARD_WORD = { needs_you: "Needs you", fixing: "Fixing", working: "Working", idle: "Idle", finished: "Finished", closed: "Closed" };
 const PLAN_ORDER = { needs_you: 0, fixing: 1, working: 2, idle: 3, finished: 4, closed: 5 };
 /** The states the Captains header counts, in its order. */
@@ -66,7 +66,8 @@ function planFindStep(plan, id) {
 }
 
 /** Cells for one list: the x of every main step, and where each open fix branch sits. */
-function planLayout(list, s, Z) {
+function planLayout(list, s) {
+  const Z = PLAN_DOTS;
   const pad = 16;
   let x = pad + Z.cell / 2;
   const xs = [];
@@ -282,7 +283,7 @@ function captainCardHtml(r, s) {
 /** A Captain with no plan: a short row under No plan running. Its thread opens from its own button. */
 const captainPlainHtml = (r) => `<div class="pl-idle">${captainMonoHtml(r.name)}<span class="name">${esc(r.name)}</span><span class="machine">${esc(r.machine)}</span><span class="pl-word" data-tone="${r.card.state}">${r.card.word}</span><button type="button" class="ghost" data-open-thread="${esc(r.tab.key)}">${icon("arrow-up-right")}Open thread</button></div>`;
 
-/** The tree in place of an unfolded card: its unfinished plans stacked at the Dots zoom, without step names. Fetches
+/** The tree in place of an unfolded card: its unfinished plans stacked as dots, without step names. Fetches
  * that Captain's plans once per glance change. Its controls are the full plan and the thread. */
 function planInPlaceHtml(r) {
   const c = planRefresh(r.tab);
@@ -296,10 +297,10 @@ function planInPlaceHtml(r) {
   return `<div class="pl-card-body">${trees || `<p class="pl-loading">Every plan is finished.</p>`}${actions}</div>`;
 }
 
-/** A list in the tree in place: its name, its word and its track at the Dots zoom. It has no controls. */
+/** A list in the tree in place: its name, its word and its dots track. It has no controls. */
 function planDotsListHtml(list) {
   const [tone, word] = planListWord(list);
-  return `<section class="pl-list"><div class="pl-list-head"><span class="pl-list-name">${esc(list.name)}</span><span class="pl-word" data-tone="${tone}">${word}</span></div>${planTrackHtml(list, {}, 0)}</section>`;
+  return `<section class="pl-list"><div class="pl-list-head"><span class="pl-list-name">${esc(list.name)}</span><span class="pl-word" data-tone="${tone}">${word}</span></div>${planTrackHtml(list, {})}</section>`;
 }
 
 /** The whole plan of one Captain on the Orchestrator's surface, with All Captains back and Open thread. */
@@ -316,24 +317,17 @@ function planDroppedHtml(p) {
   return `<div class="pl-dropped" role="status">${icon("history")}<span>${text}</span><button type="button" class="icon" data-dismiss-dropped title="Dismiss">${icon("x")}</button></div>`;
 }
 
-function planChipsHtml(glances, plan) {
-  return `<div class="pl-chips" role="tablist">${glances
-    .map((g) => `<button type="button" role="tab" class="pl-chip" data-plan="${esc(g.id)}" data-cstate="${g.state}" aria-selected="${g.id === plan.id}" title="${esc(g.title)} · ${PLAN_CARD_WORD[g.state]}"><i class="pl-cdot"></i><span class="t">${esc(g.title)}</span><span class="n">${g.finished_at ? `Finished ${planClock(g.finished_at)}` : `${g.done}/${g.total}`}</span></button>`)
-    .join("")}</div>`;
-}
-
-function planStepHtml(step, x, y, Z, zoom, s) {
+/** One dot on a dots track. The tree in place names no step: its title holds the name and the state. */
+function planDotHtml(step, x, y, s) {
   const picked = s.step === step.id ? " picked" : "";
-  const meta = zoom === 2 ? `<span class="pl-meta">${esc(planCost(step.cost) || (step.state === "pending" && !step.task ? "" : planRunBy(step)))}</span>` : "";
-  const name = zoom ? `<span class="pl-name">${esc(step.name)}</span>` : "";
-  return `<button type="button" class="pl-step${picked}" data-step="${esc(step.id)}" data-state="${step.state}"${planAfterFix(step) ? ' data-fixed=""' : ""} style="left:${x - Z.cell / 2}px;top:${y - 8}px;width:${Z.cell}px" title="${esc(step.name)} · ${esc(planStepWord(step))}"><span class="pl-dot"></span>${name}${meta}</button>`;
+  return `<button type="button" class="pl-step${picked}" data-step="${esc(step.id)}" data-state="${step.state}"${planAfterFix(step) ? ' data-fixed=""' : ""} style="left:${x - PLAN_DOTS.cell / 2}px;top:${y - 8}px;width:${PLAN_DOTS.cell}px" title="${esc(step.name)} · ${esc(planStepWord(step))}"><span class="pl-dot"></span></button>`;
 }
 
-/** A list's track: the dots on the base line, the open fix branches and the steps, at one zoom level. */
-function planTrackHtml(list, s, zoom) {
-  const Z = PLAN_ZOOMS[zoom];
-  const { xs, fixes, last, width } = planLayout(list, s, Z);
-  const dotY = zoom === 0 ? Z.row / 2 : 12;
+/** A list's dots track: the dots on the base line, the open fix branches and the steps. */
+function planTrackHtml(list, s) {
+  const Z = PLAN_DOTS;
+  const { xs, fixes, last, width } = planLayout(list, s);
+  const dotY = Z.row / 2;
   const height = Z.row + (fixes.length ? Z.row : 0);
   let doneTo = -1;
   while (doneTo + 1 < list.steps.length && list.steps[doneTo + 1].state === "done") doneTo++;
@@ -346,44 +340,98 @@ function planTrackHtml(list, s, zoom) {
     const rx = f.xs.at(-1) + Z.cell * 0.5;
     const healed = f.steps.every((x) => x.state === "done");
     svg += `<path class="pl-u${healed ? " healed" : ""}" d="M${f.at},${dotY} V${fy - r} Q${f.at},${fy} ${f.at + r},${fy} H${rx - r} Q${rx},${fy} ${rx},${fy - r} V${dotY}"/>`;
-    f.steps.forEach((st, k) => (steps += planStepHtml(st, f.xs[k], fy, Z, zoom, s)));
+    f.steps.forEach((st, k) => (steps += planDotHtml(st, f.xs[k], fy, s)));
   }
-  list.steps.forEach((st, i) => (steps += planStepHtml(st, xs[i], dotY, Z, zoom, s)));
-  return `<div class="pl-track" data-z="${zoom}" style="height:${height}px"><div class="pl-canvas" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}" aria-hidden="true">${svg}</svg>${steps}</div></div>`;
+  list.steps.forEach((st, i) => (steps += planDotHtml(st, xs[i], dotY, s)));
+  return `<div class="pl-track" data-z="0" style="height:${height}px"><div class="pl-canvas" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}" aria-hidden="true">${svg}</svg>${steps}</div></div>`;
 }
 
-function planListHtml(list, s, zoom) {
-  const Z = PLAN_ZOOMS[zoom];
+/** What a picked step says under its row: what it does, why it stopped, who runs it, its cost, and its thread. */
+function planStepMoreHtml(step) {
+  const what = step.what ? `<p class="pl-more-what">${esc(step.what)}</p>` : "";
+  const why = step.why && !planAfterFix(step) ? `<p class="pl-why">${esc(step.why)}</p>` : "";
+  const cost = step.cost == null ? "" : `<dt>Cost</dt><dd>${esc(planCost(step.cost))}</dd>`;
+  const open = step.task ? `<button type="button" class="outline pl-open" data-open-task="${esc(step.task)}">${icon("arrow-up-right")}Open thread</button>` : "";
+  return `<div class="pl-more" data-state="${step.state}">${what}${why}<dl class="pl-facts"><dt>Run by</dt><dd>${esc(planRunBy(step))}</dd>${cost}</dl>${open}</div>`;
+}
+
+/** One step as a row: its mark, its whole name, a tag when it is the one that matters now, and below it its fix
+ * steps when the fix is shown, and its details when picked. */
+function planRowHtml(step, s, fix = false) {
+  const picked = s.step === step.id;
+  const mark = step.state === "done" ? icon("check") : step.state === "failed" ? icon("x") : "";
+  const tag = planAfterFix(step) ? `<span class="pl-tag" data-tone="done">after one fix</span>` : PLAN_STEP_TAG[step.state] ? `<span class="pl-tag">${PLAN_STEP_TAG[step.state]}</span>` : "";
+  const fixes = !fix && planFixOpen(s, step) ? step.fixes.flatMap((f) => f.steps).map((x) => planRowHtml(x, s, true)).join("") : "";
+  return `<li class="pl-row-item${fix ? " fix" : ""}"><button type="button" class="pl-row${picked ? " picked" : ""}" data-step="${esc(step.id)}" data-state="${step.state}" aria-expanded="${picked}" title="${esc(planStepWord(step))}"><span class="pl-mark">${mark}</span><span class="pl-row-name">${esc(step.name)}</span>${tag}</button>${picked ? planStepMoreHtml(step) : ""}${fixes ? `<ul class="pl-rows">${fixes}</ul>` : ""}</li>`;
+}
+
+/** The chip that shows or hides how a list's steps were fixed, when any was. */
+function planFixChipHtml(list, s) {
+  const fixSteps = list.steps.filter((x) => x.fixes.length);
+  if (!fixSteps.length) return "";
+  const on = fixSteps.some((x) => planFixOpen(s, x));
+  const n = fixSteps.reduce((k, x) => k + x.fixes.length, 0);
+  return `<button type="button" class="pl-fixchip" data-fixchip="${esc(list.id)}" aria-pressed="${on}" title="${on ? "Hide" : "Show"} how it was fixed">${icon("git-branch")}${n} ${n === 1 ? "fix" : "fixes"}</button>`;
+}
+
+/** A list: its name, done of total, its word and its fix chip, then every step as a row. A plan of one list draws
+ * no head: its fix chip sits beside Steps. */
+function planListHtml(list, s, alone) {
+  const rows = `<ul class="pl-rows">${list.steps.map((x) => planRowHtml(x, s)).join("")}</ul>`;
+  if (alone) return `<section class="pl-list">${rows}</section>`;
   const folded = (s.folded ?? []).includes(list.id);
   const [tone, word] = planListWord(list);
-  const fixSteps = list.steps.filter((x) => x.fixes.length);
-  const fixOn = fixSteps.some((x) => planFixOpen(s, x));
-  const fixCount = fixSteps.reduce((n, x) => n + x.fixes.length, 0);
-  const chip = fixSteps.length
-    ? `<button type="button" class="pl-fixchip" data-fixchip="${esc(list.id)}" aria-pressed="${fixOn}" title="${fixOn ? "Hide" : "Show"} the fix branch">${icon("git-branch")}${fixCount} ${fixCount === 1 ? "fix" : "fixes"}</button>`
-    : "";
-  const bar = `<span class="pl-bar">${list.steps.map((x) => `<i data-state="${x.state}"></i>`).join("")}</span>`;
-  const head = `<div class="pl-list-head"><button type="button" class="pl-fold" data-fold="${esc(list.id)}" aria-expanded="${!folded}">${icon(folded ? "chevron-right" : "chevron-down")}<span class="pl-list-name">${esc(list.name)}</span></button>${bar}<span class="pl-word" data-tone="${tone}">${word}</span>${chip}</div>`;
-  if (folded) return `<section class="pl-list folded">${head}</section>`;
-  const { fixes } = planLayout(list, s, Z);
-  return `<section class="pl-list${fixes.length ? " has-fix" : ""}">${head}${planTrackHtml(list, s, zoom)}</section>`;
+  const done = list.steps.filter((x) => x.state === "done").length;
+  const head = `<div class="pl-list-head"><button type="button" class="pl-fold" data-fold="${esc(list.id)}" aria-expanded="${!folded}">${icon(folded ? "chevron-right" : "chevron-down")}<span class="pl-list-name">${esc(list.name)}</span></button><span class="pl-list-n">${done}/${list.steps.length}</span><span class="pl-word" data-tone="${tone}">${word}</span>${planFixChipHtml(list, s)}</div>`;
+  return folded ? `<section class="pl-list folded">${head}</section>` : `<section class="pl-list">${head}${rows}</section>`;
 }
 
-function planFootHtml(plan, s, what = true) {
+/** The first step after `step` on the main line that has not started. */
+function planNextStep(plan, step) {
+  const ms = planMains(plan);
+  const from = step ? ms.findIndex((x) => x.id === step.id) + 1 : 0;
+  return ms.slice(from).find((x) => x.state === "pending") ?? null;
+}
+
+/** The card at the top: the step that matters now in plain words, what it needs, and what comes after it. */
+function planNowHtml(plan) {
   const live = planLiveStep(plan);
-  const hit = (s.step && planFindStep(plan, s.step)) || (live && planFindStep(plan, live.id));
-  if (!hit) return "";
-  const { step, list, under, fix } = hit;
-  const why = step.why && !planAfterFix(step) ? `<p class="pl-why">${esc(step.why)}</p>` : "";
-  const branch = under ? `Fix ${esc(fix.id)}, under “${esc(under.name)}”` : "Main line";
-  return `<div class="pl-foot" data-state="${step.state}"><p class="pl-foot-state"><span class="pl-dot"></span>${s.step ? planStepWord(step) : `Live now · ${planStepWord(step)}`}</p>
-      <p class="pl-foot-name">${esc(step.name)}</p>${what && step.what ? `<p class="pl-foot-what">${esc(step.what)}</p>` : ""}${why}
-      <dl class="pl-facts"><dt>List</dt><dd>${esc(list.name)}</dd><dt>Run by</dt><dd>${esc(planRunBy(step))}</dd><dt>Branch</dt><dd>${branch}</dd><dt>Cost</dt><dd>${esc(planCost(step.cost)) || "None yet"}</dd></dl>
-      ${step.task ? `<button type="button" class="outline pl-open" data-open-task="${esc(step.task)}">${icon("arrow-up-right")}Open thread</button>` : ""}</div>`;
+  const main = live && (planFindStep(plan, live.id).under ?? live);
+  const next = planNextStep(plan, main);
+  const then = next ? `<p class="pl-now-next"><span>Next</span>${esc(next.name)}</p>` : "";
+  if (!main) {
+    if (plan.closed) return `<div class="pl-now" data-state="pending"><p class="pl-now-word">Closed</p><p class="pl-now-name">${esc(plan.closed)}</p></div>`;
+    if (plan.finished_at || !next) return `<div class="pl-now" data-state="done"><p class="pl-now-word">${icon("check")}All done</p>${plan.finished_at ? `<p class="pl-now-what">Finished at ${planClock(plan.finished_at)}.</p>` : ""}</div>`;
+    return `<div class="pl-now" data-state="pending"><p class="pl-now-word">Up next</p><p class="pl-now-name">${esc(next.name)}</p>${next.what ? `<p class="pl-now-what">${esc(next.what)}</p>` : ""}</div>`;
+  }
+  const fixing = main.state === "failed" && live !== main ? `<p class="pl-now-what">Fixing it now: ${esc(live.name)}</p>` : "";
+  const why = main.why && !planAfterFix(main) ? `<p class="pl-why">${esc(main.why)}</p>` : "";
+  const what = main.what ? `<p class="pl-now-what">${esc(main.what)}</p>` : "";
+  const task = live.task ?? main.task;
+  const by = main.state === "running" ? `<p class="pl-now-by">${esc(planRunBy(main))} is on it</p>` : "";
+  const open = task ? `<button type="button" class="outline pl-open" data-open-task="${esc(task)}">${icon("arrow-up-right")}Open thread</button>` : "";
+  return `<div class="pl-now" data-state="${main.state}"><p class="pl-now-word"><span class="pl-dot"></span>${PLAN_NOW_WORD[main.state]}</p><p class="pl-now-name">${esc(main.name)}</p>${what}${why}${fixing}${by}${open}${then}</div>`;
 }
 
-/** The body of the surface for one Captain: dropped line, switcher, header, the plan's lists, footer. On the
- * Captains surface's full view `captains` drops the dropped line and the footer's "what", and `lead` goes first. */
+/** Every plan of the Captain, the shown one marked, most urgent first: a whole title and its word per row. */
+function planOthersHtml(glances, plan) {
+  const rows = glances
+    .map((g) => `<button type="button" class="pl-other" data-plan="${esc(g.id)}" data-cstate="${g.state}" aria-selected="${g.id === plan.id}"><i class="pl-cdot"></i><span class="t">${esc(g.title)}</span><span class="pl-word" data-tone="${g.state}">${PLAN_CARD_WORD[g.state]}</span><span class="n">${g.finished_at ? planClock(g.finished_at) : `${g.done}/${g.total}`}</span></button>`)
+    .join("");
+  return `<section class="pl-others" role="tablist"><p class="pl-sec">All plans · ${glances.length}</p>${rows}</section>`;
+}
+
+/** A line above the shown plan when another plan needs the user, with a button to show it. */
+function planAlsoHtml(glances, plan) {
+  const need = glances.filter((g) => g.id !== plan.id && g.state === "needs_you");
+  if (!need.length) return "";
+  const text = need.length === 1 ? `Another plan needs you: ${esc(need[0].title)}` : `${need.length} other plans need you`;
+  return `<button type="button" class="pl-also" data-plan="${esc(need[0].id)}"><i class="pl-cdot"></i><span>${text}</span>${icon("chevron-right")}</button>`;
+}
+
+/** The body of the surface for one Captain: dropped line, the shown plan's title and one-line state, the card for
+ * what matters now, every step as a row, and the other plans. On the Captains surface's full view `captains` drops
+ * the dropped line, and `lead` goes first. */
 function planBodyHtml(t, s, { captains = false, lead = "" } = {}) {
   planKeep(s, t);
   const dropped = captains ? "" : planDroppedHtml(panelOf(t));
@@ -394,16 +442,17 @@ function planBodyHtml(t, s, { captains = false, lead = "" } = {}) {
   if (!c.plans) return `${lead}${dropped}<p class="pl-loading">${c.failed ? "Could not load the plan." : "Loading the plan…"}</p>`;
   const plan = planPicked(t, s);
   if (!plan) return `${lead}${dropped}${empty}`;
-  const zoom = s.zoom ?? 1;
-  const chips = glances.length > 1 ? planChipsHtml(glances, plan) : "";
+  const g = glances.find((x) => x.id === plan.id);
   const ms = planMains(plan);
   const done = ms.filter((x) => x.state === "done").length;
-  const head = `<div class="pl-head"><span class="pl-count">${done} of ${ms.length} done</span><span class="pl-zoom" role="group" aria-label="Zoom"><button type="button" class="icon" data-zoom="-1" title="Zoom out" ${zoom === 0 ? "disabled" : ""}>${icon("minus")}</button><span class="pl-zoom-name">${PLAN_ZOOMS[zoom].name}</span><button type="button" class="icon" data-zoom="1" title="Zoom in" ${zoom === 2 ? "disabled" : ""}>${icon("plus")}</button></span></div>
-      <div class="pl-progress"><span style="width:${ms.length ? (done / ms.length) * 100 : 0}%"></span></div>`;
-  const at = plan.closed ? `Closed: ${esc(plan.closed)}` : plan.finished_at ? `Finished at ${planClock(plan.finished_at)}` : `Plan, from your message at ${planClock(plan.asked_at)}`;
-  const root = `<p class="pl-root">${icon("message-circle")}<span><b>${esc(plan.title)}</b><span class="pl-root-at">${at}</span></span></p>`;
-  const lists = plan.lists.map((l) => planListHtml(l, s, zoom)).join("");
-  return `${lead}${dropped}${chips}${head}<div class="pl-scroll">${root}<div class="pl-lists">${lists}</div></div>${planFootHtml(plan, s, !captains)}`;
+  const at = plan.closed ? `Closed: ${esc(plan.closed)}` : plan.finished_at ? `Finished at ${planClock(plan.finished_at)}` : `Asked at ${planClock(plan.asked_at)}`;
+  const word = g ? `<span class="pl-word" data-tone="${g.state}">${PLAN_CARD_WORD[g.state]}</span>` : "";
+  const top = `<div class="pl-top"><p class="pl-title">${esc(plan.title)}</p><p class="pl-sum">${word}<span class="pl-count">${done} of ${ms.length} steps done · ${at}</span></p><div class="pl-progress"><span style="width:${ms.length ? (done / ms.length) * 100 : 0}%"></span></div></div>`;
+  const alone = plan.lists.length === 1;
+  const lists = plan.lists.map((l) => planListHtml(l, s, alone)).join("");
+  const stepsHead = `<div class="pl-steps-head"><p class="pl-sec">Steps</p>${alone ? planFixChipHtml(plan.lists[0], s) : ""}</div>`;
+  const others = glances.length > 1 ? planOthersHtml(glances, plan) : "";
+  return `${lead}${dropped}<div class="pl-scroll">${planAlsoHtml(glances, plan)}${top}${planNowHtml(plan)}${stepsHead}<div class="pl-lists">${lists}</div>${others}</div>`;
 }
 
 function renderPlanPanel(s) {
@@ -436,8 +485,7 @@ function onPlanClick(e) {
     const t = planSubject(s, thread);
     if (!t) return;
     planKeep(s, t);
-    if ((el = q("[data-zoom]"))) s.zoom = Math.max(0, Math.min(2, (s.zoom ?? 1) + Number(el.dataset.zoom)));
-    else if ((el = q("[data-fold]"))) {
+    if ((el = q("[data-fold]"))) {
       const id = el.dataset.fold;
       s.folded = (s.folded ?? []).includes(id) ? s.folded.filter((x) => x !== id) : [...(s.folded ?? []), id];
     } else if ((el = q("[data-fixchip]"))) {
