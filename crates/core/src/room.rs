@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub const ENV: &str = "PINNED_ROOM";
 pub const FILE: &str = "rooms.json";
 pub const CAPTAIN: &str = "captain";
+/// The person, in a post's `to`. Never a seat's name.
+pub const YOU: &str = "you";
 pub const DEFAULT_POST_CAP: u32 = 40;
 pub const MAX_POST_CAP: u32 = 200;
 pub const MAX_SEATS: usize = 12;
@@ -22,14 +24,14 @@ pub const MIN_SEATS: usize = 2;
 pub const TEXT_MAX: usize = 8_000;
 const NAME_MAX: usize = 40;
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Open,
     Settled,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", tag = "who")]
 pub enum Author {
     Seat { name: String },
@@ -65,6 +67,16 @@ pub struct Post {
     /// The id its author gave it. A repeat under the same id answers this post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_id: Option<String>,
+    /// The seats, or `captain`, the author addressed. Empty: the whole room.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+    /// It answers the person, so it names them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_you: bool,
+    /// What the room delivers rather than how it gets there: a seat's summary, the synthesis, the
+    /// close, or a post its author marked so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolution: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -156,7 +168,8 @@ pub struct Outcome {
 pub enum Speech {
     Seat { name: String, text: String, to: Vec<String> },
     Card { text: String, to: Vec<String> },
-    User { text: String },
+    /// The person's line. `to` names seats; empty speaks to the whole room. The Captain hears it either way.
+    User { text: String, to: Vec<String> },
 }
 
 impl Speech {
@@ -165,6 +178,64 @@ impl Speech {
             Speech::Seat { name, .. } => Author::Seat { name: name.clone() },
             Speech::Card { .. } => Author::Card,
             Speech::User { .. } => Author::User,
+        }
+    }
+}
+
+/// A room as its thread shows it: who sits there and how far each got, and its posts after `from`.
+#[derive(Serialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct View {
+    pub status: Status,
+    pub brief: String,
+    pub seats: Vec<SeatView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synthesis: Option<String>,
+    pub posts: Vec<PostView>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct SeatView {
+    pub name: String,
+    pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct PostView {
+    pub seq: u64,
+    pub at: u64,
+    pub author: Author,
+    /// The seats, or `captain`, it named. Empty: the whole room.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_you: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resolution: bool,
+    pub text: String,
+}
+
+impl Room {
+    /// The posts are those `keep` holds by seq, so the view matches the page its items came in.
+    pub fn view(&self, keep: impl Fn(u64) -> bool) -> View {
+        View {
+            status: self.status,
+            brief: self.brief.clone(),
+            seats: self.seats.iter().map(|seat| SeatView { name: seat.name.clone(), done: seat.done, summary: seat.summary.clone() }).collect(),
+            round: self.rounds.as_ref().map(|rounds| rounds.round),
+            rounds: self.rounds.as_ref().map(|rounds| rounds.total),
+            synthesis: self.rounds.as_ref().and_then(|rounds| rounds.synthesis.clone()),
+            posts: self
+                .posts
+                .iter()
+                .filter(|post| keep(post.seq))
+                .map(|post| PostView { seq: post.seq, at: post.at, author: post.author.clone(), to: post.named.clone(), to_you: post.to_you, resolution: post.resolution, text: post.text.clone() })
+                .collect(),
         }
     }
 }
@@ -273,12 +344,14 @@ impl Store {
     }
 
     pub fn post(&mut self, id: &str, speech: Speech, now: u64) -> Result<Outcome, String> {
-        self.post_with(id, speech, None, now)
+        self.post_with(id, speech, None, false, now)
     }
 
     /// `post` under the author's own `post_id`. A repeat of that id appends nothing and answers the first post.
     /// In a debate a seat posts once a round, and once the rounds are over only the synthesis seat posts.
-    pub fn post_with(&mut self, id: &str, speech: Speech, post_id: Option<&str>, now: u64) -> Result<Outcome, String> {
+    /// `resolution` marks what the room delivers. A seat's or the Captain's post to the whole room that
+    /// follows a line the person addressed to them answers the person, and names them, as `to: ["you"]` does.
+    pub fn post_with(&mut self, id: &str, speech: Speech, post_id: Option<&str>, resolution: bool, now: u64) -> Result<Outcome, String> {
         let index = self.index(id)?;
         let post_id = post_id.map(str::trim).filter(|post_id| !post_id.is_empty());
         if let Some(post_id) = post_id {
@@ -291,7 +364,7 @@ impl Store {
         if self.rooms[index].status != Status::Open {
             return Err(format!("{id} is closed"));
         }
-        let (author, text, to) = match speech {
+        let (author, text, to, named, said_you) = match speech {
             Speech::Seat { name, text, to } => {
                 if !self.rooms[index].seats.iter().any(|seat| seat.name == name && !seat.done) {
                     return Err(match self.rooms[index].seats.iter().any(|seat| seat.name == name) {
@@ -302,14 +375,31 @@ impl Store {
                 if let Some(rounds) = &self.rooms[index].rounds {
                     check_turn(rounds, &name)?;
                 }
-                (Author::Seat { name: name.clone() }, check_text(&text)?, self.audience(index, Some(&name), &to, false)?)
+                let (to, said_you) = without_you(&to);
+                let audience = self.audience(index, Some(&name), &to, false)?;
+                (Author::Seat { name: name.clone() }, check_text(&text)?, audience, named_in(&to), said_you)
             }
-            Speech::Card { text, to } => (Author::Card, check_text(&text)?, self.audience(index, None, &to, false)?),
-            Speech::User { text } => (Author::User, check_text(&text)?, self.audience(index, None, &[], true)?),
+            Speech::Card { text, to } => {
+                let (to, said_you) = without_you(&to);
+                let audience = self.audience(index, None, &to, false)?;
+                (Author::Card, check_text(&text)?, audience, named_in(&to), said_you)
+            }
+            Speech::User { text, to } => {
+                let to = named_in(&to);
+                let mut audience = self.audience(index, None, &to, to.is_empty())?;
+                if !audience.iter().any(|name| name == CAPTAIN) {
+                    audience.push(CAPTAIN.to_owned());
+                }
+                (Author::User, check_text(&text)?, audience, to, false)
+            }
         };
+        let to_you = said_you || (named.is_empty() && answers_you(&self.rooms[index], &author));
         self.push(index, author.clone(), text, to, now);
         if let Some(post) = self.rooms[index].posts.last_mut() {
             post.post_id = post_id.map(str::to_owned);
+            post.named = named;
+            post.to_you = to_you;
+            post.resolution = resolution;
         }
         let rounds_closed = match &author {
             Author::Seat { name } => self.seat_spoke(index, name, now),
@@ -339,6 +429,7 @@ impl Store {
         seat.summary = Some(summary.clone());
         let audience = self.audience(index, Some(name), &[], true)?;
         self.push(index, Author::System, format!("{name} finished: {summary}"), audience, now);
+        self.resolves(index);
         let settled = self.settle_if_all_done(index, now);
         let rounds_closed = self.end_round_if_due(index, now);
         let closed = settled || rounds_closed || self.close_if_full(index, now);
@@ -403,6 +494,7 @@ impl Store {
         self.rooms[index].status = Status::Settled;
         let reason = reason.trim();
         self.push(index, Author::System, close_text(&self.rooms[index], reason), vec![CAPTAIN.to_owned()], now);
+        self.resolves(index);
         let wakes = self.wakes(index);
         if self.rooms[index].published {
             self.write();
@@ -417,7 +509,19 @@ impl Store {
             .posts
             .iter()
             .filter(|post| post.seq > since)
-            .map(|post| json!({ "seq": post.seq, "author": label(&post.author), "text": post.text, "at": post.at }))
+            .map(|post| {
+                let mut line = json!({ "seq": post.seq, "author": label(&post.author), "text": post.text, "at": post.at });
+                if !post.named.is_empty() {
+                    line["to"] = json!(post.named);
+                }
+                if post.to_you {
+                    line["to_you"] = json!(true);
+                }
+                if post.resolution {
+                    line["resolution"] = json!(true);
+                }
+                line
+            })
             .collect();
         let seats: Vec<Value> = room.seats.iter().map(|seat| json!({ "name": seat.name, "done": seat.done, "summary": seat.summary })).collect();
         let mut page = json!({ "id": room.id, "status": match room.status { Status::Open => "open", Status::Settled => "settled" }, "seq": room.seq, "brief": room.brief, "seats": seats, "posts": posts });
@@ -541,7 +645,14 @@ impl Store {
     fn push(&mut self, index: usize, author: Author, text: String, to: Vec<String>, now: u64) {
         let room = &mut self.rooms[index];
         room.seq += 1;
-        room.posts.push(Post { seq: room.seq, author, to, text, at: now, post_id: None });
+        room.posts.push(Post { seq: room.seq, author, to, text, at: now, post_id: None, named: vec![], to_you: false, resolution: false });
+    }
+
+    /// The last post is what the room delivers.
+    fn resolves(&mut self, index: usize) {
+        if let Some(post) = self.rooms[index].posts.last_mut() {
+            post.resolution = true;
+        }
     }
 
     fn close_if_full(&mut self, index: usize, now: u64) -> bool {
@@ -556,6 +667,7 @@ impl Store {
         self.rooms[index].status = Status::Settled;
         let text = close_text(&self.rooms[index], &reason);
         self.push(index, Author::System, text, vec![CAPTAIN.to_owned()], now);
+        self.resolves(index);
         true
     }
 
@@ -566,6 +678,7 @@ impl Store {
         self.rooms[index].status = Status::Settled;
         let text = close_text(&self.rooms[index], "");
         self.push(index, Author::System, text, vec![CAPTAIN.to_owned()], now);
+        self.resolves(index);
         true
     }
 
@@ -574,6 +687,7 @@ impl Store {
     fn seat_spoke(&mut self, index: usize, name: &str, now: u64) -> bool {
         let Some(rounds) = self.rooms[index].rounds.as_mut() else { return false };
         if rounds.synthesizing {
+            self.resolves(index);
             let text = self.rooms[index].posts.last().map(|post| post.text.clone()).unwrap_or_default();
             return self.end_debate(index, &format!("{name} wrote the synthesis:\n{text}"), now);
         }
@@ -622,6 +736,7 @@ impl Store {
         self.rooms[index].status = Status::Settled;
         let text = close_text(&self.rooms[index], reason);
         self.push(index, Author::System, text, vec![CAPTAIN.to_owned()], now);
+        self.resolves(index);
         true
     }
 
@@ -806,6 +921,34 @@ pub fn seat_brief(id: &str, name: &str, others: &[String], brief: &str, rounds: 
     text
 }
 
+/// The seats a line the person typed opens with, as `@Ana @Beto text`, and the text after them.
+/// A name may hold spaces, so the longest seat name that fits wins. `@captain` names the Captain.
+pub fn mentions(room: &Room, text: &str) -> (Vec<String>, String) {
+    let mut names = room.seats.iter().map(|seat| seat.name.clone()).collect::<Vec<_>>();
+    names.push(CAPTAIN.to_owned());
+    names.sort_by_key(|name| std::cmp::Reverse(name.chars().count()));
+    let mut to = vec![];
+    let mut rest = text.trim_start();
+    'mention: while let Some(after) = rest.strip_prefix('@') {
+        for name in &names {
+            let Some(head) = after.get(..name.len()).filter(|head| head.eq_ignore_ascii_case(name)) else { continue };
+            let tail = &after[head.len()..];
+            if tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ':') {
+                if !to.contains(name) {
+                    to.push(name.clone());
+                }
+                rest = tail.trim_start_matches([',', ':']).trim_start();
+                continue 'mention;
+            }
+        }
+        break;
+    }
+    match to.is_empty() {
+        true => (to, text.to_owned()),
+        false => (to, rest.to_owned()),
+    }
+}
+
 /// One seat name, trimmed, or why it cannot name a seat.
 pub fn check_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
@@ -816,7 +959,7 @@ pub fn check_name(raw: &str) -> Result<String, String> {
     if name.chars().any(|c| c == ':' || c == '\n' || c == '\r') {
         return Err(format!("seat name \"{name}\" cannot contain a colon or a new line"));
     }
-    if name.eq_ignore_ascii_case(CAPTAIN) || name.eq_ignore_ascii_case("you") {
+    if name.eq_ignore_ascii_case(CAPTAIN) || name.eq_ignore_ascii_case(YOU) {
         return Err(format!("seat name \"{name}\" is reserved"));
     }
     Ok(name.to_owned())
@@ -879,6 +1022,37 @@ fn close_text(room: &Room, reason: &str) -> String {
     lines.join("\n")
 }
 
+/// `to` without the person, and whether it named them.
+fn without_you(to: &[String]) -> (Vec<String>, bool) {
+    let you = |name: &String| name.trim().eq_ignore_ascii_case(YOU);
+    (to.iter().filter(|name| !you(name)).cloned().collect(), to.iter().any(you))
+}
+
+/// The names a post addressed, trimmed, once each, `captain` spelled as the room spells it.
+fn named_in(to: &[String]) -> Vec<String> {
+    let mut named: Vec<String> = vec![];
+    for name in to.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+        let name = if name.eq_ignore_ascii_case(CAPTAIN) { CAPTAIN.to_owned() } else { name.to_owned() };
+        if !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    named
+}
+
+/// The person wrote to `author` since `author` last spoke to the room or to them: the Captain hears
+/// every line of theirs, a seat the lines that named it or the whole room. A word to one seat in
+/// between answers no one.
+fn answers_you(room: &Room, author: &Author) -> bool {
+    let key = match author {
+        Author::Card => CAPTAIN,
+        Author::Seat { name } => name.as_str(),
+        Author::User | Author::System => return false,
+    };
+    let since = room.posts.iter().rposition(|post| &post.author == author && (post.to_you || post.named.is_empty())).map_or(0, |at| at + 1);
+    room.posts[since..].iter().any(|post| post.author == Author::User && (key == CAPTAIN || post.named.is_empty() || post.named.iter().any(|name| name == key)))
+}
+
 fn label(author: &Author) -> String {
     match author {
         Author::Seat { name } => name.clone(),
@@ -888,11 +1062,21 @@ fn label(author: &Author) -> String {
     }
 }
 
+/// A post as one line: `Ana → Beto, you: [resolution] text`.
 pub fn line_of(post: &Post) -> String {
-    match &post.author {
-        Author::System => post.text.clone(),
-        author => format!("{}: {}", label(author), post.text),
+    let mark = if post.resolution { "[resolution] " } else { "" };
+    if post.author == Author::System {
+        return format!("{mark}{}", post.text);
     }
+    let mut to: Vec<String> = post.named.iter().map(|name| if name == CAPTAIN { "Captain".to_owned() } else { name.clone() }).collect();
+    if post.to_you {
+        to.push(YOU.to_owned());
+    }
+    let head = match to.is_empty() {
+        true => label(&post.author),
+        false => format!("{} → {}", label(&post.author), to.join(", ")),
+    };
+    format!("{head}: {mark}{}", post.text)
 }
 
 fn wake_for(room: &Room, who: Who, cursor: u64, tab: &str) -> Option<Wake> {
@@ -903,6 +1087,10 @@ fn wake_for(room: &Room, who: Who, cursor: u64, tab: &str) -> Option<Wake> {
     let through = pending.last()?.seq;
     let mut lines = vec![format!("[room {}]", room.id)];
     lines.extend(pending.iter().map(|post| line_of(post)));
+    let named = |post: &&Post| post.named.is_empty() || post.named.iter().any(|name| name == who.key());
+    if pending.iter().filter(|post| post.author == Author::User).any(|post| who == Who::Captain || named(post)) {
+        lines.push("The person wrote in the room. Answer them there with room_post, with you in to, so the post names them.".to_owned());
+    }
     Some(Wake { key: wake_key(&room.id, who.key(), through), tab: tab.to_owned(), who, through, text: lines.join("\n") })
 }
 
@@ -1014,7 +1202,7 @@ mod tests {
         say(&mut store, &id, "Ana", "split on the colon").unwrap();
         let card = store.post(&id, Speech::Card { text: "keep it short".into(), to: vec![] }, 3).unwrap();
         assert_eq!(woken(&acked(&mut store, &id, card)), vec!["Beto", "Cleo"]);
-        let user = store.post(&id, Speech::User { text: "and simple".into() }, 4).unwrap();
+        let user = store.post(&id, Speech::User { text: "and simple".into(), to: vec![] }, 4).unwrap();
         assert_eq!(woken(&acked(&mut store, &id, user)), vec!["Beto", "Cleo", "captain"]);
         let named = store.post(&id, Speech::Card { text: "Ana, one more?".into(), to: names(&["Ana"]) }, 5).unwrap();
         assert_eq!(woken(&named), Vec::<&str>::new(), "even by name, Ana waits for the next round");
@@ -1219,9 +1407,73 @@ mod tests {
         store.ack(&id, &Who::Seat("Beto".into()), outcome.wakes[0].through);
         let outcome = store.post(&id, Speech::Seat { name: "Ana".into(), text: "everyone now".into(), to: vec![] }, 3).unwrap();
         let cleo = outcome.wakes.iter().find(|wake| wake.who == Who::Seat("Cleo".into())).unwrap();
-        assert_eq!(cleo.text, "[room room-1]\nAna: only Beto\nAna: everyone now");
+        assert_eq!(cleo.text, "[room room-1]\nAna → Beto: only Beto\nAna: everyone now");
         let beto = outcome.wakes.iter().find(|wake| wake.who == Who::Seat("Beto".into())).unwrap();
         assert_eq!(beto.text, "[room room-1]\nAna: everyone now");
+    }
+
+    #[test]
+    fn a_line_the_person_aims_at_one_seat_wakes_that_seat_and_the_captain_only() {
+        let mut store = Store::load(None);
+        let id = open(&mut store);
+        bind(&mut store, &id);
+        let outcome = store.post(&id, Speech::User { text: "take the tests".into(), to: names(&["Beto"]) }, 2).unwrap();
+        assert_eq!(woken(&outcome), vec!["Beto", "captain"]);
+        assert!(outcome.wakes.iter().all(|wake| wake.text.contains("You → Beto: take the tests")), "{:?}", outcome.wakes);
+        assert_eq!(store.post(&id, Speech::User { text: "hm".into(), to: names(&["Zed"]) }, 3).unwrap_err(), "no seat Zed in room-1");
+    }
+
+    #[test]
+    fn the_answer_to_a_line_the_person_wrote_names_them_once() {
+        let mut store = Store::load(None);
+        let id = open(&mut store);
+        bind(&mut store, &id);
+        let asked = store.post(&id, Speech::User { text: "validate it on a preview".into(), to: vec![] }, 2).unwrap();
+        let captain = asked.wakes.iter().find(|wake| wake.who == Who::Captain).unwrap();
+        assert!(captain.text.ends_with("The person wrote in the room. Answer them there with room_post, with you in to, so the post names them."), "{}", captain.text);
+        store.post(&id, Speech::Card { text: "Ana, a preview first".into(), to: names(&["Ana"]) }, 3).unwrap();
+        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → Ana: Ana, a preview first", "an order to one seat does not answer the person");
+        store.post(&id, Speech::Card { text: "a preview before the merge".into(), to: vec![] }, 4).unwrap();
+        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → you: a preview before the merge");
+        store.post(&id, Speech::Card { text: "Beto, wait for Ana".into(), to: vec![] }, 4).unwrap();
+        assert!(!store.get(&id).unwrap().posts.last().unwrap().to_you, "the person was answered already");
+        store.post(&id, Speech::Card { text: "done here".into(), to: names(&["YOU"]) }, 5).unwrap();
+        assert_eq!(line_of(store.get(&id).unwrap().posts.last().unwrap()), "Captain → you: done here", "to: you names them on purpose");
+        store.post(&id, Speech::Seat { name: "Beto".into(), text: "ok".into(), to: vec![] }, 6).unwrap();
+        assert!(store.get(&id).unwrap().posts.last().unwrap().to_you, "Beto had not spoken since the line to the whole room");
+        store.post(&id, Speech::User { text: "Ana, why?".into(), to: names(&["Ana"]) }, 6).unwrap();
+        store.post(&id, Speech::Seat { name: "Beto".into(), text: "waiting".into(), to: vec![] }, 7).unwrap();
+        assert!(!store.get(&id).unwrap().posts.last().unwrap().to_you, "the line was not for Beto");
+        store.post(&id, Speech::Seat { name: "Ana".into(), text: "the build needs it".into(), to: vec![] }, 8).unwrap();
+        assert!(store.get(&id).unwrap().posts.last().unwrap().to_you);
+    }
+
+    #[test]
+    fn what_the_room_delivers_is_marked_and_progress_is_not() {
+        let mut store = Store::load(None);
+        let id = open(&mut store);
+        bind(&mut store, &id);
+        store.post(&id, Speech::Seat { name: "Ana".into(), text: "reading the parser".into(), to: vec![] }, 2).unwrap();
+        store.post_with(&id, Speech::Seat { name: "Ana".into(), text: "PR 12 fixes it".into(), to: vec![] }, None, true, 3).unwrap();
+        store.finish(&id, "Beto", "tests pass", 4).unwrap();
+        store.close(&id, "the parser is fixed", 5).unwrap();
+        let view = store.get(&id).unwrap().view(|_| true);
+        let marked: Vec<_> = view.posts.iter().map(|post| (post.text.lines().next().unwrap().to_owned(), post.resolution)).collect();
+        assert_eq!(marked, vec![("reading the parser".to_owned(), false), ("PR 12 fixes it".to_owned(), true), ("Beto finished: tests pass".to_owned(), true), ("room-1 is closed".to_owned(), true)]);
+        assert_eq!(view.status, Status::Settled);
+        assert_eq!(view.seats.iter().map(|seat| (seat.name.as_str(), seat.done)).collect::<Vec<_>>(), vec![("Ana", false), ("Beto", true)]);
+        assert_eq!(store.get(&id).unwrap().view(|seq| seq > 3).posts.len(), 1);
+    }
+
+    #[test]
+    fn a_line_opens_with_the_seats_it_names() {
+        let mut store = Store::load(None);
+        let id = store.open("/app", "tab-captain", "Fix it.", &names(&["Ana", "Ana Silva", "Beto"]), None, None, None, 1).unwrap();
+        let room = store.get(&id).unwrap();
+        assert_eq!(mentions(room, "@Ana Silva, @captain look at this"), (names(&["Ana Silva", "captain"]), "look at this".to_owned()));
+        assert_eq!(mentions(room, "@ana: and you"), (names(&["Ana"]), "and you".to_owned()));
+        assert_eq!(mentions(room, "@Anarchy is not a seat"), (vec![], "@Anarchy is not a seat".to_owned()));
+        assert_eq!(mentions(room, "mail me @Beto"), (vec![], "mail me @Beto".to_owned()));
     }
 
     #[test]
@@ -1232,7 +1484,7 @@ mod tests {
         let outcome = store.post(&id, Speech::Seat { name: "Ana".into(), text: "captain, the split is wrong".into(), to: names(&["captain"]) }, 2).unwrap();
         assert_eq!(outcome.wakes.iter().map(|wake| wake.who.clone()).collect::<Vec<_>>(), vec![Who::Captain]);
         store.ack(&id, &Who::Captain, outcome.seq);
-        let outcome = store.post(&id, Speech::User { text: "Ship it.".into() }, 3).unwrap();
+        let outcome = store.post(&id, Speech::User { text: "Ship it.".into(), to: vec![] }, 3).unwrap();
         let who: Vec<_> = outcome.wakes.iter().map(|wake| wake.who.clone()).collect();
         assert_eq!(who, vec![Who::Seat("Ana".into()), Who::Seat("Beto".into()), Who::Captain]);
         assert!(outcome.wakes.iter().all(|wake| wake.text.contains("You: Ship it.")));
@@ -1313,7 +1565,7 @@ mod tests {
         store.bind_seat(&id, "Beto", "task-beto", "tab-beto").unwrap();
         let (_, wake) = store.pending_wakes().into_iter().find(|(_, wake)| wake.who == Who::Seat("Beto".into())).unwrap();
         assert_eq!(wake.tab, "tab-beto");
-        assert_eq!(wake.text, "[room room-1]\nAna: Beto, take the tests");
+        assert_eq!(wake.text, "[room room-1]\nAna → Beto: Beto, take the tests");
     }
 
     #[test]
