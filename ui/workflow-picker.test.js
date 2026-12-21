@@ -87,7 +87,7 @@ function load({ linear = null, bots = [], linearSuggestions = null, reply = () =
     `${settingsSrc}\nglobalThis.__actions = actions; globalThis.__steps = STEPS; globalThis.__tidy = tidy; globalThis.__state = () => ({ page, view }); globalThis.__setSettings = (next) => { settings = next; }; globalThis.__settings = () => settings; globalThis.__sections = settingsSections;`,
     context,
   );
-  context.__setSettings({ linear, slack: bots[0] ?? null, slack_bots: bots, connectors: [], checked: null });
+  context.__setSettings({ linear, slack: bots[0] ?? null, slack_bots: bots, connectors: [], checked: null, schedule_triggers: true });
   const html = () => byId("settings-page").innerHTML;
   const fire = (type, target) => {
     for (const fn of byId("settings-page").listeners[type] ?? []) fn({ target: { closest: () => null, ...target } });
@@ -1343,7 +1343,20 @@ test("a schedule needs no connector, starts on weekdays at 09:00 in the browser'
   assert.deepEqual(plain(env.watch()), want);
   assert.deepEqual(plain(env.state().view.draft.trigger), want);
   assert.equal(env.next(), "Next runs: tomorrow 09:00, Wed 09:00, Thu 09:00");
-  assert.match(env.html(), /starts within a minute of its time/);
+  assert.match(env.html(), /starts within a minute of its time\. If the last one is still running or waiting, it starts once that one ends, or is skipped when that takes over an hour\./);
+});
+
+test("on a hub from before schedules, a schedule says to update the hub instead of its next runs", async () => {
+  const env = await newSchedule();
+  const { schedule_triggers, ...older } = env.context.__settings();
+  env.context.__setSettings(older);
+  env.context.redraw();
+  assert.equal(env.next(), "Update pinned on the hub to start workflows on a schedule.");
+  assert.doesNotMatch(env.html(), /Next run/);
+  Object.assign(env.state().view.draft, { name: "Standup", folder: "/code/api", instructions: "Write it." });
+  await env.context.__actions["save-connector"]();
+  assert.equal(env.calls.filter((call) => call.cmd === "save_connector").length, 0);
+  assert.equal(env.byId("editor-error").textContent, "Update pinned on the hub to start workflows on a schedule.");
 });
 
 test("a schedule's card reads as a sentence", () => {
@@ -1387,6 +1400,22 @@ test("Repeat keeps the time from one choice to the next, and a field out of rang
   env.pick("hour");
   env.type("minute", "15", { min: "0", max: "59" });
   assert.equal(env.watch().schedule.expr, "15 * * * *");
+});
+
+test("a time cleared to be typed again is left alone until the field is left, and then goes back to the schedule's", async () => {
+  const env = await newSchedule();
+  const drawn = env.html();
+  env.byId("settings-page").innerHTML = "typing";
+  const field = { dataset: { schedule: "time" }, value: "" };
+  env.fire("input", field);
+  env.fire("change", field);
+  assert.equal(env.html(), "typing", "a redraw would put the time back under the typing");
+  const left = { ...field, closest: () => null };
+  for (const fn of env.byId("settings-page").listeners.focusout) fn({ target: left });
+  assert.equal(left.value, "09:00");
+  assert.equal(env.watch().schedule.expr, "0 9 * * 1-5");
+  env.context.redraw();
+  assert.equal(env.html(), drawn);
 });
 
 test("the cron field shows only for Custom, stays while its text could be a simpler choice, and says what is wrong", async () => {
@@ -1485,16 +1514,74 @@ test("a settings push while searching keeps the words and the caret", async () =
   await openPicker(env);
   search(env, "linear label");
   const field = env.byId("trigger-search");
-  const caret = [];
-  Object.assign(field, { closest: () => field, selectionStart: 6, focus: () => caret.push("focus"), setSelectionRange: (...at) => caret.push(at) });
-  env.context.document.activeElement = field;
-  env.byId("settings-page").querySelector = (selector) => (selector === "#trigger-search" ? field : null);
+  const caret = holdFocus(env, field, "#trigger-search");
+  field.selectionStart = 6;
   env.context.settingsOpen = () => true;
   env.context.showPage("connectors");
   await flush();
   assert.match(env.html(), /id="trigger-search"[^>]*value="linear label"/);
   assert.doesNotMatch(env.html(), /A Linear issue changes status/);
   assert.deepEqual(plain(caret.slice(0, 2)), ["focus", [6, 6]]);
+});
+
+/** Focuses `field`, one of the page's `alike` controls that `selector` finds, and records what is done to it. */
+function holdFocus(env, field, selector, alike = [field]) {
+  const done = [];
+  Object.assign(field, { closest: () => field, focus: () => done.push("focus"), setSelectionRange: (...at) => done.push(at) });
+  env.context.document.activeElement = field;
+  env.byId("settings-page").querySelectorAll = (asked) => (asked === selector ? alike : []);
+  return done;
+}
+
+test("the editor drawn again under someone typing keeps the field, the caret and the scroll", async () => {
+  const env = await newSchedule();
+  env.context.CSS = { escape: String };
+  const other = { focus: () => assert.fail("the first control that looks alike is another one") };
+  const field = { attributes: [{ name: "data-bind", value: "folder" }], selectionStart: 9 };
+  const done = holdFocus(env, field, '[data-bind="folder"]', [other, field]);
+  Object.assign(field, { closest: (selector) => (selector === "#settings-page" ? field : null) });
+  scrolls(env).scrollTop = 640;
+  env.context.redraw();
+  assert.deepEqual(plain(done), ["focus", [9, 9]]);
+  assert.equal(env.byId("settings-page").scrollTop, 640);
+});
+
+/** Makes the page lose its scroll when its content is replaced, as a browser does. */
+function scrolls(env) {
+  const page = env.byId("settings-page");
+  let html = page.innerHTML;
+  return Object.defineProperty(page, "innerHTML", { get: () => html, set: (next) => ((html = next), (page.scrollTop = 0)) });
+}
+
+test("a settings push leaves the page scrolled where it was, and another view opens at its top", async () => {
+  const env = load();
+  env.context.settingsOpen = () => true;
+  env.context.showPage("connectors");
+  await openPicker(env);
+  const page = scrolls(env);
+  page.scrollTop = 600;
+  env.context.onHubSettings(env.context.__settings());
+  assert.equal(page.scrollTop, 600);
+  await env.click("schedule");
+  assert.equal(env.state().view.name, "edit");
+  assert.equal(page.scrollTop, 0);
+});
+
+test("a trigger this pinned doesn't know is named as unknown, and any trigger can be picked in its place", async () => {
+  const env = await savedSchedule(() => ({}));
+  env.state().view.draft.graph.nodes[0].watch = { kind: "carrier-pigeon" };
+  env.context.redraw();
+  const panel = env.html().slice(env.html().indexOf('class="node-panel"'));
+  assert.match(panel, /Unknown trigger/);
+  assert.match(panel, /<option value="" disabled selected>Pick a trigger<\/option>/);
+  assert.equal(panel.match(/<option[^>]* selected/g).length, 1);
+  assert.doesNotMatch(env.html(), /Called by another workflow<\/b>/);
+  const { rows } = setupOf(env);
+  assert.match(rows[0], /\[Unknown trigger\]/);
+  assert.match(rows.at(-1), /This pinned doesn't know its trigger\. Update pinned, or pick another trigger\./);
+  env.fire("change", { dataset: { bind: "graph.nodes.0.watch.kind" }, value: "schedule" });
+  await flush();
+  assert.equal(env.watch().kind, "schedule");
 });
 
 test("picking a pull request event opens a workflow on that event, also after the detour to connect GitHub", async () => {

@@ -1369,6 +1369,17 @@ test("an export that an import would refuse is not written, and the person sees 
   assert.deepEqual(notes, ["Couldn't export: Workflow must have a non-empty name.", "Couldn't export: disk full"]);
 });
 
+test("the import preview says a schedule in words, and its zone when it is not this device's", () => {
+  const ctx = { PinnedSchedule, PinnedGraph, window: {}, document: { body: { dataset: {} }, getElementById: createFakeElement, querySelector: createFakeElement, querySelectorAll: () => [] }, addEventListener() {}, visibleInterval() {}, load: () => null, listen() {}, icon: () => "" };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(`${settingsSrc}\n${guiTransferSrc}`, ctx);
+  const said = (expr, tz) => ctx.wfTransferTriggerSummary({ kind: "schedule", schedule: { kind: "cron", expr }, tz });
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  assert.equal(said("0 9 * * 1-5", here), "Schedule: Weekdays at 09:00");
+  assert.equal(said("0 9 * * 1-5", "Pacific/Chatham"), "Schedule: Weekdays at 09:00 (Pacific/Chatham time)");
+  assert.equal(said("*/7 3 * * *", here), "Schedule: Custom schedule (*/7 3 * * *)");
+});
+
 test("an imported file has one trigger, and its choice ports match its edges", () => {
   const file = exportWorkflow({
     name: "Sorter",

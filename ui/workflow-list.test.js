@@ -10,7 +10,7 @@ const LISTS = new Set(["vercel_models", "github_repos"]);
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** The Workflows page as index.html loads it, on `connectors`, with the hub played by `answer`. */
-function listPage(connectors, { runs = [], answer = async () => ({}), linear = { name: "Ada" } } = {}) {
+function listPage(connectors, { runs = [], answer = async () => ({}), linear = { name: "Ada" }, schedules = true } = {}) {
   const calls = [];
   const listeners = {};
   const windowListeners = {};
@@ -72,7 +72,7 @@ function listPage(connectors, { runs = [], answer = async () => ({}), linear = {
   context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(src, context);
-  vm.runInContext(`settings = ${JSON.stringify({ linear, slack: null, slack_bots: [], connectors, checked: { at: new Date().toISOString(), error: null } })}`, context);
+  vm.runInContext(`settings = ${JSON.stringify({ linear, slack: null, slack_bots: [], connectors, checked: { at: new Date().toISOString(), error: null }, schedule_triggers: schedules })}`, context);
   const html = () => byId("settings-page").innerHTML;
   return {
     context,
@@ -400,9 +400,38 @@ test("a workflow that is on but can't start says why instead of its next run", a
   assert.match(text(page.row("a")), /Can't start Choose the folder or the repository/);
   assert.doesNotMatch(page.row("a"), /Next run/);
   assert.match(text(page.row("b")), /Can't start Connect Linear/);
-  assert.match(text(page.row("c")), /Can't start Repair its trigger\./);
+  assert.match(text(page.row("c")), /Can't start This pinned doesn&#39;t know its trigger\. Update pinned, or pick another trigger\./);
   assert.match(page.row("c"), /data-action="edit-connector"/);
   assert.doesNotMatch(page.row("d"), /Can't start/, "a paused workflow is only paused");
+});
+
+test("a workflow that another trigger can still start is on, and says which one can't", async () => {
+  const label = { id: "l", name: "Label", position: [0, 150], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const either = scheduled("a", "Standup", "0 9 * * 1-5", "/code/api");
+  either.graph.nodes.push(label);
+  either.graph.edges.push({ from: "l", port: "out", to: "s" });
+  const page = await opened([either], { linear: null });
+  assert.match(text(page.row("a")), /On Next run tomorrow 09:00 One trigger can&#39;t start it\. Connect Linear under Connectors\./);
+  assert.doesNotMatch(page.row("a"), /Can't start/);
+
+  const mention = { ...label, id: "m", watch: { kind: "slack-mention", channel: "support" } };
+  const both = scheduled("b", "Both", "0 9 * * 1-5", "/code/api");
+  both.graph.nodes = [label, mention, { id: "j", name: "Join", position: [100, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 }, both.graph.nodes[1]];
+  both.graph.edges = [{ from: "l", port: "out", to: "j" }, { from: "m", port: "out", to: "j" }, { from: "j", port: "out", to: "s" }];
+  assert.match(text((await opened([both])).row("b")), /Can't start Connect Slack under Connectors\./, "a join needs all of its triggers");
+});
+
+test("a run that is not over holds the next one back, and the row says so", async () => {
+  const live = (status) => ({ ...run("r1", "a", 0, status), subject: { kind: "linear-issue", issue: "schedule:t:1797850800" } });
+  for (const [status, said] of [["running", true], ["waiting", true], ["done", false]]) {
+    const page = await opened([scheduled("a", "Standup", "0 9 * * 1-5", "/code/api")], { runs: [live(status)] });
+    assert.equal(/Next run tomorrow 09:00, once the last one ends/.test(text(page.row("a"))), said, status);
+  }
+});
+
+test("on a hub from before schedules, a schedule can't start and says to update the hub", async () => {
+  const page = await opened([scheduled("a", "Standup", "0 9 * * 1-5", "/code/api")], { schedules: false });
+  assert.match(text(page.row("a")), /Can't start Update pinned on the hub to start workflows on a schedule\./);
 });
 
 test("the switch saves the workflow, and a save that fails puts it back and says why", async () => {
@@ -487,6 +516,10 @@ test("when the hub's 200 runs don't reach back a week, the cards say since when 
   assert.match(text(cards(page)), /Succeeded since 19 Dec 12:14 150 Failed since 19 Dec 12:14 50/);
   assert.doesNotMatch(cards(page), /7d/);
   assert.equal(cards(page).match(/<i title=/g).length, 3, "a bar only for the days the runs cover");
+
+  const rare = [run("w1", "b", 6), run("w2", "b", 1), run("live", "a", 5, "running")];
+  const mixed = await opened([workflow("a", "Alpha"), workflow("b", "Beta")], { runs: [...busy.slice(0, 198), ...rare] });
+  assert.match(text(cards(mixed)), /Succeeded since 19 Dec 12:43 149 /, "the busy workflow's runs are the ones the hub dropped");
 
   const week = Array.from({ length: 200 }, (_, i) => run(`r${i}`, "a", i / 20));
   assert.match(text(cards(await opened([workflow("a", "Alpha")], { runs: week }))), /Succeeded 7d/);

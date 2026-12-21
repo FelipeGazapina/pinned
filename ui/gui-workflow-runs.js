@@ -3,8 +3,9 @@
  * started the run, what its classify steps answered, its session and every step. Triggers and steps
  * hold text from Slack, Linear, GitHub and PostHog, so every value of the answer goes through `esc`. */
 
-/** The most runs an answer holds, and the finished ones the hub keeps. */
+/** How many finished runs the hub keeps, and how many runs to ask it for: those and the live ones. */
 const WORKFLOW_RUNS_KEPT = 200;
+const WORKFLOW_RUNS_ASKED = 500;
 
 /** `runs` is the last answer, null until the first arrives; `error` says why the last call failed. The Workflows list reads it too. */
 let workflowRunsUi = { runs: null, error: null };
@@ -14,6 +15,7 @@ const workflowRunsView = { tab: "all", workflow: "", open: new Set() };
 
 const WORKFLOW_RUN_STATUS = { running: "Running", waiting: "Waiting", done: "Done", failed: "Failed" };
 const workflowRunStatus = (run) => WORKFLOW_RUN_STATUS[run.status] ?? run.status;
+const workflowRunOver = (run) => run.status !== "running" && run.status !== "waiting";
 const workflowRunDot = (run) => `<i class="run-dot" data-status="${esc(run.status)}"></i>`;
 
 /** The runs page's tabs, as the status each one holds. */
@@ -194,7 +196,7 @@ function workflowRunsHtml() {
   const body = runs?.length
     ? `<div class="workflow-bar">${tabsHtml("Runs", "workflow-runs-tab", tabs, tab)}${workflowRunFilterHtml(runs)}</div>${list}`
     : error ? "" : `<p class="hint">${runs ? "No workflow has run yet." : "Loading…"}</p>`;
-  const kept = runs?.length >= WORKFLOW_RUNS_KEPT ? ` These are the latest ${WORKFLOW_RUNS_KEPT}.` : "";
+  const kept = runs?.length >= WORKFLOW_RUNS_KEPT ? ` pinned keeps ${WORKFLOW_RUNS_KEPT} finished runs, and drops the oldest of the workflow that has the most.` : "";
   return `<h2>Workflow runs</h2><p class="hint">What your workflows' triggers started, newest first. A session you start with Run now is not listed.${kept}</p>
     ${error ? `<p class="error">${esc(error)}</p>` : ""}${body}`;
 }
@@ -209,7 +211,7 @@ async function loadWorkflowRuns() {
   const asked = (workflowRunsAsked = {});
   let answer;
   try {
-    answer = { runs: await connectorCall("workflow_runs", { limit: WORKFLOW_RUNS_KEPT }), error: null };
+    answer = { runs: await connectorCall("workflow_runs", { limit: WORKFLOW_RUNS_ASKED }), error: null };
   } catch (e) {
     answer = { runs: workflowRunsUi.runs, error: isOlderPinned(e) ? "Update pinned on the hub to see workflow runs." : String(e?.message ?? e) };
   }

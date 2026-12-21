@@ -50,23 +50,40 @@ function drawRunNow() {
   if (settingsOpen() && page === "connectors" && (view.name === "list" || view.tab === "runs")) redraw();
 }
 
-/** Why a workflow that is on would start nothing, as its editor says it, or null. */
-function workflowProblem(c) {
-  const watches = connectorWatches(c);
-  if (!watches.length || watches.some((w) => !TRIGGERS[w.kind])) return "Repair its trigger.";
-  const issues = c.graph?.nodes?.length ? [...workflowIssues(c).keys()] : (STEPS[TRIGGERS[c.trigger.kind].step].issues?.(c) ?? []);
-  return issues[0] ?? null;
+/** Each group of triggers that starts a workflow, with the first thing its editor says is missing on
+ * the way from it, or null when a run of it can go through. */
+function workflowWays(c) {
+  if (!c.graph?.nodes?.length) return connectorWatches(c).map((watch) => ({ nodes: [{ id: "", watch }], problem: triggerStep(watch).issues?.(c)[0] ?? null }));
+  return triggerGroups(c).map((nodes) => {
+    const reached = new Set(nodes.map((node) => node.id));
+    for (const id of reached) for (const edge of c.graph.edges) if (edge.from === id) reached.add(edge.to);
+    const issues = c.graph.nodes.filter((node) => reached.has(node.id)).flatMap((node) => graphNodeIssues(node, c));
+    return { nodes, problem: issues[0] ?? null };
+  });
 }
 
-/** When the soonest of a workflow's schedules is due, or nothing without a schedule. */
-function workflowNextRun(c) {
+/** When the soonest schedule among the triggers `nodes` is due, or nothing without one. A run that is not over holds the next one back. */
+function workflowNextRun(c, nodes) {
   const now = Date.now();
-  const due = connectorWatches(c)
-    .filter((watch) => watch.kind === "schedule")
-    .map((watch) => ({ watch, at: scheduleApi().nextRun(cronText(watch), watch.tz, now) }))
+  const due = nodes
+    .filter(({ watch }) => watch?.kind === "schedule")
+    .map(({ id, watch }) => ({ id, watch, at: scheduleApi().nextRun(cronText(watch), watch.tz, now) }))
     .filter(({ at }) => at !== null)
     .sort((a, b) => a.at - b.at)[0];
-  return due ? `Next run ${scheduleApi().whenText(due.at, now, due.watch.tz)}${zoneNote(due.watch)}` : "";
+  if (!due) return "";
+  const held = workflowRunsUi.runs?.some((run) => run.workflow === c.id && !workflowRunOver(run) && run.subject?.issue?.startsWith(`schedule:${due.id}:`));
+  return `Next run ${scheduleApi().whenText(due.at, now, due.watch.tz)}${zoneNote(due.watch)}${held ? ", once the last one ends" : ""}`;
+}
+
+/** What a row says under a workflow that is on: `problem` when nothing can start it, else `notes` on
+ * its next run and on the triggers that can't start it. */
+function workflowStanding(c) {
+  const ways = workflowWays(c);
+  const blocked = ways.filter((way) => way.problem);
+  if (blocked.length === ways.length) return { problem: blocked[0]?.problem ?? "Repair its trigger.", notes: [] };
+  const next = workflowNextRun(c, ways.filter((way) => !way.problem).flatMap((way) => way.nodes));
+  const some = blocked.length && `${blocked.length === 1 ? "One trigger" : `${blocked.length} triggers`} can't start it. ${blocked[0].problem}`;
+  return { problem: null, notes: [next, some].filter(Boolean) };
 }
 
 function workflowStarts(c) {
@@ -97,16 +114,15 @@ function workflowLastRunHtml(c) {
 }
 
 function workflowRowHtml(c) {
-  const problem = c.enabled ? workflowProblem(c) : null;
-  const note = problem ?? (c.enabled ? workflowNextRun(c) : "");
+  const { problem, notes } = c.enabled ? workflowStanding(c) : { problem: null, notes: [] };
   const run = runNowHtml(c);
-  const icons = connectorWatches(c).map((watch) => iconHtml(STEPS[TRIGGERS[watch.kind]?.step])).join("");
+  const icons = connectorWatches(c).map((watch) => iconHtml(triggerStep(watch))).join("");
   return `<div class="workflow-row" role="row" data-workflow="${esc(c.id)}" data-on="${c.enabled}"${workflowList.menu === c.id ? " data-menu" : ""}>
     <div class="workflow-name" role="cell"><span class="workflow-icons">${icons || iconHtml()}</span>
       <span class="workflow-text"><button type="button" class="workflow-open" data-action="edit-connector" title="${esc(sentence(c))}"><b>${esc(c.name)}</b></button><span class="hint">${esc(sentence(c))}</span></span></div>
     <div class="workflow-starts" role="cell">${esc(workflowStarts(c))}</div>
     <div class="workflow-status" role="cell">${switchHtml(`data-toggle="enabled" aria-label="${esc(c.name)} is on"`, c.enabled)}
-      <span class="workflow-text"><span${problem ? ' class="workflow-problem"' : ""}>${problem ? "Can't start" : c.enabled ? "On" : "Paused"}</span>${note ? `<span class="hint">${esc(note)}</span>` : ""}</span></div>
+      <span class="workflow-text"><span${problem ? ' class="workflow-problem"' : ""}>${problem ? "Can't start" : c.enabled ? "On" : "Paused"}</span>${(problem ? [problem] : notes).map((note) => `<span class="hint">${esc(note)}</span>`).join("")}</span></div>
     <div class="workflow-ran" role="cell">${workflowLastRunHtml(c)}</div>
     <div class="workflow-actions" role="cell">${run.button}${workflowMenuHtml(c)}</div>
     ${run.outcome ? `<div class="workflow-outcome" role="cell">${run.outcome}</div>` : ""}
@@ -137,17 +153,23 @@ function workflowRowsHtml() {
     </div>`;
 }
 
-/** The runs of the last seven days, today's included. The hub keeps only the newest runs, so when
- * they do not reach back that far, `since` is where they start and only the days from it are counted. */
+/** The runs of the last seven days, today's included. Past WORKFLOW_RUNS_KEPT the hub drops the oldest
+ * runs of the workflow that has the most, done and failed apart. When that reached into these days,
+ * `since` is where the runs are complete from, and only the days from it are counted. */
 function workflowWeek(runs, now = Date.now()) {
   const midnight = (back) => {
     const day = new Date(now);
     day.setHours(0, 0, 0, 0);
     return day.setDate(day.getDate() - back);
   };
-  const started = runs.map((run) => Date.parse(run.started_at)).filter((at) => !Number.isNaN(at));
-  const oldest = Math.min(...started);
-  const since = runs.length >= WORKFLOW_RUNS_KEPT && oldest > midnight(6) ? oldest : null;
+  const groups = new Map();
+  for (const run of runs.filter(workflowRunOver)) {
+    const key = `${run.status} ${run.workflow}`;
+    groups.set(key, [...(groups.get(key) ?? []), Date.parse(run.started_at)]);
+  }
+  const most = Math.max(...[...groups.values()].map((group) => group.length));
+  const from = Math.max(...[...groups.values()].filter((group) => group.length >= most - 1).map((group) => Math.min(...group)));
+  const since = runs.length >= WORKFLOW_RUNS_KEPT && from > midnight(6) ? from : null;
   const days = [6, 5, 4, 3, 2, 1, 0].map((back) => ({ from: midnight(back), to: midnight(back - 1) })).filter(({ to }) => !since || to > since);
   const count = (status, from, to = Infinity) => runs.filter((run) => run.status === status && Date.parse(run.started_at) >= from && Date.parse(run.started_at) < to).length;
   return { since, failed: count("failed", days[0].from), done: count("done", days[0].from), days: days.map(({ from, to }) => ({ from, done: count("done", from, to) })) };

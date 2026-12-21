@@ -1048,7 +1048,8 @@ function posthogProjectSelect(watch, prefix = "trigger") {
 const kindHtml = (watch, prefix = "trigger", multi = false) => {
   const current = watch?.kind ?? "called";
   const kinds = multi ? [...new Set([current, ...(multi === "join" ? JOINABLE_TRIGGERS : COMBINABLE_TRIGGERS)])] : Object.keys(TRIGGERS);
-  return `<label>Starts when ${select(`${prefix}.kind`, kinds, (t) => TRIGGERS[t]?.text ?? t, current)}</label>`;
+  const ask = TRIGGERS[current] ? "" : `<option value="" disabled selected>Pick a trigger</option>`;
+  return `<label>Starts when <select data-bind="${prefix}.kind">${ask}${options(kinds.filter((t) => TRIGGERS[t]), (t) => TRIGGERS[t].text, current)}</select></label>`;
 };
 
 /** A column the session moves the Linear issue to, matching the backend's `Stage`. The session
@@ -1105,7 +1106,9 @@ const WEEK = [["Mon", "Monday", 1], ["Tue", "Tuesday", 2], ["Wed", "Wednesday", 
 const WEEKDAYS = [1, 2, 3, 4, 5];
 const REPEATS = { hour: "Every hour", day: "Every day", week: "Every week", month: "Every month", custom: "Custom" };
 const cronText = (watch) => watch?.schedule?.expr ?? "";
-const scheduleProblem = (watch) => scheduleApi().cronProblem(cronText(watch)) ?? scheduleApi().zoneProblem(watch?.tz);
+/** Why a schedule never runs. A hub from before schedules started workflows saves one and says nothing. */
+const scheduleProblem = (watch) =>
+  settings.schedule_triggers ? (scheduleApi().cronProblem(cronText(watch)) ?? scheduleApi().zoneProblem(watch?.tz)) : "Update pinned on the hub to start workflows on a schedule.";
 
 /** The schedule's rule as its panel shows it. Custom stays picked while its text could also be one of the other choices. */
 const scheduleRule = (watch) => (view.customSchedule && view.customSchedule === view.open ? { every: "custom", expr: cronText(watch) } : scheduleApi().parseCron(cronText(watch)));
@@ -1155,10 +1158,10 @@ function scheduleFields(watch, prefix) {
     <p class="hint">Five fields: minute, hour, day of the month, month and day of the week.</p>` : ""}
     <label>Time zone ${select(`${prefix}.tz`, timeZones(watch?.tz), (zone) => zone.replaceAll("_", " "), watch?.tz)}</label>
     <p class="${scheduleProblem(watch) ? "error" : ""}" id="schedule-next" aria-live="polite">${esc(scheduleNextText(watch))}</p>
-    <p class="hint">Each run starts within a minute of its time.</p>`;
+    <p class="hint">Each run starts within a minute of its time. If the last one is still running or waiting, it starts once that one ends, or is skipped when that takes over an hour.</p>`;
 }
 
-const openWatch = () => view.draft.graph?.nodes?.find((n) => n.id === view.open)?.watch;
+const openWatch = () => view.draft?.graph?.nodes?.find((n) => n.id === view.open)?.watch;
 
 /** Changes the open trigger's schedule. A rule read back from the cron text fills what `patch` leaves out. */
 function patchSchedule(patch) {
@@ -1167,12 +1170,6 @@ function patchSchedule(patch) {
   const rule = { time: "09:00", minute: 0, day: 1, days: WEEKDAYS, ...scheduleApi().parseCron(cronText(watch)), expr: cronText(watch), ...patch };
   watch.schedule = { kind: "cron", expr: scheduleApi().cronOf(rule) };
   syncLegacyFromGraph(view.draft);
-}
-
-/** A redraw that hands the focus back to the control that asked for it. */
-function redrawFocused(selector) {
-  redraw();
-  settingsPage.querySelector(selector)?.focus();
 }
 
 /** How each step looks, and the fields and issues of the ones a panel edits. The backend runs them. */
@@ -1278,6 +1275,16 @@ ${slackBotSelect(c)}
       <label>Channel ${input(`${prefix}.channel`, watch?.channel ?? "", 'list="slack-channels" placeholder="support"')}</label>
       ${check(`${prefix}.apps`, !!watch?.apps, "Also read posts from apps and integrations")}
       <p class="hint">Invite the bot with <code>/invite @your-bot</code>. Every new message a person posts in the channel is sorted once, checked every minute. Thread replies are skipped, and so are apps and bots unless the box is ticked. Your own pinned bots are never read.</p>`,
+  },
+  "unknown-trigger": {
+    tone: "",
+    icon: "?",
+    app: "Workflow",
+    title: "Unknown trigger",
+    trigger: true,
+    summary: () => "",
+    issues: () => ["This pinned doesn't know its trigger. Update pinned, or pick another trigger."],
+    fields: (c, watch, prefix, multi) => kindHtml(watch, prefix, multi),
   },
   "called-trigger": {
     tone: "called",
@@ -1915,14 +1922,19 @@ function setupTriggerChips(c, node) {
   return setupChip(node.id, summary, { field: "every", missing: !!scheduleProblem(watch) }) + next;
 }
 
-/** One row per trigger. Triggers of one join follow each other with "and", the others with "or". */
-function setupTriggersHtml(c) {
+/** The workflow's triggers as the groups that each start it: those of one join together, any other alone. */
+function triggerGroups(c) {
   const together = new Map();
   for (const node of graphTriggers(c)) {
     const key = joinOf(c, node.id)?.id ?? node.id;
     together.set(key, [...(together.get(key) ?? []), node]);
   }
-  const rows = [...together.values()].flatMap((nodes, group) =>
+  return [...together.values()];
+}
+
+/** One row per trigger. Triggers of one join follow each other with "and", the others with "or". */
+function setupTriggersHtml(c) {
+  const rows = triggerGroups(c).flatMap((nodes, group) =>
     nodes.map((node, i) => {
       const word = i ? "and" : group ? "or" : "";
       return `${word ? `<span>${word}</span>` : ""}${iconHtml(graphNodeUi(node, c))}${setupTriggerChips(c, node)}`;
@@ -2061,6 +2073,7 @@ const WATCH_STEP = {
   "github-pr": "github-pr-trigger",
   schedule: "schedule-trigger",
 };
+const triggerStep = (watch) => STEPS[WATCH_STEP[watch?.kind ?? "called"] ?? "unknown-trigger"];
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 const GITHUB_TRIGGER = new Set(["github-issue", "github-pr"]);
 const startsOnAnyIssue = (watch) => watch?.kind === "github-issue" && watch.label !== null && !(watch.label ?? "").trim();
@@ -2086,7 +2099,7 @@ const postChannel = (node) => (node.channel ?? "").trim().replace(/^#+/, "");
 function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
   const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
-  if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: node.watch?.kind === "schedule" ? "Starts a run at the times you set." : "Starts the run when something happens." };
+  if (type === "trigger") return { ...triggerStep(node.watch), about: node.watch?.kind === "schedule" ? "Starts a run at the times you set." : "Starts the run when something happens." };
   if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
   if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching a value of the run, such as the outcome a session reported, or an earlier answer. Asks nothing itself." };
@@ -2110,10 +2123,7 @@ function graphNodeUi(node, c) {
 
 function graphNodeSummary(node, c) {
   const type = graphNodeKind(node);
-  if (type === "trigger") {
-    const step = WATCH_STEP[node.watch?.kind ?? "called"];
-    return STEPS[step]?.summary?.(c, node.watch) ?? node.name;
-  }
+  if (type === "trigger") return triggerStep(node.watch).summary?.(c, node.watch) ?? node.name;
   if (type === "join") {
     const api = graphApi();
     const inputs = api?.joinInputs?.(c.graph, node.id) ?? [];
@@ -2238,7 +2248,7 @@ function sessionNodeIssues(node, c) {
 function graphNodeIssues(node, c) {
   const type = graphNodeKind(node);
   if (type === "trigger") {
-    const issues = [...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]]?.issues?.(c, node.watch) ?? [])];
+    const issues = [...(triggerStep(node.watch).issues?.(c, node.watch) ?? [])];
     if (graphTriggers(c).length > 1 && (node.watch?.kind === "called" || node.watch?.kind === "manual")) {
       issues.push("Cannot be combined with other triggers.");
     }
@@ -2658,7 +2668,7 @@ function graphNodePanel(c) {
     const i = graphNodeIndex(node.id);
     const multi = joinOf(c, node.id) ? "join" : graphTriggers(c).length > 1;
     const watch = node.watch ?? { kind: "called" };
-    body = `${(STEPS[WATCH_STEP[watch.kind]] ?? STEPS["called-trigger"]).fields(c, watch, `graph.nodes.${i}.watch`, multi)}${combineTriggersHtml(node)}`;
+    body = `${triggerStep(watch).fields(c, watch, `graph.nodes.${i}.watch`, multi)}${combineTriggersHtml(node)}`;
   } else if (type === "join") body = joinFields(node, c);
   else if (type === "classify") body = classifyFields(node, c);
   else if (type === "switch") body = switchFields(node, c);
@@ -2871,22 +2881,31 @@ function controlSelector(control) {
   return own.length ? `${row ? `[data-workflow="${CSS.escape(row.dataset.workflow)}"] ` : ""}${own.join("")}` : null;
 }
 
-/** Draws the page and hands the focus and the caret back to the control that had them, as a settings
- * push may redraw it under a search or a keyboard user. The editor moves the focus on its own. */
-function drawPage(html) {
-  const focused = settingsPage.dataset.view !== "edit" && document.activeElement?.closest?.("#settings-page") ? document.activeElement : null;
+/** Draws the page where it was scrolled to, and hands the focus and the caret back to the control
+ * that had them: a settings push or an answer may redraw it under someone who reads or types.
+ * `fill` draws what the page leaves to a later step. */
+function drawPage(html, fill = () => {}) {
+  const focused = document.activeElement?.closest?.("#settings-page") ? document.activeElement : null;
   const again = focused && controlSelector(focused);
+  // A row's name and its menu's Edit look the same to a selector.
+  const nth = again ? [...settingsPage.querySelectorAll(again)].indexOf(focused) : 0;
   const caret = focused?.selectionStart;
+  const top = settingsPage.scrollTop;
   settingsPage.innerHTML = html;
-  const control = again && settingsPage.querySelector(again);
-  control?.focus();
+  fill();
+  settingsPage.scrollTop = top;
+  const found = again ? settingsPage.querySelectorAll(again) : [];
+  const control = found[nth] ?? found[0];
+  control?.focus({ preventScroll: true });
   if (control && typeof caret === "number") control.setSelectionRange(caret, caret);
 }
 
 function redraw() {
+  if (settingsPage.dataset.view !== view.name) settingsPage.scrollTop = 0;
   settingsPage.dataset.view = view.name;
-  drawPage(readOnlyWithoutHub("Workflows", connectorsHtml()));
-  if (view.name === "edit" && settingsPage.querySelector(".editor-bar")) refresh();
+  drawPage(readOnlyWithoutHub("Workflows", connectorsHtml()), () => {
+    if (view.name === "edit" && settingsPage.querySelector(".editor-bar")) refresh();
+  });
 }
 
 function edit(index, draft = clone(settings.connectors[index]), open = null) {
@@ -3501,7 +3520,6 @@ const actions = {
   "new-connector"() {
     view = { name: "pick" };
     redraw();
-    settingsPage.scrollTop = 0;
   },
   "export-connector"(button) {
     const connector = rowWorkflow(button) ?? (view.name === "edit" ? view.draft : null);
@@ -3628,11 +3646,11 @@ const actions = {
     const day = Number(button.dataset.day);
     const { days } = scheduleRule(openWatch());
     patchSchedule({ every: "week", days: days.includes(day) ? days.filter((d) => d !== day) : [...days, day] });
-    redrawFocused(`[data-day="${day}"]`);
+    redraw();
   },
   "pick-weekdays"() {
     patchSchedule({ every: "week", days: WEEKDAYS });
-    redrawFocused('[data-action="pick-weekdays"]');
+    redraw();
   },
   "cancel-add-trigger"() {
     view.triggerPick = null;
@@ -3987,11 +4005,17 @@ function schedulePatch(field) {
 }
 
 settingsPage.addEventListener("change", (e) => {
+  if (e.target.dataset.schedule !== "every") return;
+  patchSchedule({ every: e.target.value });
+  redraw();
+});
+
+// A field left empty or out of range goes back to what the schedule holds. Not on `change`, which a
+// time field also fires while its hour or minutes are cleared to be typed again.
+settingsPage.addEventListener("focusout", (e) => {
   const key = e.target.dataset.schedule;
-  if (key === "every") patchSchedule({ every: e.target.value });
-  // A field left empty or out of range goes back to what the schedule holds.
-  else if (!key || schedulePatch(e.target)) return;
-  redrawFocused(`[data-schedule="${key}"]`);
+  const watch = key && key !== "every" && openWatch();
+  if (watch && !schedulePatch(e.target)) e.target.value = scheduleRule(watch)[key];
 });
 
 settingsPage.addEventListener("input", (e) => {

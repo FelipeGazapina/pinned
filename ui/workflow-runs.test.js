@@ -193,7 +193,7 @@ test("opening the page shows Loading, asks for the runs the hub keeps, and draws
   await open();
   assert.match(html(), /<h2>Workflow runs<\/h2>/);
   assert.match(html(), /Loading…/);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ cmd: "workflow_runs", limit: 200 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ cmd: "workflow_runs", limit: 500 }]);
   vm.runInContext('page = "general"', context);
   answerNow([running]);
   await flush();
@@ -572,15 +572,15 @@ test("Open workflow opens the run's workflow in the editor", async () => {
   assert.equal(state("view").draft.id, "w1");
 });
 
-test("a run the list points at opens to its detail, and the 200 the hub keeps are said to be the latest", async () => {
+test("a run the list points at opens to its detail, and past 200 the page says which ones the hub drops", async () => {
   const { context, html, state } = app({ answer: async () => [running, waiting] });
   context.openWorkflowRuns({ run: waiting.id });
   await flush();
   assert.equal(state("page"), "workflow-runs");
   assert.deepEqual(rows(html()).map((row) => / open>/.test(row.slice(0, row.indexOf("<summary")))), [false, true]);
-  assert.doesNotMatch(html(), /These are the latest/);
+  assert.doesNotMatch(html(), /pinned keeps/);
 
   const full = app({ answer: async () => Array.from({ length: 200 }, (_, i) => stopped(`w1:${i}`, "x")) });
   await full.open();
-  assert.match(full.html(), /These are the latest 200\./);
+  assert.match(full.html(), /pinned keeps 200 finished runs, and drops the oldest of the workflow that has the most\./);
 });
