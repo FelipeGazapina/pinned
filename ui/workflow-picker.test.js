@@ -1537,3 +1537,157 @@ test("a suggestion opens a filled-in, unsaved schedule that misses only its fold
     assert.equal(env.state().view.open, draft.graph.nodes[1].id, "the step that misses the folder is open");
   }
 });
+
+/** The setup sentence as its rows of words and [chip] texts, and a click on the chip that reads `text`. */
+const setupOf = (env) => {
+  env.context.refresh();
+  const html = env.byId("workflow-setup").innerHTML;
+  const read = (s) => s.replace(/<[^>]+>/g, "").replaceAll("&#39;", "'").replaceAll("&#34;", '"').trim();
+  const rows = html.split('<div class="setup-row">').slice(1).map((row) =>
+    [...row.matchAll(/<button[^>]*>([\s\S]*?)<\/button>|<span>([^<]*)<\/span>/g)].map((m) => (m[1] === undefined ? m[2] : `[${read(m[1])}]`)).join(" "),
+  );
+  const click = (text) => {
+    const button = [...html.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)].find((m) => read(m[2]) === text);
+    assert.ok(button, `${text} is in ${rows.join(" / ")}`);
+    const data = Object.fromEntries([...button[1].matchAll(/data-(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+    return env.context.__actions[data.action]({ dataset: data });
+  };
+  return { rows, click };
+};
+const withMachines = (env) => Object.assign(env.context, { machineName: () => "MacBook", accountOf: () => null, onlineMachines: () => [] });
+
+test("the editor says in a sentence when a schedule runs next, where and with what, and follows the draft", async () => {
+  const env = await newSchedule();
+  withMachines(env);
+  assert.deepEqual(setupOf(env).rows, [
+    "[Weekdays at 09:00] [Next run tomorrow 09:00]",
+    "[＋ Add trigger]",
+    "on [any online machine] in [choose a folder] using [a new worktree] with [opus] [high effort]",
+    "[Choose the folder or the repository the session opens in.] and 1 more",
+  ]);
+  env.type("time", "16:30");
+  env.fire("input", { dataset: { bind: "folder" }, value: "/code/api-server" });
+  env.fire("input", { dataset: { bind: "instructions" }, value: "Update the changelog." });
+  env.fire("input", { dataset: { bind: "machine" }, value: "m1" });
+  env.fire("change", { dataset: { bind: "machine" }, value: "m1" });
+  env.fire("input", { dataset: { bind: "graph.nodes.1.model" }, value: "sonnet" });
+  assert.deepEqual(setupOf(env).rows, [
+    "[Weekdays at 16:30] [Next run today 16:30]",
+    "[＋ Add trigger]",
+    "on [MacBook] in [api-server] using [a new worktree] with [sonnet] [high effort]",
+  ]);
+  env.fire("input", { dataset: { bind: "enabled" }, type: "checkbox", checked: false });
+  assert.equal(setupOf(env).rows[0], "[Weekdays at 16:30]", "a workflow that is off has no next run");
+});
+
+test("each chip opens the panel that holds the value in force", async () => {
+  const env = await newSchedule();
+  withMachines(env);
+  const [trigger, session] = env.state().view.draft.graph.nodes.map((n) => n.id);
+  const opens = async (text) => {
+    await setupOf(env).click(text);
+    return env.state().view.open;
+  };
+  assert.equal(await opens("choose a folder"), "session", "an inherited value lives in the session defaults");
+  assert.equal(await opens("Weekdays at 09:00"), trigger);
+  assert.equal(await opens("any online machine"), "session");
+  assert.equal(await opens("opus"), session, "the step's own model wins over the default");
+  assert.equal(await opens("＋ Add trigger"), trigger);
+  assert.match(env.html(), /class="trigger-add-picker"/);
+});
+
+test("a lone session's worktree box and the default's are one switch, so the sentence and the run agree", async () => {
+  const env = await newSchedule();
+  withMachines(env);
+  env.fire("input", { dataset: { bind: "graph.nodes.1.worktree" }, type: "checkbox", checked: false });
+  assert.deepEqual([env.state().view.draft.worktree, env.state().view.draft.graph.nodes[1].worktree], [false, false]);
+  assert.match(setupOf(env).rows[2], /using \[the folder itself\]/);
+  env.fire("input", { dataset: { bind: "worktree" }, type: "checkbox", checked: true });
+  assert.equal(env.state().view.draft.graph.nodes[1].worktree, true);
+});
+
+test("the sentence joins required triggers with and, the others with or, and escapes what they name", async () => {
+  const env = await newSchedule({ linear: LINEAR });
+  withMachines(env);
+  const add = (mode, node, kind) => {
+    env.context.__actions[`add-trigger-${mode}`]({ dataset: { node } });
+    env.context.__actions["pick-add-trigger"]({ dataset: { kind } });
+  };
+  add("or", env.state().view.draft.graph.nodes[0].id, "linear-label");
+  const linear = env.state().view.draft.graph.nodes.find((n) => n.watch?.kind === "linear-label");
+  linear.watch.label = "<img src=x>";
+  add("and", linear.id, "linear-status");
+  const { rows } = setupOf(env);
+  assert.deepEqual(rows.slice(0, 3).map((row) => row.split(" ")[0]), ["[Weekdays", "or", "and"]);
+  assert.doesNotMatch(env.byId("workflow-setup").innerHTML, /<img/);
+});
+
+const runsSrc = readFileSync(new URL("./gui-workflow-runs.js", import.meta.url), "utf8");
+const RUN = { workflow: "w1", workflow_name: "Standup <b>", status: "failed", why: "The folder is gone.", started_at: "2026-12-21T12:00:00Z", last_step_at: "2026-12-21T12:00:00Z", trigger: { kind: "schedule", expr: "0 9 * * 1-5", tz: "UTC", due_at: "2026-12-21T12:00:00Z" }, subject: { issue: "schedule:t:1" }, session: { state: "none" }, classified: [], steps: [] };
+
+/** A saved scheduled workflow, open in the editor. */
+async function savedSchedule(reply) {
+  const env = await newSchedule({ reply });
+  withMachines(env);
+  Object.assign(env.context, { ago: () => "1h", isOlderPinned: (e) => /unknown variant/.test(String(e)) });
+  vm.runInContext(runsSrc, env.context);
+  const connector = { ...plain(env.state().view.draft), id: "w1", name: "Standup", folder: "/code/api", instructions: "Write it." };
+  env.context.__setSettings({ ...env.context.__settings(), connectors: [connector] });
+  env.context.showPage("connectors");
+  await flush();
+  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  const tab = (name) => env.context.__actions["editor-tab"]({ dataset: { tab: name } });
+  return { ...env, tab };
+}
+
+test("a saved workflow has a Run history tab with its own runs, and unsaved edits survive the switch", async () => {
+  const env = await savedSchedule((call) => (call.cmd === "workflow_runs" ? [RUN] : {}));
+  assert.match(env.html(), /data-tab="settings" aria-current="page">Settings/);
+  env.fire("input", { dataset: { bind: "name" }, value: "Morning standup" });
+  await env.tab("runs");
+  assert.deepEqual(plain(env.calls.filter((call) => call.cmd === "workflow_runs")), [{ cmd: "workflow_runs", workflow: "w1" }]);
+  assert.match(env.html(), /data-tab="runs" aria-current="page">Run history/);
+  assert.match(env.html(), /Standup &#60;b&#62;/);
+  assert.match(env.html(), /Failed: The folder is gone\./);
+  assert.doesNotMatch(env.html(), /class="canvas"/);
+  assert.equal(env.byId("save-connector").textContent, "Save");
+  await env.tab("settings");
+  assert.match(env.html(), /class="canvas"/);
+  assert.equal(env.state().view.draft.name, "Morning standup");
+});
+
+test("Run history says when nothing ran and when the hub is too old, and drops an answer that comes after the editor closed", async () => {
+  const none = await savedSchedule((call) => (call.cmd === "workflow_runs" ? [] : {}));
+  await none.tab("runs");
+  assert.match(none.html(), /Its trigger has not started a run yet\./);
+
+  const old = await savedSchedule((call) => {
+    if (call.cmd === "workflow_runs") throw new Error("unknown variant `workflow_runs`");
+    return {};
+  });
+  await old.tab("runs");
+  assert.match(old.html(), /Update pinned on the hub to see workflow runs\./);
+
+  let answer;
+  const late = await savedSchedule((call) => (call.cmd === "workflow_runs" ? new Promise((resolve) => (answer = resolve)) : {}));
+  const loading = late.tab("runs");
+  await flush();
+  assert.match(late.html(), /Loading…/);
+  await late.context.__actions["close-editor"]({ dataset: { armed: "" } });
+  answer([RUN]);
+  await loading;
+  assert.equal(late.state().view.name, "list");
+  assert.doesNotMatch(late.html(), /The folder is gone/);
+});
+
+test("a workflow that is not saved yet has no Run history tab, and saving from that tab shows the map again", async () => {
+  const fresh = await newSchedule();
+  assert.doesNotMatch(fresh.html(), /data-action="editor-tab"/);
+
+  const env = await savedSchedule((call) => (call.cmd === "workflow_runs" ? [] : call.cmd === "save_connector" ? { ...call.connector } : {}));
+  env.fire("input", { dataset: { bind: "name" }, value: "" });
+  await env.tab("runs");
+  await env.context.__actions["save-connector"]();
+  assert.match(env.html(), /class="canvas"/);
+  assert.equal(env.byId("editor-error").textContent, "Name the workflow.");
+});

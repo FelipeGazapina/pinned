@@ -342,6 +342,25 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
   --line: rgb(var(--s-ink-rgb, 255 255 255) / 0.28); --dot: rgb(var(--s-ink-rgb, 255 255 255) / 0.09); --tile: var(--s-raised, rgb(25 28 34)); --ground: var(--s-bg, rgb(15 17 21)); }
 .editor > .error { position: absolute; z-index: 3; left: 12px; top: 12px; max-width: min(480px, calc(100% - 24px)); padding: 6px 10px;
   border: 1px solid currentColor; border-radius: 8px; background: var(--ground); }
+.workflow-setup { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.setup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); }
+.setup-row .icon { width: 22px; height: 22px; border-radius: 6px; font-size: 11px; }
+.setup-row .icon .i { width: 13px; height: 13px; }
+.setup-chip { max-width: 100%; padding: 3px 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid var(--border); border-radius: 999px; background: rgb(var(--s-ink-rgb, 255 255 255) / 0.04); color: var(--fg); }
+.setup-chip:hover { border-color: var(--working); }
+.setup-chip.add { border-style: dashed; background: none; color: var(--muted); }
+.setup-chip[data-missing], .setup-missing { color: var(--s-error, #ff6b6b); }
+.setup-chip[data-missing] { border-color: currentColor; }
+.setup-missing { text-align: left; }
+.setup-missing:hover { text-decoration: underline; }
+:is(.setup-chip, .setup-missing, .schedule-days .day, .editor-tabs button, .template):focus-visible { outline: 2px solid var(--working); outline-offset: 1px; }
+.editor-tabs { flex: none; display: flex; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--border); }
+.editor-tabs button { margin-bottom: -1px; padding: 8px 0; border-bottom: 2px solid transparent; color: var(--muted); }
+.editor-tabs button:hover { color: var(--fg); }
+.editor-tabs [aria-current] { border-color: var(--working); color: var(--fg); font-weight: 600; }
+.editor-runs { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px 24px; }
+.editor-runs > * { max-width: 720px; margin-inline: auto; }
 .canvas-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; }
 .canvas { flex: 1; min-width: 0; display: flex; overflow: auto; overscroll-behavior: contain; cursor: grab; user-select: none; -webkit-user-select: none;
   background: radial-gradient(circle, var(--dot) 1px, transparent 1.3px) 0 0 / 20px 20px local, var(--ground); }

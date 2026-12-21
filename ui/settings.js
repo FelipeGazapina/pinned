@@ -1141,11 +1141,14 @@ function nextRunTexts(watch, count) {
   return runs;
 }
 
+/** What follows a run time that is not in this device's zone. */
+const zoneNote = (watch) => (watch.tz === browserZone() ? "" : ` (${watch.tz} time)`);
+
 /** The panel's live line: when the schedule runs next, or why it never does. */
 function scheduleNextText(watch) {
   const problem = scheduleProblem(watch);
   if (problem) return problem;
-  return `Next runs: ${nextRunTexts(watch, 3).join(", ")}${watch.tz === browserZone() ? "" : ` (${watch.tz} time)`}`;
+  return `Next runs: ${nextRunTexts(watch, 3).join(", ")}${zoneNote(watch)}`;
 }
 
 function scheduleFields(watch, prefix) {
@@ -2019,6 +2022,100 @@ function triggerResultsHtml(query = "") {
   return section("Suggestions", templateListHtml(query)) + groups.join("") || `<p class="hint" role="status">No trigger matches “${esc(query.trim())}”.</p>`;
 }
 
+/** The join a trigger feeds, which makes it an AND with that join's other triggers. */
+const joinOf = (c, id) => c.graph.edges.filter((e) => e.from === id).map((e) => c.graph.nodes.find((n) => n.id === e.to)).find((n) => n && graphNodeKind(n) === "join");
+
+/** A piece of the setup sentence: a button that opens the panel of `node`, on `field` when it names one. */
+const setupChip = (node, text, { field = "", missing = false } = {}) =>
+  `<button type="button" class="setup-chip" data-action="open-setup" data-node="${esc(node)}" data-field="${esc(field)}"${missing ? " data-missing" : ""}>${esc(text)}</button>`;
+
+function setupTriggerChips(c, node) {
+  const { watch } = node;
+  const summary = graphNodeSummary(node, c);
+  if (watch?.kind === "manual") return setupChip(node.id, summary);
+  if (watch?.kind !== "schedule") return setupChip(node.id, graphNodeUi(node, c).title) + (summary ? setupChip(node.id, summary) : "");
+  const next = c.enabled && !scheduleProblem(watch) ? setupChip(node.id, `Next run ${nextRunTexts(watch, 1)[0]}${zoneNote(watch)}`, { field: "time" }) : "";
+  return setupChip(node.id, summary, { field: "every", missing: !!scheduleProblem(watch) }) + next;
+}
+
+/** One row per trigger. Triggers of one join follow each other with "and", the others with "or". */
+function setupTriggersHtml(c) {
+  const together = new Map();
+  for (const node of graphTriggers(c)) {
+    const key = joinOf(c, node.id)?.id ?? node.id;
+    together.set(key, [...(together.get(key) ?? []), node]);
+  }
+  const rows = [...together.values()].flatMap((nodes, group) =>
+    nodes.map((node, i) => {
+      const word = i ? "and" : group ? "or" : "";
+      return `<div class="setup-row">${word ? `<span>${word}</span>` : ""}${iconHtml(graphNodeUi(node, c))}${setupTriggerChips(c, node)}</div>`;
+    }),
+  );
+  const base = graphTriggers(c).find((n) => COMBINABLE_TRIGGERS.includes(n.watch?.kind));
+  const add = base ? `<button type="button" class="setup-chip add" data-action="add-trigger-or" data-node="${esc(base.id)}">＋ Add trigger</button>` : "";
+  return rows.join("") + (add && `<div class="setup-row">${add}</div>`);
+}
+
+/** Where and how the first session runs. A step's own field wins over the session defaults, so each chip opens the one in force. */
+function setupSessionHtml(c) {
+  if (!hasSessionStep(c)) return "";
+  const at = c.graph.nodes.findIndex((n) => graphNodeKind(n) === "session");
+  const step = c.graph.nodes[at];
+  const ownOf = (key) => (step?.[key] ?? "").trim();
+  const chip = (key, text, missing) => (ownOf(key) ? setupChip(step.id, text, { field: `graph.nodes.${at}.${key}` }) : setupChip("session", text, { field: key, missing }));
+  const folder = isBox(c) ? "" : ownOf("folder") || c.folder.trim();
+  const repo = folderName((ownOf("repo") || c.repo).trim().replace(/\.git$/, ""));
+  const place = folder ? chip("folder", folderName(folder)) : repo ? chip("repo", repo) : chip(isBox(c) ? "repo" : "folder", isBox(c) ? "choose a repository" : "choose a folder", true);
+  const machine = isBox(c) ? "a fresh Upstash Box" : c.machine ? runOnName(c) : "any online machine";
+  const worktree = step?.worktree || c.worktree ? "a new worktree" : "the folder itself";
+  const model = ownOf("model") || c.model.trim() || defaultModelHint(c, step);
+  return `<div class="setup-row">
+      ${account || isBox(c) ? `<span>on</span>${setupChip("session", machine, { field: "machine" })}` : ""}
+      <span>in</span>${place}
+      <span>using</span>${step ? setupChip(step.id, worktree, { field: `graph.nodes.${at}.worktree` }) : setupChip("session", worktree, { field: "worktree" })}
+      <span>with</span>${chip("model", model)}${chip("effort", `${ownOf("effort") || c.effort} effort`)}
+    </div>`;
+}
+
+/** The first thing that keeps the draft from being saved, as a button that opens its step. */
+function setupMissingHtml(c) {
+  const missing = new Map();
+  for (const node of c.graph.nodes) for (const issue of graphNodeIssues(node, c)) if (!missing.has(issue)) missing.set(issue, node.id);
+  if (!missing.size) return "";
+  const [[issue, id]] = missing;
+  return `<div class="setup-row"><button type="button" class="setup-missing" data-action="open-setup" data-node="${esc(id)}">${esc(issue)}</button>${missing.size > 1 ? `<span>and ${missing.size - 1} more</span>` : ""}</div>`;
+}
+
+/** The draft as a sentence above the map: what starts it, then where its session runs. */
+const setupHtml = (c) => (c.graph?.nodes?.length ? setupTriggersHtml(c) + setupSessionHtml(c) + setupMissingHtml(c) : "");
+
+const editorTabsHtml = () => `<nav class="editor-tabs" aria-label="Workflow">
+    ${[["settings", "Settings"], ["runs", "Run history"]]
+      .map(([tab, label]) => `<button type="button" data-action="editor-tab" data-tab="${tab}"${tab === (view.tab ?? "settings") ? ' aria-current="page"' : ""}>${label}</button>`)
+      .join("")}
+  </nav>`;
+
+/** This workflow's runs. `view.runs` is null until the hub answers. */
+function editorRunsHtml() {
+  const { list, error } = view.runs;
+  const body = error ? `<p class="error">${esc(error)}</p>` : !list ? `<p class="hint">Loading…</p>` : list.length ? list.map(workflowRunHtml).join("") : `<p class="hint">Its trigger has not started a run yet.</p>`;
+  return `<div class="editor-runs"><p class="hint">What its triggers started, newest first. A session you start with Run now is not listed.</p>${body}</div>`;
+}
+
+async function loadEditorRuns() {
+  const asked = (view.runs = { list: null, error: null });
+  redraw();
+  let answer;
+  try {
+    answer = { list: await connectorCall("workflow_runs", { workflow: view.draft.id }), error: null };
+  } catch (e) {
+    answer = { list: null, error: isOlderPinned(e) ? "Update pinned on the hub to see workflow runs." : String(e?.message ?? e) };
+  }
+  if (view.runs !== asked) return;
+  view.runs = answer;
+  if (view.tab === "runs" && settingsOpen() && page === "connectors") redraw();
+}
+
 function workflowEditorHtml() {
   const c = view.draft;
   return `<datalist id="linear-labels">${options(suggestions.labels)}</datalist>
@@ -2037,6 +2134,12 @@ function workflowEditorHtml() {
       ${c.id ? `<button class="secondary danger" data-action="delete-connector">Delete</button>` : ""}
       <button class="primary" id="save-connector" data-action="save-connector" title="Save (⌘S)"></button>
     </div>
+    ${c.id ? editorTabsHtml() : ""}
+    ${view.tab === "runs" ? editorRunsHtml() : editorMapHtml(c)}`;
+}
+
+function editorMapHtml(c) {
+  return `<div class="workflow-setup" id="workflow-setup">${setupHtml(c)}</div>
     <div class="editor">
       <div class="canvas-wrap">
         <div class="canvas"></div>
@@ -2669,8 +2772,7 @@ function graphNodePanel(c) {
   let body = "";
   if (type === "trigger") {
     const i = graphNodeIndex(node.id);
-    const joined = c.graph.edges.some((e) => e.from === node.id && graphNodeKind(c.graph.nodes.find((n) => n.id === e.to) ?? {}) === "join");
-    const multi = joined ? "join" : graphTriggers(c).length > 1;
+    const multi = joinOf(c, node.id) ? "join" : graphTriggers(c).length > 1;
     const watch = node.watch ?? { kind: "called" };
     body = `${(STEPS[WATCH_STEP[watch.kind]] ?? STEPS["called-trigger"]).fields(c, watch, `graph.nodes.${i}.watch`, multi)}${combineTriggersHtml(node)}`;
   } else if (type === "join") body = joinFields(node, c);
@@ -2844,8 +2946,17 @@ const changed = () => JSON.stringify(view.draft) !== view.original;
 
 function refresh() {
   const c = view.draft;
+  if (view.tab !== "runs") refreshMap(c);
+
+  const save = document.getElementById("save-connector");
+  save.disabled = !!c.id && !changed();
+  save.textContent = !c.id ? "Create" : changed() ? "Save" : "Saved";
+}
+
+function refreshMap(c) {
   settingsPage.querySelector(".canvas").innerHTML = flowHtml(c);
   applyZoom();
+  document.getElementById("workflow-setup").innerHTML = setupHtml(c);
   const command = document.getElementById("command");
   if (command) command.textContent = commandPreview(c);
   const repo = document.getElementById("repo");
@@ -2861,10 +2972,6 @@ function refresh() {
     if (nextRuns.textContent !== text) nextRuns.textContent = text;
     nextRuns.className = scheduleProblem(watch) ? "error" : "";
   }
-
-  const save = document.getElementById("save-connector");
-  save.disabled = !!c.id && !changed();
-  save.textContent = !c.id ? "Create" : changed() ? "Save" : "Saved";
 }
 
 function redraw() {
@@ -2877,7 +2984,7 @@ function redraw() {
     search?.focus();
     search?.setSelectionRange(typing, typing);
   }
-  if (view.name === "edit" && settingsPage.querySelector(".canvas")) refresh();
+  if (view.name === "edit" && settingsPage.querySelector(".editor-bar")) refresh();
 }
 
 function edit(index, draft = clone(settings.connectors[index]), open = null) {
@@ -3610,8 +3717,25 @@ const actions = {
     redraw();
   },
   "add-trigger-or"(button) {
-    view.triggerPick = { mode: "or", nodeId: button.dataset.node };
+    view.open = button.dataset.node;
+    view.triggerPick = { mode: "or", nodeId: view.open };
     redraw();
+    const first = settingsPage.querySelector(".trigger-pick-item");
+    first?.scrollIntoView({ block: "nearest" });
+    first?.focus();
+  },
+  "open-setup"(button) {
+    const { node, field } = button.dataset;
+    showStep(node, true);
+    if (field) settingsPage.querySelector(`.node-panel :is([data-bind="${field}"], [data-schedule="${field}"])`)?.focus();
+  },
+  "editor-tab"(button) {
+    const { tab } = button.dataset;
+    // The keys that delete an edge or close a menu of the map must find nothing while it is out of sight.
+    Object.assign(view, { tab, selectedEdge: null, graphPick: null });
+    const loading = tab === "runs" ? loadEditorRuns() : redraw();
+    settingsPage.querySelector(`[data-tab="${tab}"]`)?.focus();
+    return loading;
   },
   "add-trigger-to-join"(button) {
     view.triggerPick = { mode: "join", nodeId: button.dataset.node };
@@ -3731,6 +3855,10 @@ const actions = {
     fillRepo();
   },
   async "save-connector"() {
+    if (view.tab === "runs") {
+      view.tab = "settings";
+      redraw();
+    }
     const error = document.getElementById("editor-error");
     if (!view.draft.graph?.nodes?.length) {
       error.textContent = OLDER_HUB;
@@ -3912,6 +4040,7 @@ settingsPage.addEventListener("keydown", (e) => {
     e.preventDefault();
     runAction("save-connector");
   }
+  if (view.tab === "runs") return;
   if (e.key === "Escape" && view.menu) {
     view.menu = false;
     return refresh();
@@ -3944,6 +4073,14 @@ settingsPage.addEventListener("change", (e) => {
     if (line) line.textContent = err;
   });
 });
+
+/** A session gets a worktree when its step or the session defaults ask for one, so with a single
+ * session step the two boxes are one switch: turning either off turns the worktree off. */
+function syncWorktree(path, value) {
+  const steps = (view.draft.graph?.nodes ?? []).filter((n) => graphNodeKind(n) === "session");
+  if (steps.length !== 1 || (path !== "worktree" && boundGraphNode(path) !== steps[0]) || !/(^|\.)worktree$/.test(path)) return;
+  view.draft.worktree = steps[0].worktree = value;
+}
 
 /** A switch's `value` or a session's `outcomes` field. */
 function isOutcomeField(path) {
@@ -3997,6 +4134,7 @@ settingsPage.addEventListener("input", (e) => {
     value = String(value).trim() === "" ? Number.NaN : Number(value);
   }
   bind(path, value);
+  syncWorktree(path, value);
   if (!value && (path === "trigger.forks" || path === "trigger.drafts")) {
     delete view.draft.trigger[path.slice("trigger.".length)];
   }
