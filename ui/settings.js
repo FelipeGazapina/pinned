@@ -2048,12 +2048,12 @@ function setupTriggersHtml(c) {
   const rows = [...together.values()].flatMap((nodes, group) =>
     nodes.map((node, i) => {
       const word = i ? "and" : group ? "or" : "";
-      return `<div class="setup-row">${word ? `<span>${word}</span>` : ""}${iconHtml(graphNodeUi(node, c))}${setupTriggerChips(c, node)}</div>`;
+      return `${word ? `<span>${word}</span>` : ""}${iconHtml(graphNodeUi(node, c))}${setupTriggerChips(c, node)}`;
     }),
   );
   const base = graphTriggers(c).find((n) => COMBINABLE_TRIGGERS.includes(n.watch?.kind));
-  const add = base ? `<button type="button" class="setup-chip add" data-action="add-trigger-or" data-node="${esc(base.id)}">＋ Add trigger</button>` : "";
-  return rows.join("") + (add && `<div class="setup-row">${add}</div>`);
+  const add = base ? `<button type="button" class="setup-chip setup-add" data-action="add-trigger-or" data-node="${esc(base.id)}">＋ Add trigger</button>` : "";
+  return rows.map((row, i) => `<div class="setup-row">${row}${i === rows.length - 1 ? add : ""}</div>`).join("");
 }
 
 /** Where and how the first session runs. A step's own field wins over the session defaults, so each chip opens the one in force. */
@@ -2202,7 +2202,7 @@ const postChannel = (node) => (node.channel ?? "").trim().replace(/^#+/, "");
 function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
   const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
-  if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
+  if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: node.watch?.kind === "schedule" ? "Starts a run at the times you set." : "Starts the run when something happens." };
   if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
   if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching a value of the run, such as the outcome a session reported, or an earlier answer. Asks nothing itself." };
@@ -2996,13 +2996,11 @@ function edit(index, draft = clone(settings.connectors[index]), open = null) {
   loadFolders(draft);
 }
 
-/** Opens the editor on an unsaved draft, on its trigger or on the first step that misses something. */
-function openDraft(draft, onTrigger = false) {
+/** Opens the editor on an unsaved draft, on its trigger. */
+function openDraft(draft) {
   if (graphApi()) draft.graph = graphApi().startingGraph(draft);
   edit(-1, draft);
-  const { nodes } = draft.graph;
-  const missing = onTrigger ? null : nodes.find((n) => graphNodeIssues(n, draft).length);
-  showStep((missing ?? nodes[0]).id, true);
+  showStep(draft.graph.nodes[0]?.id, true);
 }
 
 /** A fresh connector of `kind`, filled with the defaults that make it work once a folder is chosen.
@@ -3601,6 +3599,7 @@ const actions = {
   "new-connector"() {
     view = { name: "pick" };
     redraw();
+    settingsPage.scrollTop = 0;
   },
   "export-connector"(button) {
     const card = button?.closest?.(".flow-card");
@@ -3636,11 +3635,12 @@ const actions = {
     showPage("integrations");
   },
   "pick-trigger"(button) {
-    openDraft(blank(button.dataset.kind, { on: button.dataset.on }), true);
+    openDraft(blank(button.dataset.kind, { on: button.dataset.on }));
   },
   "use-template"(button) {
     const { name, cron, instructions } = WORKFLOW_TEMPLATES.find((template) => template.id === button.dataset.template);
     openDraft({ ...blank("schedule", { schedule: { expr: cron } }), name, instructions });
+    if (!view.draft.folder) actions["open-setup"]({ dataset: { node: "session", field: "folder" } });
   },
   async "run-now"(button) {
     const c = settings.connectors[Number(button.closest(".flow-card").dataset.index)];
@@ -3720,9 +3720,8 @@ const actions = {
     view.open = button.dataset.node;
     view.triggerPick = { mode: "or", nodeId: view.open };
     redraw();
-    const first = settingsPage.querySelector(".trigger-pick-item");
-    first?.scrollIntoView({ block: "nearest" });
-    first?.focus();
+    settingsPage.querySelector(".trigger-pick-item")?.focus();
+    settingsPage.querySelector(".trigger-add-picker")?.scrollIntoView({ block: "center" });
   },
   "open-setup"(button) {
     const { node, field } = button.dataset;

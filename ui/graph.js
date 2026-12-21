@@ -169,7 +169,7 @@ function nearestClassify(graph, upstreamId) {
 const LINEAR_WATCH_KINDS = new Set(["linear-label", "linear-status", "linear-assigned"]);
 const SLACK_WATCH_KINDS = new Set(["slack-mention", "slack-message", "called"]);
 const NON_COMBINABLE_WATCH_KINDS = new Set(["called", "manual"]);
-export const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
+const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
 const NEEDS_THREAD = new Set(["reply", "page", "file-issue", "take-issue"]);
 const NEEDS_THREAD_OR_ISSUE = new Set(["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]);
 

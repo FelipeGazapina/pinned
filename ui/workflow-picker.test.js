@@ -1525,6 +1525,7 @@ test("a suggestion opens a filled-in, unsaved schedule that misses only its fold
   };
   for (const [id, [name, expr, when]] of Object.entries(want)) {
     const env = atMonday(load({}));
+    withMachines(env);
     await openPicker(env);
     const card = env.html().match(new RegExp(`<button class="template" data-action="use-template" data-template="${id}">[\\s\\S]*?</button>`))[0];
     assert.ok(card.includes(`<b>${name}</b>`) && card.includes(when), card);
@@ -1534,7 +1535,7 @@ test("a suggestion opens a filled-in, unsaved schedule that misses only its fold
     assert.deepEqual(plain(draft.graph.nodes[0].watch), { kind: "schedule", schedule: { kind: "cron", expr }, tz: "America/Sao_Paulo" });
     assert.match(draft.instructions, /without waiting for me\.\n\n1\. /);
     assert.deepEqual(plain(draft.graph.nodes.flatMap((n) => env.context.graphNodeIssues(n, draft))), ["Choose the folder or the repository the session opens in."]);
-    assert.equal(env.state().view.open, draft.graph.nodes[1].id, "the step that misses the folder is open");
+    assert.equal(env.state().view.open, "session", "the panel with the folder is open");
   }
 });
 
@@ -1560,8 +1561,7 @@ test("the editor says in a sentence when a schedule runs next, where and with wh
   const env = await newSchedule();
   withMachines(env);
   assert.deepEqual(setupOf(env).rows, [
-    "[Weekdays at 09:00] [Next run tomorrow 09:00]",
-    "[＋ Add trigger]",
+    "[Weekdays at 09:00] [Next run tomorrow 09:00] [＋ Add trigger]",
     "on [any online machine] in [choose a folder] using [a new worktree] with [opus] [high effort]",
     "[Choose the folder or the repository the session opens in.] and 1 more",
   ]);
@@ -1572,12 +1572,11 @@ test("the editor says in a sentence when a schedule runs next, where and with wh
   env.fire("change", { dataset: { bind: "machine" }, value: "m1" });
   env.fire("input", { dataset: { bind: "graph.nodes.1.model" }, value: "sonnet" });
   assert.deepEqual(setupOf(env).rows, [
-    "[Weekdays at 16:30] [Next run today 16:30]",
-    "[＋ Add trigger]",
+    "[Weekdays at 16:30] [Next run today 16:30] [＋ Add trigger]",
     "on [MacBook] in [api-server] using [a new worktree] with [sonnet] [high effort]",
   ]);
   env.fire("input", { dataset: { bind: "enabled" }, type: "checkbox", checked: false });
-  assert.equal(setupOf(env).rows[0], "[Weekdays at 16:30]", "a workflow that is off has no next run");
+  assert.equal(setupOf(env).rows[0], "[Weekdays at 16:30] [＋ Add trigger]", "a workflow that is off has no next run");
 });
 
 test("each chip opens the panel that holds the value in force", async () => {
@@ -1601,7 +1600,7 @@ test("a lone session's worktree box and the default's are one switch, so the sen
   withMachines(env);
   env.fire("input", { dataset: { bind: "graph.nodes.1.worktree" }, type: "checkbox", checked: false });
   assert.deepEqual([env.state().view.draft.worktree, env.state().view.draft.graph.nodes[1].worktree], [false, false]);
-  assert.match(setupOf(env).rows[2], /using \[the folder itself\]/);
+  assert.match(setupOf(env).rows[1], /using \[the folder itself\]/);
   env.fire("input", { dataset: { bind: "worktree" }, type: "checkbox", checked: true });
   assert.equal(env.state().view.draft.graph.nodes[1].worktree, true);
 });
