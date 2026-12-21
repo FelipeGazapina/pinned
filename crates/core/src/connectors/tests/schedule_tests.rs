@@ -396,6 +396,25 @@ fn a_failed_save_or_claim_neither_loses_nor_doubles_a_run() {
     assert_eq!(dues(&restarted), [NINE_UTC]);
 }
 
+#[test]
+fn a_save_that_lands_while_a_check_claims_a_time_keeps_its_own_word() {
+    let edits: [(&str, fn(&mut Connector)); 2] = [("turned off", |c| c.enabled = false), ("moved to ten", |c| c.graph = Some(chain(cron("0 10 * * 1-5", SP), vec![talk()])))];
+    for (name, edit) in edits {
+        let storage = FaultyStorage::default();
+        storage.save(&serde_json::to_vec(&Store { connectors: vec![opening(NINE, "2026-11-16T10:00:00Z")], ..Store::default() }).unwrap()).unwrap();
+        let connectors = std::sync::Arc::new(Connectors::new(storage.clone(), "/bin/pinned".into()));
+        let app = connectors.clone();
+        *storage.on_claim.lock().unwrap() = Some(Box::new(move || {
+            let mut edited = opening(NINE, "");
+            edit(&mut edited);
+            app.save_connector(edited).unwrap();
+        }));
+        check_opens_none(&connectors, "2026-11-16T12:00:00Z");
+        assert_eq!(dues(&connectors), Vec::<String>::new(), "{name}");
+        assert!(storage.fires.lock().unwrap().is_empty(), "{name}: the claim went back");
+    }
+}
+
 /// Runs that fail to save once, behind a saved workflow of `opening`.
 fn runs_fail_once(expr: &str) -> (RunsFailOnce, Connectors) {
     let storage = RunsFailOnce::default();

@@ -1044,6 +1044,8 @@ pub(super) struct FaultyStorage {
     pub(super) fires: Arc<Mutex<BTreeMap<(String, String), String>>>,
     pub(super) fail_save: Arc<AtomicBool>,
     pub(super) fail_claim: Arc<AtomicBool>,
+    /// Runs once, at the next claim.
+    pub(super) on_claim: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     fail_join: Arc<AtomicBool>,
     fail_claim_on_complete: Arc<AtomicBool>,
     timeout_after_join_commit: Arc<AtomicBool>,
@@ -1080,6 +1082,10 @@ impl Storage for FaultyStorage {
     fn claim_fire(&self, workflow: &str, key: &str, claimer: &str, retry: bool) -> Result<bool, String> {
         if self.fail_claim.load(Ordering::SeqCst) {
             return Err("could not claim the fire: the database did not answer".into());
+        }
+        let meanwhile = self.on_claim.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
         }
         let mut fires = self.fires.lock().unwrap();
         let id = (workflow.to_owned(), key.to_owned());
