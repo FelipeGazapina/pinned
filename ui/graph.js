@@ -169,7 +169,7 @@ function nearestClassify(graph, upstreamId) {
 const LINEAR_WATCH_KINDS = new Set(["linear-label", "linear-status", "linear-assigned"]);
 const SLACK_WATCH_KINDS = new Set(["slack-mention", "slack-message", "called"]);
 const NON_COMBINABLE_WATCH_KINDS = new Set(["called", "manual"]);
-const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
+export const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
 const NEEDS_THREAD = new Set(["reply", "page", "file-issue", "take-issue"]);
 const NEEDS_THREAD_OR_ISSUE = new Set(["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]);
 
@@ -611,6 +611,7 @@ function subjectlessLabel(kind) {
   if (kind === "github-issue") return "a GitHub issue trigger";
   if (kind === "github-pr") return "a GitHub pull request trigger";
   if (kind === "observability") return "an observability trigger";
+  if (kind === "schedule") return "a schedule trigger";
   return "a GitHub or observability trigger";
 }
 
@@ -619,7 +620,7 @@ function capabilityRoots(graph) {
   for (const node of graph?.nodes ?? []) {
     const type = nodeKind(node);
     if (type === "trigger") {
-      if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") continue;
+      if (node.watch?.kind === "manual") continue;
       roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch), node.watch?.kind ?? ""]);
     } else if (type === "join") {
       const inputs = joinInputs(graph, node.id);
@@ -897,7 +898,7 @@ export function nodeCapabilities(graph, nodeId) {
   for (const node of graph?.nodes ?? []) {
     const type = nodeKind(node);
     if (type === "trigger") {
-      if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") {
+      if (node.watch?.kind === "manual") {
         roots.push([node.id, true, true]);
       } else {
         roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch)]);
@@ -941,7 +942,7 @@ export function nodeCapabilities(graph, nodeId) {
     }
   }
   if (!reached) {
-    const anyManual = triggers.some((t) => t.watch?.kind === "manual" || t.watch?.kind === "schedule");
+    const anyManual = triggers.some((t) => t.watch?.kind === "manual");
     anyThread = anyManual || triggers.some((t) => watchProvidesThread(t.watch));
     anyIssue = anyManual || triggers.some((t) => watchProvidesIssue(t.watch));
     lacksSubject = triggers.length > 0 && !anyThread && !anyIssue;
@@ -980,7 +981,7 @@ export function missingSubjectSource(graph, nodeId) {
   if (!reached) {
     const subjectless = triggers.filter((t) => {
       const k = t.watch?.kind;
-      return k !== "manual" && k !== "schedule" && !watchProvidesThread(t.watch) && !watchProvidesIssue(t.watch);
+      return k !== "manual" && !watchProvidesThread(t.watch) && !watchProvidesIssue(t.watch);
     });
     if (subjectless.length && subjectless.length === triggers.length) {
       for (const t of subjectless) sources.add(t.watch?.kind);
@@ -988,6 +989,7 @@ export function missingSubjectSource(graph, nodeId) {
   }
   if (!sources.size) return null;
   if (sources.size === 1) return subjectlessLabel([...sources][0]);
+  if (sources.has("schedule")) return "a GitHub, observability or schedule trigger";
   return "a GitHub or observability trigger";
 }
 
