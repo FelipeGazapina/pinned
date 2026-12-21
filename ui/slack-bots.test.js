@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import * as PinnedGraph from "./graph.js";
 
-const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
+const settingsSrc = ["settings", "gui-workflow-runs", "gui-workflow-list"].map((name) => readFileSync(new URL(`./${name}.js`, import.meta.url), "utf8")).join("\n");
 
 const element = (id) => {
   const listeners = {};
@@ -272,7 +272,7 @@ test("a workflow saved with the apps option on comes back with it on", async () 
   });
   const draft = alerts();
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [draft], checked: null });
-  context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "w1" } }) });
   assert.ok(byId("settings-page").innerHTML.includes(checkbox(false, "graph.nodes.0.watch.apps")), "the editor opens with it off");
   fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: true });
   await context.__actions["save-connector"]();
@@ -281,7 +281,7 @@ test("a workflow saved with the apps option on comes back with it on", async () 
   assert.equal(sent.trigger.apps, true, "the saved trigger carries it");
   assert.equal(sent.graph.nodes[0].watch.apps, true, "and so does the graph's trigger node");
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [sent], checked: null });
-  context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "w1" } }) });
   assert.ok(byId("settings-page").innerHTML.includes(checkbox(true, "graph.nodes.0.watch.apps")), "reopened, it shows on");
 });
 
@@ -296,7 +296,7 @@ test("a workflow saved with the apps option off stores no apps field, in its tri
     },
   });
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [alerts()], checked: null });
-  context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "w1" } }) });
   fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: true });
   fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: false });
   await context.__actions["save-connector"]();

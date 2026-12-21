@@ -58,9 +58,6 @@ const DEFAULT_CATEGORIES = [
   },
   { name: "ignore", description: "Anything else", workflow: null, mention: null },
 ];
-const sessionSteps = (c, event) => [["ask", event], ["agent", ""], ["reply", ""], ["bug", ""], ...(c.fix === "off" ? [] : [["coding", "starts the fix"], ["review", "pull request opened"], ["proof", ""]])];
-const ISSUE_STEPS = () => [["ask", "new issue"], ["picked", ""], ["agent", ""], ["coding", "starts changing code"], ["review", "pull request opened"], ["proof", ""]];
-const GITHUB_ISSUE_STEPS = () => [["ask", "new issue"], ["agent", ""], ["proof", ""]];
 const GITHUB_PR_EVENTS = {
   opened: {
     label: "PR is opened or ready",
@@ -160,7 +157,6 @@ const TRIGGERS = {
     terms: "cron timer time hourly daily weekly monthly every weekday",
     pitch: "Claude runs at the times you set, such as weekdays at 09:00.",
     step: "schedule-trigger",
-    steps: () => [["agent", "on schedule"]],
     subject: "run",
     name: "Scheduled workflow",
     defaults: { worktree: true, proof: false },
@@ -176,7 +172,6 @@ const TRIGGERS = {
     pitch: "Claude resolves the issue, opens a pull request and moves the issue through your columns.",
     needs: "linear",
     step: "linear-trigger",
-    steps: ISSUE_STEPS,
     subject: "issue",
     name: "Resolve labeled Linear issues",
     defaults: { worktree: true, columns: { picked: "Analyzing", coding: "In Dev", review: "Ready to Review" } },
@@ -189,7 +184,6 @@ const TRIGGERS = {
     pitch: "Claude picks up the issue when it moves between columns.",
     needs: "linear",
     step: "linear-status-trigger",
-    steps: ISSUE_STEPS,
     subject: "issue",
     name: "Pick up moved Linear issues",
     defaults: { worktree: true },
@@ -202,7 +196,6 @@ const TRIGGERS = {
     pitch: "Claude picks up the issue when it is assigned, or when its assignee is cleared.",
     needs: "linear",
     step: "linear-assigned-trigger",
-    steps: ISSUE_STEPS,
     subject: "issue",
     name: "Pick up assigned Linear issues",
     defaults: { worktree: true },
@@ -218,7 +211,6 @@ const TRIGGERS = {
     pitch: "Claude answers in the thread, and can file a Linear issue and fix the bug.",
     needs: "slack",
     step: "slack-trigger",
-    steps: (c) => sessionSteps(c, "new thread"),
     subject: "thread",
     name: "Triage Slack mentions",
     trigger: (was) => ({ kind: "slack-mention", channel: was?.channel ?? "" }),
@@ -230,7 +222,6 @@ const TRIGGERS = {
     pitch: "A model on the Vercel AI Gateway puts each new message in a category, and each category pings a group, runs its own workflow or stops.",
     needs: "slack",
     step: "message-trigger",
-    steps: () => [["decide", "new message"]],
     subject: "thread",
     name: "Route Slack messages",
     trigger: (was) => ({
@@ -252,7 +243,6 @@ const TRIGGERS = {
     pitch: "A Slack message workflow hands it the threads of one category, and Claude answers them as it does a mention.",
     needs: "slack",
     step: "called-trigger",
-    steps: (c) => sessionSteps(c, "routed thread"),
     subject: "thread",
     name: "Answer routed Slack threads",
     trigger: () => ({ kind: "called" }),
@@ -264,7 +254,6 @@ const TRIGGERS = {
     pitch: "Claude judges each new error PostHog tracks, and files a Linear ticket for the ones worth fixing.",
     needs: "posthog",
     step: "observability-trigger",
-    steps: () => [["ask", "new error"], ["agent", ""], ["ticket", ""]],
     subject: "error",
     name: "Triage PostHog errors",
     defaults: { proof: false },
@@ -277,7 +266,6 @@ const TRIGGERS = {
     text: "Only when you run it",
     pitch: "Runs only when you click Run now.",
     step: "manual-trigger",
-    steps: () => [["agent", "run now"]],
     subject: "run",
     name: "Manual workflow",
     trigger: () => ({ kind: "manual" }),
@@ -289,7 +277,6 @@ const TRIGGERS = {
     pitch: "Claude resolves the GitHub issue and opens a pull request.",
     needs: "github",
     step: "github-trigger",
-    steps: GITHUB_ISSUE_STEPS,
     subject: "issue",
     name: "Resolve labeled GitHub issues",
     defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
@@ -308,7 +295,6 @@ const TRIGGERS = {
     pitch: "Claude reacts when a PR opens, CI passes or fails, a review lands, or a PR merges.",
     needs: "github",
     step: "github-pr-trigger",
-    steps: GITHUB_ISSUE_STEPS,
     subject: "pull request",
     name: GITHUB_PR_EVENTS.opened.name,
     defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
@@ -380,7 +366,7 @@ let settingsGen = 0;
 
 function connectorCall(cmd, args = {}) {
   const call = { cmd, ...args };
-  const changes = cmd !== "get_settings";
+  const changes = cmd !== "get_settings" && cmd !== "workflow_runs";
   if (changes) settingsGen++;
   const sent = agentApproval(call) ?? (hub && hubUp() ? hub.hub(call) : typeof TAURI !== "undefined" && TAURI ? invoke("local_call", { call }) : Promise.reject(HUB_NEEDED));
   const answer = Promise.resolve(sent).catch((error) => Promise.reject(plainHubNeed(error)));
@@ -1072,8 +1058,6 @@ const moveStep = (stage) => ({
   icon: "⇥",
   app: "Linear",
   title: "Move the issue",
-  optional: true,
-  on: (c) => !!c.columns[stage].trim(),
   fields: (c) => `<label>Column ${input(`columns.${stage}`, c.columns[stage], 'list="linear-columns" placeholder="In Dev"')}</label>
     <p class="hint">Matched by name, ignoring case, within the issue's team.${subject(c) === "thread" ? " A thread has no issue until the session files one, so this applies from then on." : ""}</p>`,
 });
@@ -1191,7 +1175,7 @@ function redrawFocused(selector) {
   settingsPage.querySelector(selector)?.focus();
 }
 
-/** Every step a connector can run. `flowOf` puts them in order; the backend runs them. */
+/** How each step looks, and the fields and issues of the ones a panel edits. The backend runs them. */
 const STEPS = {
   "schedule-trigger": {
     tone: "schedule",
@@ -1407,12 +1391,6 @@ ${slackBotSelect(c)}
       <p class="hint">Off by default so pull requests from outside forks do not run untrusted code.</p>
       <p class="hint">pinned checks GitHub every minute and starts a session when a matching pull request event happens after the workflow is saved.</p>`,
   },
-  join: {
-    tone: "join",
-    icon: "⋀",
-    app: "Workflow",
-    title: "Join triggers",
-  },
   ticket: {
     tone: "linear",
     icon: "⚑",
@@ -1454,12 +1432,6 @@ ${slackBotSelect(c)}
         <textarea data-bind="instructions" rows="8">${esc(c.instructions)}</textarea></label>
       <p class="hint">Runs <code id="command">${esc(commandPreview(c))}</code></p>`,
   },
-  reply: {
-    tone: "slack",
-    icon: "↩",
-    app: "Slack",
-    title: "Reply in the thread",
-  },
   bug: {
     tone: "linear",
     icon: "⚑",
@@ -1483,8 +1455,6 @@ ${slackBotSelect(c)}
     icon: "▲",
     app: "Vercel",
     title: "Ask a model",
-    optional: true,
-    on: (c) => !!c.ask,
     issues: (c) => {
       const ask = c.ask;
       if (!ask) return [];
@@ -1530,59 +1500,19 @@ ${slackBotSelect(c)}
         <div class="actions start"><button class="secondary" data-action="add-question">Add question</button></div>`;
     },
   },
-  decide: {
-    tone: "vercel",
-    icon: "▲",
-    app: "Vercel",
-    title: "Sort message",
-    on: () => true,
-    summary: (c) => {
-      const names = (c.trigger?.decide?.categories ?? []).map((cat) => cat.name?.trim()).filter(Boolean);
-      return names.length ? `Sort into ${orList(names)}` : "Name the categories";
-    },
-    issues: (c) => {
-      const decide = c.trigger?.decide ?? {};
-      return [
-        !settings.vercel && "Connect Vercel AI Gateway under Connectors.",
-        !(decide.model ?? "").trim() && "Name the decision model.",
-        !(decide.categories ?? []).length && "Name the categories.",
-      ].filter(Boolean);
-    },
-  },
   proof: {
     tone: "proof",
     icon: "▶",
     app: "Playwright",
     title: "Prove it works",
-    optional: true,
-    on: (c) => c.proof !== false,
     summary: () => "Video posted on the pull request",
   },
-};
-
-/** A connector's steps in run order, each with the event that leads into it. */
-const flowOf = (c) => {
-  const triggers = graphTriggers(c);
-  if (triggers.length > 1) {
-    const steps = triggers.map((t) => TRIGGERS[t.watch?.kind]?.step).filter(Boolean).map((step) => [step]);
-    if (!steps.length) return [];
-    if ((c.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "join")) steps.push(["join"]);
-    steps.push(["agent", ""]);
-    return steps;
-  }
-  // One workflow with a trigger this app doesn't know must not blank the whole page.
-  const known = TRIGGERS[c.trigger?.kind];
-  if (!known) return [];
-  return [[known.step], ...known.steps(c)];
 };
 
 const routesTo = (c) =>
   settings.connectors.flatMap((r) =>
     r.trigger?.kind === "slack-message" && c.id ? (r.trigger.decide?.categories ?? []).filter((cat) => cat.workflow === c.id).map((cat) => ({ router: r.name, category: cat.name })) : [],
   );
-
-
-const isOn = (c, id) => !STEPS[id]?.optional || !!STEPS[id]?.on?.(c);
 
 const hubIdOf = (machine) => (machine === LOCAL ? account?.machine_id ?? "" : machine);
 const localIdOf = (id) => (id && id === account?.machine_id ? LOCAL : id);
@@ -1761,8 +1691,7 @@ function runnerPicker() {
 
 function workflowNotice() {
   if (typeof hub === "undefined" || !hub || !account) return "";
-  if (hubUp()) return `${heldNotice()}${runnerPicker()}`;
-  return offlineNotice();
+  return hubUp() ? heldNotice() : offlineNotice();
 }
 
 /** Ready-made scheduled workflows. The folder is all that is left to choose. */
@@ -1840,71 +1769,10 @@ function templateListHtml(query = "") {
 function connectorsHtml() {
   if (view.name === "edit") return workflowEditorHtml();
   if (view.name === "pick") return triggerChoiceHtml();
-  const intro = `<h2>Workflows</h2>
-    <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
-    ${workflowNotice()}`;
-  return `${intro}
-    ${settings.connectors.map(cardHtml).join("")}
-    <div class="workflow-list-actions">
-      <button class="new-card" data-action="new-connector">＋ New workflow</button>
-      <button class="new-card import-card" data-action="import-connector">Import workflow</button>
-    </div>
-    <p class="hint${checkedStale() ? " stale" : ""}" id="checked">${esc(checkedText())}</p>`;
+  return workflowListHtml();
 }
-
-function cardHtml(c, i) {
-  const steps = flowOf(c).filter(([id]) => isOn(c, id));
-  const run = runNowHtml(c);
-  return `<div class="flow-card" data-index="${i}" data-on="${c.enabled}">
-    <button class="open" data-action="edit-connector">
-      <span class="chain">${steps.map(([id]) => iconHtml(STEPS[id])).join("<i></i>")}</span>
-      <b>${esc(c.name)}</b>
-      <span class="hint">${esc(sentence(c))}</span>
-    </button>
-    <button class="secondary export-flow" data-action="export-connector" title="Export basic workflow configuration">Export</button>
-    ${run.button}
-    ${switchHtml('data-toggle="enabled"', c.enabled)}
-    ${run.outcome}
-  </div>`;
-}
-
-/** Each workflow's last Run now, by id: `{ state: "running" }`, the `RunStarted` it answered
- * with `state: "started"`, or `{ state: "refused", error }`. Kept while the app runs. */
-const runNow = new Map();
 
 const hasSessionStep = (c) => (c?.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "session" || nodeTypeOf(n) === "talk");
-
-/** Why a workflow has no session of its own to run now, or null when it has one. */
-function runNowBlocked(c) {
-  const triggers = graphTriggers(c);
-  if (triggers.length > 1) {
-    if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Repair its trigger first.";
-    if ((c.trigger?.kind ?? triggers[0]?.watch?.kind) === "slack-message" && !hasSessionStep(c)) {
-      return "It sorts Slack messages into other workflows and has no session of its own.";
-    }
-    return null;
-  }
-  if (c.trigger?.kind === "slack-message") return "It sorts Slack messages into other workflows and has no session of its own.";
-  if (c.trigger?.kind === "called") return "It answers only the Slack threads another workflow hands it.";
-  if (!TRIGGERS[c.trigger?.kind]) return "Repair its trigger first.";
-  return null;
-}
-
-/** The card's Run now button and the line under it with how the last run went. */
-function runNowHtml(c) {
-  const blocked = runNowBlocked(c);
-  const last = runNow.get(c.id);
-  if (blocked) return { button: `<button class="secondary run-now" disabled title="${esc(blocked)}">Run now</button>`, outcome: "" };
-  if (last?.state === "running") return { button: `<button class="secondary run-now" disabled aria-busy="true">Starting…</button>`, outcome: "" };
-  const button = `<button class="secondary run-now" data-action="run-now" title="Start this workflow's session now, without waiting for its trigger">Run now</button>`;
-  if (last?.state === "started") {
-    const where = last.machine_name || machineName(last.machine);
-    const open = `<button class="link" data-action="run-now-open" data-machine="${esc(last.machine)}" data-tab="${esc(last.tab)}">Open session</button>`;
-    return { button, outcome: `<p class="run-now-outcome started" role="status">Started on ${esc(where)}. ${open}</p>` };
-  }
-  if (last?.state === "refused") return { button, outcome: `<p class="run-now-outcome refused" role="alert">Didn't start: ${esc(last.error)}</p>` };
-  return { button, outcome: "" };
-}
 
 function who(c) {
   const agent = antigravityFor(c) ? "Antigravity" : "Claude";
@@ -1926,6 +1794,8 @@ function shortWatchPhrase(watch) {
   if (kind === "slack-mention") return (watch.channel ?? "").trim() ? `@mention in #${watch.channel.trim().replace(/^#/, "")}` : "Slack @mention";
   if (kind === "slack-message") return (watch.channel ?? "").trim() ? `#${watch.channel.trim().replace(/^#/, "")}` : "Slack message";
   if (kind === "observability") return "PostHog error";
+  if (kind === "github-issue") return (watch.label ?? "").trim() ? `Issue labeled “${watch.label.trim()}”` : "New GitHub issue";
+  if (kind === "github-pr") return githubPrEvent(watch).label;
   if (kind === "called") return "Called";
   if (kind === "manual") return "Manual";
   if (kind === "schedule") return scheduleApi().describeCron(cronText(watch));
@@ -1959,17 +1829,24 @@ function multiTriggerPhrase(c) {
     .join(" OR ");
 }
 
+/** The folder or repository the first session opens in, by name. A step's own wins over the session defaults, as at the run. */
+function workflowPlace(c) {
+  const step = (c.graph?.nodes ?? []).find((n) => nodeTypeOf(n) === "session");
+  const own = (key) => (step?.[key] ?? "").trim() || (c[key] ?? "").trim();
+  return (!isBox(c) && folderName(own("folder"))) || folderName(own("repo").replace(/\.git$/, ""));
+}
+
 function sentence(c) {
   const machine = (account || isBox(c)) && c.machine ? ` on ${isBox(c) ? "a fresh Upstash Box" : runOnName(c)}` : "";
   const as = connectorAccountName(c) ? ` with the ${connectorAccountName(c)} account` : "";
-  const folder = isBox(c) ? folderName((c.repo ?? "").replace(/\.git$/, "")) : folderName(c.folder ?? "");
+  const folder = workflowPlace(c);
   const where = (folder ? ` in ${folder}${machine}` : machine) + as;
   const triggers = graphTriggers(c);
   if (triggers.length > 1) {
     if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Open this workflow to repair its trigger.";
     return `When ${multiTriggerPhrase(c)}, ${who(c)} runs${where}.`;
   }
-  // An unknown trigger still gets a card, so the workflow can be opened and fixed.
+  // An unknown trigger still gets a row, so the workflow can be opened and fixed.
   if (!TRIGGERS[c.trigger?.kind]) return "Open this workflow to repair its trigger.";
   const then = c.fix === "off" ? "answers in the thread" : "answers in the thread and fixes bugs";
   return TRIGGERS[c.trigger.kind].sentence(c, where, then);
@@ -2077,10 +1954,16 @@ function setupSessionHtml(c) {
     </div>`;
 }
 
+/** What keeps the workflow from being saved or from starting: each issue once, with the first step that has it. */
+function workflowIssues(c) {
+  const issues = new Map();
+  for (const node of c.graph?.nodes ?? []) for (const issue of graphNodeIssues(node, c)) if (!issues.has(issue)) issues.set(issue, node.id);
+  return issues;
+}
+
 /** The first thing that keeps the draft from being saved, as a button that opens its step. */
 function setupMissingHtml(c) {
-  const missing = new Map();
-  for (const node of c.graph.nodes) for (const issue of graphNodeIssues(node, c)) if (!missing.has(issue)) missing.set(issue, node.id);
+  const missing = workflowIssues(c);
   if (!missing.size) return "";
   const [[issue, id]] = missing;
   return `<div class="setup-row"><button type="button" class="setup-missing" data-action="open-setup" data-node="${esc(id)}">${esc(issue)}</button>${missing.size > 1 ? `<span>and ${missing.size - 1} more</span>` : ""}</div>`;
@@ -2089,11 +1972,12 @@ function setupMissingHtml(c) {
 /** The draft as a sentence above the map: what starts it, then where its session runs. */
 const setupHtml = (c) => (c.graph?.nodes?.length ? setupTriggersHtml(c) + setupSessionHtml(c) + setupMissingHtml(c) : "");
 
-const editorTabsHtml = () => `<nav class="editor-tabs" aria-label="Workflow">
-    ${[["settings", "Settings"], ["runs", "Run history"]]
-      .map(([tab, label]) => `<button type="button" data-action="editor-tab" data-tab="${tab}"${tab === (view.tab ?? "settings") ? ' aria-current="page"' : ""}>${label}</button>`)
-      .join("")}
+/** A row of tabs as `[id, label]`, each a button that runs `action` with its id in `data-tab`. */
+const tabsHtml = (name, action, tabs, current) => `<nav class="page-tabs" aria-label="${name}">
+    ${tabs.map(([tab, label]) => `<button type="button" data-action="${action}" data-tab="${tab}"${tab === current ? ' aria-current="page"' : ""}>${label}</button>`).join("")}
   </nav>`;
+
+const editorTabsHtml = () => tabsHtml("Workflow", "editor-tab", [["settings", "Settings"], ["runs", "Run history"]], view.tab ?? "settings");
 
 /** This workflow's runs. `view.runs` is null until the hub answers. */
 function editorRunsHtml() {
@@ -2343,8 +2227,8 @@ function sessionNodeSummary(node, c) {
 }
 /** A session step needs somewhere to open: its own folder or repository, or the connector's. */
 function sessionNodeIssues(node, c) {
-  const folder = ((node.folder ?? "").trim() || c.folder.trim());
-  const repo = ((node.repo ?? "").trim() || c.repo.trim());
+  const folder = (node.folder ?? "").trim() || (c.folder ?? "").trim();
+  const repo = (node.repo ?? "").trim() || (c.repo ?? "").trim();
   const watches = connectorWatches(c);
   // Any other trigger hands the session an issue, a thread or an error to work on.
   const idle = watches.length && watches.every((w) => w?.kind === "schedule") && ![node.prompt, node.instructions, c.instructions].some((text) => (text ?? "").trim());
@@ -2943,6 +2827,11 @@ function zoomAround(zoom, at) {
 const zoomNow = () => Number(settingsPage.querySelector(".flow").style.zoom);
 
 const changed = () => JSON.stringify(view.draft) !== view.original;
+const unsavedDraft = () => view.name === "edit" && (!view.draft.id || changed());
+
+const savedWorkflow = (id) => settings.connectors.find((c) => c.id === id);
+/** The saved workflow of the list row or the run a button sits in. */
+const rowWorkflow = (button) => savedWorkflow(button?.closest?.("[data-workflow]")?.dataset.workflow);
 
 function refresh() {
   const c = view.draft;
@@ -2974,16 +2863,29 @@ function refreshMap(c) {
   }
 }
 
+/** How to find a control again after the page it was on is drawn anew: its id, or its row and its data attributes. */
+function controlSelector(control) {
+  if (control.id) return `#${control.id}`;
+  const own = [...control.attributes].filter((a) => a.name.startsWith("data-") && a.name !== "data-armed").map((a) => `[${a.name}="${CSS.escape(a.value)}"]`);
+  const row = control.closest("[data-workflow]");
+  return own.length ? `${row ? `[data-workflow="${CSS.escape(row.dataset.workflow)}"] ` : ""}${own.join("")}` : null;
+}
+
+/** Draws the page and hands the focus and the caret back to the control that had them, as a settings
+ * push may redraw it under a search or a keyboard user. The editor moves the focus on its own. */
+function drawPage(html) {
+  const focused = settingsPage.dataset.view !== "edit" && document.activeElement?.closest?.("#settings-page") ? document.activeElement : null;
+  const again = focused && controlSelector(focused);
+  const caret = focused?.selectionStart;
+  settingsPage.innerHTML = html;
+  const control = again && settingsPage.querySelector(again);
+  control?.focus();
+  if (control && typeof caret === "number") control.setSelectionRange(caret, caret);
+}
+
 function redraw() {
-  // The hub's settings push redraws the new-workflow page, which must not interrupt a search.
-  const typing = document.activeElement?.id === "trigger-search" ? document.activeElement.selectionStart : null;
   settingsPage.dataset.view = view.name;
-  settingsPage.innerHTML = readOnlyWithoutHub("Workflows", connectorsHtml());
-  if (typing !== null) {
-    const search = document.getElementById("trigger-search");
-    search?.focus();
-    search?.setSelectionRange(typing, typing);
-  }
+  drawPage(readOnlyWithoutHub("Workflows", connectorsHtml()));
   if (view.name === "edit" && settingsPage.querySelector(".editor-bar")) refresh();
 }
 
@@ -3602,8 +3504,7 @@ const actions = {
     settingsPage.scrollTop = 0;
   },
   "export-connector"(button) {
-    const card = button?.closest?.(".flow-card");
-    const connector = card ? settings.connectors[Number(card.dataset.index)] : view.name === "edit" ? view.draft : null;
+    const connector = rowWorkflow(button) ?? (view.name === "edit" ? view.draft : null);
     if (!connector || typeof downloadWorkflowExport !== "function") return;
     downloadWorkflowExport(connector);
   },
@@ -3642,30 +3543,12 @@ const actions = {
     openDraft({ ...blank("schedule", { schedule: { expr: cron } }), name, instructions });
     if (!view.draft.folder) actions["open-setup"]({ dataset: { node: "session", field: "folder" } });
   },
-  async "run-now"(button) {
-    const c = settings.connectors[Number(button.closest(".flow-card").dataset.index)];
-    if (!c || runNow.get(c.id)?.state === "running") return;
-    runNow.set(c.id, { state: "running" });
-    redraw();
-    try {
-      runNow.set(c.id, { state: "started", ...(await connectorCall("run_workflow", { id: c.id })) });
-    } catch (err) {
-      runNow.set(c.id, { state: "refused", error: String(err?.message ?? err) });
-    }
-    if (settingsOpen() && page === "connectors" && view.name === "list") redraw();
-  },
-  "run-now-open"(button) {
-    revealTab(button.dataset.machine, button.dataset.tab).catch((err) => {
-      const line = button.closest(".run-now-outcome");
-      if (line) line.textContent = `Couldn't open that session: ${err?.message ?? err}`;
-    });
-  },
   "edit-connector"(button) {
-    edit(Number(button.closest(".flow-card").dataset.index));
+    edit(settings.connectors.indexOf(rowWorkflow(button)));
     redraw();
   },
   "close-editor"(button) {
-    if (view.name === "edit" && (!view.draft.id || changed()) && !armed(button, "Discard changes?")) return;
+    if (unsavedDraft() && !armed(button, "Discard changes?")) return;
     view = { name: "list" };
     redraw();
   },
@@ -3895,12 +3778,16 @@ const actions = {
   },
   async "delete-connector"(button) {
     if (!armed(button, "Click again to delete")) return;
-    await connectorCall("delete_connector", { id: view.draft.id });
-    settings.connectors = settings.connectors.filter((known) => known.id !== view.draft.id);
+    await deleteWorkflow(view.draft.id);
     view = { name: "list" };
     redraw();
   },
 };
+
+async function deleteWorkflow(id) {
+  await connectorCall("delete_connector", { id });
+  settings.connectors = settings.connectors.filter((known) => known.id !== id);
+}
 
 /** What `hub.askUnlock` rejects with when the user cancels the password prompt: their own choice, not a failure. */
 const PASSWORD_CANCELLED = "this needs your password";
@@ -4208,17 +4095,6 @@ settingsPage.addEventListener("change", async (e) => {
     return refresh();
   }
   if (path === "slackBot") return void loadSlackChannels(e.target.value);
-  if (e.target.dataset.toggle !== "enabled") return;
-  // The list's switch saves right away, as the connector's other fields are already saved.
-  const i = e.target.closest(".flow-card").dataset.index;
-  try {
-    settings.connectors[i] = await connectorCall("save_connector", { connector: { ...settings.connectors[i], enabled: e.target.checked } });
-  } catch (err) {
-    e.target.checked = !e.target.checked;
-    document.getElementById("checked").textContent = String(err);
-    return;
-  }
-  e.target.closest(".flow-card").dataset.on = e.target.checked;
 });
 
 addEventListener("resize", applyZoom);
@@ -4253,6 +4129,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
 settingsSection({ page: "projects", label: "Projects", icon: "folder", show: () => showProjectsPage(), search: [{ title: "Projects", terms: ["history turns changed files"] }] });
 settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show: () => {
   redraw();
+  loadWorkflowRuns();
   refreshCopy().then(() => {
     if (page === "connectors") redraw();
   });

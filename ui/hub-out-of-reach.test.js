@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as PinnedSchedule from "./schedule-rule.js";
 
 const read = (name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 const updateAllSrc = read("update-all.js");
 const modelSrc = read("redesign-model.js");
 const accountSrc = read("account.js");
-const settingsSrc = read("settings.js");
+const settingsSrc = ["settings.js", "gui-workflow-runs.js", "gui-workflow-list.js"].map(read).join("\n");
 
 const line = (src, start) => src.slice(src.indexOf(start), src.indexOf("\n", src.indexOf(start)));
 const fn = (src, name) => {
@@ -229,7 +230,7 @@ test("the GitHub picker asks to connect GitHub only when GitHub is the one not c
 
 const LAST_SENT = { linear: { name: "Owner", email: "owner@example.test", organization: "Acme" }, slack: null, slack_bots: [], connectors: [], checked: null };
 
-const HUB_ANSWERS = { get_settings: LAST_SENT, linear_suggestions: { labels: [], columns: [], teams: [] }, vercel_models: [] };
+const HUB_ANSWERS = { get_settings: LAST_SENT, linear_suggestions: { labels: [], columns: [], teams: [] }, vercel_models: [], workflow_runs: [] };
 
 function settingsApp({ up, sent, copy = null, tauri = {} }) {
   const elements = new Map();
@@ -276,11 +277,13 @@ function settingsApp({ up, sent, copy = null, tauri = {} }) {
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     visibleInterval: () => {},
+    PinnedSchedule,
+    APP_LOCALE: "en-US",
     document: { body: { dataset: {} }, getElementById: byId, querySelector: () => byId("nav"), querySelectorAll: () => [] },
   };
   context.globalThis = context;
   vm.createContext(context);
-  vm.runInContext(`${read("connection.js")}\n${line(read("main.js"), "const hubUp = ")}\n${settingsSrc}\nglobalThis.__actions = actions; globalThis.__onHubSettings = onHubSettings; globalThis.__showPage = showPage; globalThis.__pullSettings = pullSettings;`, context);
+  vm.runInContext(`${read("connection.js")}\n${line(read("main.js"), "const hubUp = ")}\n${line(read("global-orchestrator.js"), "const isOlderPinned = ")}\n${settingsSrc}\nglobalThis.__actions = actions; globalThis.__onHubSettings = onHubSettings; globalThis.__showPage = showPage; globalThis.__pullSettings = pullSettings;`, context);
   if (sent) {
     context.hub.online = true;
     context.__onHubSettings(sent);
@@ -307,7 +310,7 @@ test("on the web, Connectors and Workflows stay read-only while the hub has not 
 test("signed in on this Mac before the hub ever answered, Connectors and Workflows stay editable", async () => {
   const { show } = settingsApp({ up: false, sent: null });
   assert.ok((await show("integrations")).startsWith(`<h2>Connectors</h2>\n    <p class="hint">Services the harness can read from and act on.</p>`));
-  assert.match(await show("connectors"), /＋ New workflow/);
+  assert.match(await show("connectors"), /data-action="new-connector">New workflow/);
   assert.doesNotMatch(await show("connectors"), /hub-out/);
 });
 
@@ -354,7 +357,7 @@ test("with the hub answering, the pages are drawn as before", async () => {
 });
 
 test("while the hub is back and holding, Workflows names who has them and offers the release", async () => {
-  const { context, show, asked } = settingsApp({ up: true, sent: { ...LAST_SENT, workflows_held_for: "m-book", offline_runner: "m-local" } });
+  const { context, show, asked } = settingsApp({ up: true, sent: { ...LAST_SENT, connectors: [{ id: "w1", name: "Nightly", enabled: true, trigger: { kind: "manual" }, folder: "/repo", machine: "", columns: {} }], workflows_held_for: "m-book", offline_runner: "m-local" } });
   context.machines.set("m-book", { view: { id: "m-book", name: "MacBook", online: true } });
   const workflows = await show("connectors");
   assert.match(workflows, /Workflows wait for MacBook, which ran them while the hub was off, to hand them back/);

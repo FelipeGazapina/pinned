@@ -5,7 +5,7 @@ import vm from "node:vm";
 import * as PinnedGraph from "./graph.js";
 import * as PinnedSchedule from "./schedule-rule.js";
 
-const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
+const settingsSrc = ["settings", "gui-workflow-runs", "gui-workflow-list"].map((name) => readFileSync(new URL(`./${name}.js`, import.meta.url), "utf8")).join("\n");
 const styleCss = readFileSync(new URL("./style.css", import.meta.url), "utf8");
 const guiSettingsCss = readFileSync(new URL("./gui-settings.css", import.meta.url), "utf8");
 
@@ -55,7 +55,7 @@ function load({ linear = null, bots = [], linearSuggestions = null, reply = () =
       async hub(call) {
         calls.push(call);
         if (call.cmd === "linear_suggestions") return linearSuggestions ?? { labels: [], columns: [], teams: [] };
-        if (LISTS.has(call.cmd)) return [];
+        if (LISTS.has(call.cmd) || (call.cmd === "workflow_runs" && !call.workflow)) return [];
         const got = reply(call);
         return call.cmd === "get_settings" && !got?.connectors ? context.__settings() : got;
       },
@@ -77,6 +77,7 @@ function load({ linear = null, bots = [], linearSuggestions = null, reply = () =
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     PinnedGraph,
     PinnedSchedule,
+    APP_LOCALE: "en-US",
     projectPathOf: (tab) => tab.view.cwd,
     async openSettings() {},
     document: { body: { dataset: { page: "settings" } }, getElementById: byId, querySelector: () => element(), querySelectorAll: () => [] },
@@ -558,7 +559,7 @@ test("the PostHog card opens the project's settings and a new key's form on the 
 
 test("Workflows offers a new workflow with no connector at all, since a schedule needs none", () => {
   const env = load({});
-  assert.match(env.context.connectorsHtml(), /data-action="new-connector">＋ New workflow/);
+  assert.match(env.context.connectorsHtml(), /data-action="new-connector">New workflow/);
   assert.doesNotMatch(env.context.connectorsHtml(), /Connect Linear/);
 });
 
@@ -830,10 +831,8 @@ test("multi-trigger AND + OR editor flow edits 2nd trigger without clobbering 1s
   assert.equal(saved[0].graph.nodes[joinIdx].windowMinutes, 120);
   assert.deepEqual(saved[0].graph.nodes[joinIdx].matchBy, { kind: "any-in-window" });
 
-  // Card summary shows AND triggers clearly
-  const card = env.context.cardHtml(saved[0], 0);
-  assert.match(card, /“Ready to Review” AND Assigned to Alice AND @mention in #qa/);
-  assert.match(card, /Join triggers/);
+  // The list's row names the joined triggers clearly
+  assert.match(env.context.workflowRowHtml(saved[0]), /“Ready to Review” AND Assigned to Alice AND @mention in #qa/);
 
   // Multi-trigger template hint mentions {{triggers.<name>.text}}
   const sessionId = saved[0].graph.nodes.find((n) => n.type === "session").id;
@@ -891,7 +890,7 @@ test("multi-trigger OR and joined capabilities validate properly in graphNodeIss
   const t2Id = PinnedGraph.triggersOf(orDraft.graph)[1].id;
   assert.ok(orDraft.graph.edges.some((e) => e.from === t2Id && e.to === sessionId), "OR trigger wires to downstream session");
   orDraft.graph.nodes.find((n) => n.id === t2Id).watch.channel = "incidents";
-  assert.match(env.context.cardHtml(orDraft, 0), /Label “claude” OR #incidents/);
+  assert.match(env.context.workflowRowHtml(orDraft), /Label “claude” OR #incidents/);
 });
 
 test("clicking + Also trigger on (OR) on a trigger feeding a Join produces (A AND B) OR C", async () => {
@@ -929,7 +928,7 @@ test("clicking + Also trigger on (OR) on a trigger feeding a Join produces (A AN
   assert.ok(edges.some((e) => e.from === triggerC && e.to === sessionId));
   assert.equal(edges.some((e) => e.from === triggerC && e.to === joinId), false);
   assert.equal(PinnedGraph.validate(finalDraft.graph, () => true), null);
-  assert.match(env.context.cardHtml(finalDraft, 0), /\(Label “claude” AND “Ready”\) OR @mention in #incidents/);
+  assert.match(env.context.workflowRowHtml(finalDraft), /\(Label “claude” AND “Ready”\) OR @mention in #incidents/);
 });
 
 test("Slack OR Linear into reply, page, file-issue, or take-issue is flagged by graphNodeIssues and blocked on save, while Join(Slack, Linear) succeeds", async () => {
@@ -980,7 +979,7 @@ test("Slack OR Linear into reply, page, file-issue, or take-issue is flagged by 
 
     saved.length = 0;
     env.context.__setSettings({ ...env.context.__settings(), connectors: [orDraft] });
-    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "" } }) });
     env.byId("editor-error").textContent = "";
     await env.context.__actions["save-connector"]();
     assert.equal(saved.length, 0, `OR ${step.type} must not save`);
@@ -998,7 +997,7 @@ test("Slack OR Linear into reply, page, file-issue, or take-issue is flagged by 
 
     saved.length = 0;
     env.context.__setSettings({ ...env.context.__settings(), connectors: [joinDraft] });
-    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "" } }) });
     env.byId("editor-error").textContent = "";
     await env.context.__actions["save-connector"]();
     assert.equal(saved.length, 1, `Join ${step.type} saves cleanly: ${env.byId("editor-error").textContent}`);
@@ -1032,7 +1031,7 @@ test("stored Linear workflow with a legacy Page step saves in the editor, while 
   env.context.__setSettings({ ...env.context.__settings(), connectors: [stored] });
 
   assert.deepEqual([...env.context.graphNodeIssues(page, stored)], [], "stored legacy Page step has no editor issue");
-  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "wf-legacy-page" } }) });
   env.byId("editor-error").textContent = "";
   await env.context.__actions["save-connector"]();
   assert.equal(saved.length, 1, `stored Linear + Page saves cleanly: ${env.byId("editor-error").textContent}`);
@@ -1487,8 +1486,9 @@ test("a settings push while searching keeps the words and the caret", async () =
   search(env, "linear label");
   const field = env.byId("trigger-search");
   const caret = [];
-  Object.assign(field, { selectionStart: 6, focus: () => caret.push("focus"), setSelectionRange: (...at) => caret.push(at) });
+  Object.assign(field, { closest: () => field, selectionStart: 6, focus: () => caret.push("focus"), setSelectionRange: (...at) => caret.push(at) });
   env.context.document.activeElement = field;
+  env.byId("settings-page").querySelector = (selector) => (selector === "#trigger-search" ? field : null);
   env.context.settingsOpen = () => true;
   env.context.showPage("connectors");
   await flush();
@@ -1621,20 +1621,18 @@ test("the sentence joins required triggers with and, the others with or, and esc
   assert.doesNotMatch(env.byId("workflow-setup").innerHTML, /<img/);
 });
 
-const runsSrc = readFileSync(new URL("./gui-workflow-runs.js", import.meta.url), "utf8");
-const RUN = { workflow: "w1", workflow_name: "Standup <b>", status: "failed", why: "The folder is gone.", started_at: "2026-12-21T12:00:00Z", last_step_at: "2026-12-21T12:00:00Z", trigger: { kind: "schedule", expr: "0 9 * * 1-5", tz: "UTC", due_at: "2026-12-21T12:00:00Z" }, subject: { issue: "schedule:t:1" }, session: { state: "none" }, classified: [], steps: [] };
+const RUN = { id: "r1", workflow: "w1", workflow_name: "Standup <b>", status: "failed", why: "The folder is gone.", started_at: "2026-12-21T12:00:00Z", last_step_at: "2026-12-21T12:00:00Z", trigger: { kind: "schedule", expr: "0 9 * * 1-5", tz: "UTC", due_at: "2026-12-21T12:00:00Z" }, subject: { issue: "schedule:t:1" }, session: { state: "none" }, classified: [], steps: [] };
 
 /** A saved scheduled workflow, open in the editor. */
 async function savedSchedule(reply) {
   const env = await newSchedule({ reply });
   withMachines(env);
   Object.assign(env.context, { ago: () => "1h", isOlderPinned: (e) => /unknown variant/.test(String(e)) });
-  vm.runInContext(runsSrc, env.context);
   const connector = { ...plain(env.state().view.draft), id: "w1", name: "Standup", folder: "/code/api", instructions: "Write it." };
   env.context.__setSettings({ ...env.context.__settings(), connectors: [connector] });
   env.context.showPage("connectors");
   await flush();
-  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { workflow: "w1" } }) });
   const tab = (name) => env.context.__actions["editor-tab"]({ dataset: { tab: name } });
   return { ...env, tab };
 }
@@ -1644,10 +1642,10 @@ test("a saved workflow has a Run history tab with its own runs, and unsaved edit
   assert.match(env.html(), /data-tab="settings" aria-current="page">Settings/);
   env.fire("input", { dataset: { bind: "name" }, value: "Morning standup" });
   await env.tab("runs");
-  assert.deepEqual(plain(env.calls.filter((call) => call.cmd === "workflow_runs")), [{ cmd: "workflow_runs", workflow: "w1" }]);
+  assert.deepEqual(plain(env.calls.filter((call) => call.workflow)), [{ cmd: "workflow_runs", workflow: "w1" }]);
   assert.match(env.html(), /data-tab="runs" aria-current="page">Run history/);
   assert.match(env.html(), /Standup &#60;b&#62;/);
-  assert.match(env.html(), /Failed: The folder is gone\./);
+  assert.match(env.html(), /The run failed<\/b><p class="error">The folder is gone\./);
   assert.doesNotMatch(env.html(), /class="canvas"/);
   assert.equal(env.byId("save-connector").textContent, "Save");
   await env.tab("settings");

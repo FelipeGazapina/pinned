@@ -299,28 +299,11 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
 .switch input:checked + span::after { transform: translateX(12px); }
 .switch input:focus-visible + span { outline: 2px solid var(--working); outline-offset: 2px; }
 
-.flow-card { display: flex; align-items: flex-start; gap: 10px; margin: 10px 0; padding: 10px 12px;
-  border: 1px solid var(--border); border-radius: 10px; background: rgb(var(--s-ink-rgb, 255 255 255) / 0.02); }
-.flow-card:hover { border-color: rgb(var(--s-ink-rgb, 255 255 255) / 0.18); }
-.flow-card .open { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; text-align: left; }
-.flow-card[data-on="false"] .open { opacity: 0.5; }
-.flow-card .chain { display: flex; align-items: center; margin-bottom: 5px; }
-.flow-card .chain .icon { width: 22px; height: 22px; border-radius: 6px; font-size: 11px; }
-.flow-card .chain i { width: 10px; height: 2px; background: var(--s-line, #3d434d); }
-.flow-card .hint { line-height: 1.4; }
-.flow-card .switch { margin-top: 3px; }
-.flow-card { flex-wrap: wrap; }
-.flow-card .run-now, .flow-card .export-flow { flex: none; margin-top: -2px; }
-.flow-card .run-now:disabled { opacity: 0.55; cursor: default; }
-.flow-card .run-now[aria-busy="true"] { opacity: 1; cursor: progress; }
-.run-now-outcome { flex: 1 0 100%; margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.run-now[aria-busy] { opacity: 0.6; cursor: default; }
+.run-now-outcome { margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
 .run-now-outcome.started { color: var(--done); }
 .run-now-outcome.refused { color: var(--s-error, #ff6b6b); }
 .run-now-outcome .link { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
-.workflow-list-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 10px; }
-.workflow-list-actions .new-card { flex: 1 1 180px; margin: 0; }
-.new-card { width: 100%; margin: 10px 0; padding: 10px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); }
-.new-card:hover { color: var(--fg); border-color: var(--working); }
 .template { width: 100%; display: flex; gap: 10px; align-items: flex-start; margin: 10px 0; padding: 12px; text-align: left;
   border: 1px solid var(--border); border-radius: 10px; background: rgb(var(--s-ink-rgb, 255 255 255) / 0.02); }
 .template:hover { border-color: var(--working); }
@@ -354,11 +337,11 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
 .setup-chip[data-missing] { border-color: currentColor; }
 .setup-missing { padding: 0; text-align: left; }
 .setup-missing:hover { text-decoration: underline; }
-:is(.setup-chip, .setup-missing, .schedule-days .day, .editor-tabs button, .template):focus-visible { outline: 2px solid var(--working); outline-offset: 1px; }
-.editor-tabs { flex: none; display: flex; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--border); }
-.editor-tabs button { margin-bottom: -1px; padding: 8px 0; border-bottom: 2px solid transparent; color: var(--muted); }
-.editor-tabs button:hover { color: var(--fg); }
-.editor-tabs [aria-current] { border-color: var(--working); color: var(--fg); font-weight: 600; }
+:is(.setup-chip, .setup-missing, .schedule-days .day, .page-tabs button, .template):focus-visible { outline: 2px solid var(--working); outline-offset: 1px; }
+.page-tabs { flex: none; display: flex; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--border); }
+.page-tabs button { margin-bottom: -1px; padding: 8px 0; border-bottom: 2px solid transparent; color: var(--muted); }
+.page-tabs button:hover { color: var(--fg); }
+.page-tabs [aria-current] { border-color: var(--working); color: var(--fg); font-weight: 600; }
 .editor-runs { flex: 1; min-height: 0; overflow: auto; padding: 12px max(16px, (100% - 720px) / 2) 24px; }
 .canvas-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; }
 .canvas { flex: 1; min-width: 0; display: flex; overflow: auto; overscroll-behavior: contain; cursor: grab; user-select: none; -webkit-user-select: none;

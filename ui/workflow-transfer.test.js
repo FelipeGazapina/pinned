@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import * as PinnedGraph from "./graph.js";
+import * as PinnedSchedule from "./schedule-rule.js";
 import * as transfer from "./workflow-transfer.js";
 import "./workflow-transfer-load.js";
 
@@ -19,7 +20,7 @@ const {
 } = transfer;
 
 const guiTransferSrc = readFileSync(new URL("./gui-workflow-transfer.js", import.meta.url), "utf8");
-const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
+const settingsSrc = ["settings", "gui-workflow-runs", "gui-workflow-list"].map((name) => readFileSync(new URL(`./${name}.js`, import.meta.url), "utf8")).join("\n");
 const teamsBotsSrc = readFileSync(new URL("./gui-teams-bots.js", import.meta.url), "utf8");
 const teamStoreSrc = readFileSync(new URL("./gui-team-store.js", import.meta.url), "utf8");
 const teamNavSrc = readFileSync(new URL("./gui-team-nav.js", import.meta.url), "utf8");
@@ -909,6 +910,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     PinnedGraph,
+    PinnedSchedule,
     PinnedWorkflowTransfer: transfer,
     downloadWorkflowExport: (connector) => exports.push(plain(connector)),
     openWorkflowImportDialog: (opts) => {
@@ -926,7 +928,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
 
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [], checked: null });
   const emptyHtml = ctx.__connectorsHtml();
-  assert.match(emptyHtml, /＋ New workflow/);
+  assert.match(emptyHtml, /data-action="new-connector">New workflow/);
   assert.match(emptyHtml, /data-action="import-connector">Import workflow/);
 
   ctx.__actions["import-connector"]();
@@ -958,10 +960,12 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   assert.match(listHtml, /Team Release Bot/);
   assert.match(listHtml, /data-action="run-now"/);
   assert.doesNotMatch(listHtml, /Repair its trigger first/);
-  assert.match(listHtml, /data-action="export-connector"/);
   assert.match(listHtml, /data-action="import-connector"/);
+  const row = { closest: () => ({ dataset: { workflow: "c-manual-1" } }) };
+  ctx.__actions["workflow-menu"](row);
+  assert.match(ctx.__connectorsHtml(), /data-action="export-connector"/);
 
-  ctx.__actions["export-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  ctx.__actions["export-connector"](row);
   assert.equal(exports.length, 2);
   assert.equal(exports[1].id, "c-manual-1");
 

@@ -2,19 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as PinnedSchedule from "./schedule-rule.js";
 
 const main = readFileSync(new URL("./main.js", import.meta.url), "utf8");
-const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
 
 // The helper that keeps timers to the visible page, from main.js, so the refetch runs on the real beat.
 const helperStart = main.indexOf("const visibleTimers");
 const helper = main.slice(helperStart, main.indexOf("const machines = new Map();", helperStart));
-// The workflow list and its cards, from TRIGGERS to the picker: the same range workflow-list.test.js renders.
-const listSlice = settingsSrc.slice(settingsSrc.indexOf("const ISSUE_STEPS = "), settingsSrc.indexOf("\nfunction triggerChoiceHtml()"));
-// The list's redraw, from settings.js.
-const redrawSlice = settingsSrc.slice(settingsSrc.indexOf("function redraw() {"), settingsSrc.indexOf("\nfunction edit("));
-// The checked line, its refetch and the one registration that drives it, from settings.js.
-const checkedSlice = settingsSrc.slice(settingsSrc.indexOf("function checkedText() {"), settingsSrc.indexOf("\nconst trimmed = "));
+// The settings page with the workflow list and the runs it shows, as index.html loads them.
+const settingsSrc = ["settings", "gui-workflow-runs", "gui-workflow-list"].map((name) => readFileSync(new URL(`./${name}.js`, import.meta.url), "utf8")).join("\n");
 
 const minutesAgo = (n) => new Date(Date.now() - n * 60000).toISOString();
 
@@ -58,6 +54,8 @@ function world({ checked, connectors = [], linear = {}, replies = [], hidden = f
   elements.set("checked", line);
   const settingsEl = {
     dataset: {},
+    addEventListener() {},
+    querySelector: () => null,
     set innerHTML(html) {
       writes.push(html);
       const m = /<p class="hint( stale)?" id="checked">([^<]*)<\/p>/.exec(html);
@@ -76,7 +74,8 @@ function world({ checked, connectors = [], linear = {}, replies = [], hidden = f
     body: { dataset: { page: "settings" } },
     activeElement: null,
     addEventListener: (type, fn) => type === "visibilitychange" && listeners.push(fn),
-    getElementById: (id) => elements.get(id) ?? null,
+    getElementById: (id) => elements.get(id) ?? { addEventListener() {} },
+    querySelector: () => ({ addEventListener() {} }),
   };
   const fresh = () => ({ linear: null, slack: null, connectors: [], checked: { at: minutesAgo(0), error: null } });
   const ctx = {
@@ -85,7 +84,12 @@ function world({ checked, connectors = [], linear = {}, replies = [], hidden = f
     APP_LOCALE: "en-US",
     // Signed out on this Mac, so a settings call goes to `local_call`; `calls` names the call it carries.
     TAURI: {},
+    addEventListener() {},
+    icon: () => "",
+    listen() {},
+    PinnedSchedule,
     invoke: (cmd, args) => {
+      if (args?.call?.cmd === "workflow_runs") return Promise.resolve([]);
       calls.push(cmd === "local_call" ? args.call.cmd : cmd);
       const reply = replies.length ? replies.shift() : fresh();
       return typeof reply === "function" ? reply() : Promise.resolve(reply);
@@ -109,7 +113,7 @@ function world({ checked, connectors = [], linear = {}, replies = [], hidden = f
     setTimeout: (fn) => fn(),
   };
   vm.createContext(ctx);
-  vm.runInContext(`${helper}\n${listSlice}\n${redrawSlice}\n${checkedSlice}`, ctx);
+  vm.runInContext(`${helper}\n${settingsSrc}`, ctx);
   vm.runInContext(
     `settings = ${JSON.stringify({ linear, slack: null, connectors, checked })}; page = ${JSON.stringify(page)}; view = ${JSON.stringify(view)};`,
     ctx,
@@ -155,7 +159,7 @@ test("a run that waits for free memory reads as waiting, not as a failed check",
 
 test("an open settings page refetches get_settings when the window becomes visible", async () => {
   const at12 = minutesAgo(12);
-  const fresh = { linear: {}, slack: null, connectors: [], checked: { at: minutesAgo(0), error: null } };
+  const fresh = { linear: {}, slack: null, connectors: [mention()], checked: { at: minutesAgo(0), error: null } };
   const w = world({ checked: { at: at12, error: null }, linear: {}, replies: [fresh], hidden: true });
   w.ctx.paintChecked();
   assert.match(w.line.textContent, /\(12 min ago\)/);
@@ -210,8 +214,8 @@ test("a refetch does not rebuild a form being edited, and keeps the connectors i
   assert.equal(vm.runInContext("settings.connectors[0].name", w.ctx), "Nightly build checks", "the fetched connectors replace the old ones");
 });
 
-const SWITCH_ON = '<input type="checkbox" data-toggle="enabled" checked>';
-const SWITCH_OFF = '<input type="checkbox" data-toggle="enabled">';
+const SWITCH_ON = '<input type="checkbox" data-toggle="enabled" aria-label="Nightly checks is on" checked>';
+const SWITCH_OFF = '<input type="checkbox" data-toggle="enabled" aria-label="Nightly checks is on">';
 
 test("a refetch in flight when the hub pushes newer settings does not put the older list back", async () => {
   const older = { linear: {}, slack: null, connectors: [mention()], checked: { at: minutesAgo(0), error: null } };
