@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import * as PinnedGraph from "./graph.js";
+import * as PinnedSchedule from "./schedule-rule.js";
 
 const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
 const styleCss = readFileSync(new URL("./style.css", import.meta.url), "utf8");
@@ -75,6 +76,7 @@ function load({ linear = null, bots = [], linearSuggestions = null, reply = () =
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     PinnedGraph,
+    PinnedSchedule,
     projectPathOf: (tab) => tab.view.cwd,
     async openSettings() {},
     document: { body: { dataset: { page: "settings" } }, getElementById: byId, querySelector: () => element(), querySelectorAll: () => [] },
@@ -344,12 +346,12 @@ test("under an observability trigger, steps that need a thread or an issue say s
 const POSTHOG_WATCH = { kind: "observability", source: { kind: "posthog", project: "" } };
 const MANUAL_WATCH = { kind: "manual" };
 const SCHEDULE_WATCH = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" };
-const BY_HAND = "Run now and a schedule open only the first session, so this step would never post. Start the workflow from Slack, Linear, GitHub or PostHog.";
+const BY_HAND = "Run now opens only the first session, so this step would never post. Start the workflow from a schedule, Slack, Linear, GitHub or PostHog.";
 const postStep = (fields = {}) => ({ id: "post-1", name: "Post in a channel", position: [0, 0], type: "post-in-channel", channel: "engg-chat", text: "Checkout is down", ...fields });
 /** A workflow whose only trigger watches `watch` and whose graph is `step` after it. */
 const postingWorkflow = (watch, step) => ({ trigger: watch, graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch }, step], edges: [] } });
 
-test("post-in-channel says what is missing, in order, and that Run now or a schedule never reaches it", () => {
+test("post-in-channel says what is missing, in order, and that Run now never reaches it", () => {
   const none = load({});
   assert.deepEqual(plain(none.context.graphNodeIssues(postStep(), postingWorkflow(POSTHOG_WATCH, postStep()))), ["Connect Slack under Connectors."]);
 
@@ -361,11 +363,11 @@ test("post-in-channel says what is missing, in order, and that Run now or a sche
   assert.deepEqual(issues(postStep({ channel: "#" })), ["Name the channel to post in."]);
   assert.deepEqual(issues(postStep({ text: "" }), MANUAL_WATCH), ["Write the message.", BY_HAND]);
   assert.deepEqual(issues(postStep(), MANUAL_WATCH), [BY_HAND]);
-  assert.deepEqual(issues(postStep(), SCHEDULE_WATCH), [BY_HAND]);
-  assert.deepEqual(issues(postStep({ channel: "", text: "" }), SCHEDULE_WATCH), ["Name the channel to post in.", "Write the message.", BY_HAND]);
+  assert.deepEqual(issues(postStep(), SCHEDULE_WATCH), [], "a schedule posts to a channel it names");
+  assert.deepEqual(issues(postStep({ channel: "", text: "" }), SCHEDULE_WATCH), ["Name the channel to post in.", "Write the message."]);
 
   const mixed = { trigger: POSTHOG_WATCH, graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: MANUAL_WATCH }, { id: "t2", name: "Trigger 2", position: [0, 0], type: "trigger", watch: POSTHOG_WATCH }, postStep()], edges: [] } };
-  assert.deepEqual(plain(slack.context.graphNodeIssues(postStep(), mixed)), [], "one trigger that is not run now or a schedule is enough");
+  assert.deepEqual(plain(slack.context.graphNodeIssues(postStep(), mixed)), [], "one trigger that is not run now is enough");
 });
 
 test("post-in-channel's summary names its channel, shows a channel id without the #, and says what is missing", () => {
@@ -554,14 +556,10 @@ test("the PostHog card opens the project's settings and a new key's form on the 
   assert.equal(said(), "");
 });
 
-test("with PostHog as the only connector, Workflows offers a new workflow, and with none connected it names PostHog", () => {
+test("Workflows offers a new workflow with no connector at all, since a schedule needs none", () => {
   const env = load({});
-  assert.match(env.context.connectorsHtml(), /Connect Linear, Slack, GitHub or PostHog first\./);
-  assert.doesNotMatch(env.context.connectorsHtml(), /data-action="new-connector"/);
-  env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG });
-  const list = env.context.connectorsHtml();
-  assert.match(list, /data-action="new-connector">＋ New workflow/);
-  assert.doesNotMatch(list, /Connect Linear, Slack, GitHub or PostHog first/);
+  assert.match(env.context.connectorsHtml(), /data-action="new-connector">＋ New workflow/);
+  assert.doesNotMatch(env.context.connectorsHtml(), /Connect Linear/);
 });
 
 test("the detour to connect PostHog brings its card into view; a Linear detour leaves the page at the top", async () => {
@@ -1068,14 +1066,6 @@ test("stored Linear workflow with a legacy Page step saves in the editor, while 
 
 const GITHUB = { login: "octocat", name: "The Octocat" };
 
-test("with GitHub as the only connector, Workflows offers a new workflow", () => {
-  const env = load({});
-  env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
-  const list = env.context.connectorsHtml();
-  assert.match(list, /data-action="new-connector">＋ New workflow/);
-  assert.doesNotMatch(list, /Connect Linear, Slack, GitHub or PostHog first/);
-});
-
 test("the picker lists the GitHub issue workflow, and without GitHub its detour scrolls to GitHub and returns once connected", async () => {
   let github = null;
   const env = load({
@@ -1318,4 +1308,140 @@ test("multi-trigger editor supports adding a GitHub PR trigger, editing its watc
   draft.graph.nodes.push(mv);
   draft.graph.edges.push({ from: joinId, port: "out", to: mv.id });
   assert.deepEqual([...env.context.graphNodeIssues(mv, draft)], []);
+});
+
+/** Monday 2026-12-21, 10:00 in São Paulo, which is also the browser's zone. */
+const MONDAY = Date.parse("2026-12-21T13:00:00Z");
+function atMonday(env) {
+  vm.runInContext(`Date.now = () => ${MONDAY}; Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ timeZone: "America/Sao_Paulo" });`, env.context);
+  return env;
+}
+
+/** A new scheduled workflow, open in the editor on its trigger. */
+async function newSchedule(options = {}) {
+  const env = atMonday(load(options));
+  await openPicker(env);
+  await env.click("schedule");
+  const watch = () => env.state().view.draft.graph.nodes[0].watch;
+  const pick = (every) => env.fire("change", { dataset: { schedule: "every" }, value: every });
+  const type = (schedule, value, limits = {}) => env.fire("input", { dataset: { schedule }, value, ...limits });
+  const day = (n) => {
+    const button = env.html().match(new RegExp(`<button[^>]*data-day="${n}"[^>]*>`))[0];
+    return {
+      name: button.match(/aria-label="([^"]+)"/)[1],
+      pressed: button.match(/aria-pressed="([^"]+)"/)[1] === "true",
+      off: /aria-disabled="true"/.test(button),
+      click: () => env.context.__actions["toggle-day"]({ dataset: { day: String(n) }, getAttribute: (name) => button.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? null }),
+    };
+  };
+  const next = () => env.html().match(/id="schedule-next"[^>]*>([^<]*)</)[1].replaceAll("&#34;", '"');
+  return { ...env, watch, pick, type, day, next };
+}
+
+test("a schedule needs no connector, starts on weekdays at 09:00 in the browser's zone, and reaches the legacy trigger too", async () => {
+  const env = await newSchedule();
+  const want = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "America/Sao_Paulo" };
+  assert.deepEqual(plain(env.watch()), want);
+  assert.deepEqual(plain(env.state().view.draft.trigger), want);
+  assert.equal(env.next(), "Next runs: tomorrow 09:00, Wed 09:00, Thu 09:00");
+  assert.match(env.html(), /starts within a minute of its time/);
+});
+
+test("a schedule's card reads as a sentence", () => {
+  const env = atMonday(load({}));
+  Object.assign(env.context, { machineName: () => "MacBook", onlineMachines: () => [], accountOf: () => null });
+  const c = { id: "s1", name: "Standup", enabled: true, trigger: SCHEDULE_WATCH, folder: "/code/api-server", machine: "m1", model: "", worktree: true };
+  c.trigger = { ...SCHEDULE_WATCH, schedule: { kind: "cron", expr: "0 9 * * 1-5" } };
+  assert.equal(env.context.sentence(c), "Weekdays at 09:00, Claude runs in api-server on MacBook with a new worktree.");
+  assert.equal(env.context.sentence({ ...c, worktree: false }), "Weekdays at 09:00, Claude runs in api-server on MacBook.");
+});
+
+test("the seven day toggles take any combination, keep at least one day, and Weekdays picks Monday to Friday", async () => {
+  const env = await newSchedule();
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 0].map((n) => [env.day(n).name, env.day(n).pressed]), [
+    ["Monday", true], ["Tuesday", true], ["Wednesday", true], ["Thursday", true], ["Friday", true], ["Saturday", false], ["Sunday", false],
+  ]);
+  for (const n of [1, 3, 5]) await env.day(n).click();
+  await env.day(0).click();
+  assert.equal(env.watch().schedule.expr, "0 9 * * 0,2,4");
+  assert.equal(env.state().view.draft.trigger.schedule.expr, "0 9 * * 0,2,4");
+  for (const n of [0, 2]) await env.day(n).click();
+  assert.equal(env.day(4).off, true, "the last day says it cannot be turned off");
+  await env.day(4).click();
+  assert.equal(env.watch().schedule.expr, "0 9 * * 4");
+  await env.context.__actions["pick-weekdays"]();
+  assert.equal(env.watch().schedule.expr, "0 9 * * 1-5");
+});
+
+test("Repeat keeps the time from one choice to the next, and a field out of range changes nothing", async () => {
+  const env = await newSchedule();
+  env.type("time", "16:30");
+  env.pick("day");
+  assert.equal(env.watch().schedule.expr, "30 16 * * *");
+  env.pick("month");
+  env.type("day", "31", { min: "1", max: "31" });
+  assert.equal(env.watch().schedule.expr, "30 16 31 * *");
+  for (const bad of ["", "0", "32", "1.5"]) env.type("day", bad, { min: "1", max: "31" });
+  env.type("time", "");
+  assert.equal(env.watch().schedule.expr, "30 16 31 * *");
+  assert.match(env.html(), /A month without that day is skipped/);
+  env.pick("hour");
+  env.type("minute", "15", { min: "0", max: "59" });
+  assert.equal(env.watch().schedule.expr, "15 * * * *");
+});
+
+test("the cron field shows only for Custom, stays while its text could be a simpler choice, and says what is wrong", async () => {
+  const env = await newSchedule();
+  const cronField = /data-bind="graph\.nodes\.0\.watch\.schedule\.expr"/;
+  assert.doesNotMatch(env.html(), cronField);
+  env.pick("custom");
+  assert.match(env.html(), cronField);
+  assert.equal(env.watch().schedule.expr, "0 9 * * 1-5");
+
+  env.fire("input", { dataset: { bind: "graph.nodes.0.watch.schedule.expr" }, value: "61 * * * *" });
+  env.context.redraw();
+  assert.equal(env.next(), PinnedSchedule.cronProblem("61 * * * *"));
+  assert.deepEqual(plain(env.context.graphNodeIssues(env.state().view.draft.graph.nodes[0], env.state().view.draft)), [PinnedSchedule.cronProblem("61 * * * *")]);
+
+  env.fire("input", { dataset: { bind: "graph.nodes.0.watch.schedule.expr" }, value: "0 9 * * *" });
+  env.context.redraw();
+  assert.match(env.html(), cronField, "a daily rule typed by hand keeps the field");
+  assert.equal(env.next(), "Next runs: tomorrow 09:00, Wed 09:00, Thu 09:00");
+});
+
+test("a schedule in another zone says so next to its times, and an unknown zone is refused", async () => {
+  const env = await newSchedule();
+  env.fire("input", { dataset: { bind: "graph.nodes.0.watch.tz" }, value: "Asia/Tokyo" });
+  env.context.redraw();
+  assert.equal(env.next(), "Next runs: tomorrow 09:00, Wed 09:00, Thu 09:00 (Asia/Tokyo time)");
+  env.fire("input", { dataset: { bind: "graph.nodes.0.watch.tz" }, value: "Mars/Base" });
+  env.context.redraw();
+  assert.equal(env.next(), "Pick a time zone from the list.");
+});
+
+test("a scheduled session asks for its instructions, and shows no issue columns", async () => {
+  const env = await newSchedule();
+  Object.assign(env.context, { machineName: () => "this Mac", accountOf: () => null, onlineMachines: () => [] });
+  const { draft } = env.state().view;
+  draft.folder = "/code/api-server";
+  const session = draft.graph.nodes.find((n) => n.type === "session");
+  const issues = () => plain(env.context.graphNodeIssues(session, draft));
+  assert.deepEqual(issues(), ["Write what the session does on each run."]);
+  draft.instructions = "Update the changelog.";
+  assert.deepEqual(issues(), []);
+  assert.doesNotMatch(env.context.sessionFields(draft), /Issue columns|reports a bug/);
+});
+
+test("a schedule combines with other triggers by OR only", async () => {
+  const env = await newSchedule({ linear: LINEAR });
+  const node = env.state().view.draft.graph.nodes[0].id;
+  assert.doesNotMatch(env.html(), /data-action="add-trigger-and"/);
+  env.context.__actions["add-trigger-or"]({ dataset: { node } });
+  assert.match(env.html(), /data-action="pick-add-trigger" data-kind="linear-label"/);
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "linear-label" } });
+  const linear = env.state().view.draft.graph.nodes.find((n) => n.watch?.kind === "linear-label").id;
+  env.context.__actions["add-trigger-and"]({ dataset: { node: linear } });
+  assert.doesNotMatch(env.html(), /data-action="pick-add-trigger" data-kind="schedule"/, "a join cannot wait for a schedule");
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "linear-status" } });
+  assert.doesNotMatch(env.html(), /<option value="schedule"/, "nor can a trigger inside a join become one");
 });

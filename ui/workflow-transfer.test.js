@@ -926,7 +926,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
 
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [], checked: null });
   const emptyHtml = ctx.__connectorsHtml();
-  assert.match(emptyHtml, /Connect Linear, Slack, GitHub or PostHog first\./);
+  assert.match(emptyHtml, /＋ New workflow/);
   assert.match(emptyHtml, /data-action="import-connector">Import workflow/);
 
   ctx.__actions["import-connector"]();
