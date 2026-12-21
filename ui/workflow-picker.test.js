@@ -1158,7 +1158,7 @@ test("the picker lists the GitHub pull request workflow, swaps untouched default
   const env = load({});
   env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
   await openPicker(env);
-  assert.match(env.option("github-pr").text, /A GitHub pull request event/);
+  assert.match(env.option("github-pr").text, /Pull request › Opened or ready/);
   assert.equal(env.option("github-pr").action, "pick-trigger");
   await env.click("github-pr");
 
@@ -1444,4 +1444,96 @@ test("a schedule combines with other triggers by OR only", async () => {
   assert.doesNotMatch(env.html(), /data-action="pick-add-trigger" data-kind="schedule"/, "a join cannot wait for a schedule");
   env.context.__actions["pick-add-trigger"]({ dataset: { kind: "linear-status" } });
   assert.doesNotMatch(env.html(), /<option value="schedule"/, "nor can a trigger inside a join become one");
+});
+
+/** The new-workflow page's rows as [action, title], in page order, as the last search left them. */
+const rowsOf = (env, id = "trigger-results") =>
+  [...(env.byId(id).innerHTML || env.html()).matchAll(/<button class="template" data-action="([^"]+)"[^>]*>[\s\S]*?<b>([^<]*)<\/b>/g)].map((m) => [m[1], m[2]]);
+const search = (env, value) => {
+  env.fire("input", { id: "trigger-search", value, dataset: {} });
+  return rowsOf(env).map(([, title]) => title);
+};
+
+test("the new-workflow page groups triggers under their providers, with each pull request event on its own row", async () => {
+  const env = load({ linear: LINEAR });
+  await openPicker(env);
+  assert.deepEqual([...env.html().matchAll(/<h3>([^<]+)<\/h3>/g)].map((m) => m[1]), ["Suggestions", "Schedule", "GitHub", "Linear", "Slack", "PostHog", "Workflow"]);
+  const kinds = new Set([...env.html().matchAll(/data-kind="([^"]+)"/g)].map((m) => m[1]));
+  const all = vm.runInContext("Object.keys(TRIGGERS)", env.context);
+  assert.deepEqual([...kinds].sort(), [...all].sort(), "no trigger is left out of the groups");
+  assert.deepEqual(rowsOf(env).filter(([, title]) => title.startsWith("Pull request")), [
+    "Opened or ready", "CI checks pass", "CI checks fail", "Changes requested", "Approved", "Merged",
+  ].map((event) => ["connect-for-trigger", `Pull request › ${event}`]));
+});
+
+test("search takes words in any order over the provider, the event and its detail, and redraws only the results", async () => {
+  const env = load({ linear: LINEAR });
+  await openPicker(env);
+  const page = env.html();
+  assert.deepEqual(search(env, "fail github"), ["Pull request › CI checks fail"]);
+  assert.deepEqual(search(env, "APPROVED pr"), ["Pull request › Approved"]);
+  assert.deepEqual(search(env, "status linear"), ["A Linear issue changes status"]);
+  assert.deepEqual(search(env, "cron"), ["On a schedule"]);
+  assert.deepEqual(search(env, "docs"), ["Keep the docs current"]);
+  assert.equal(env.html(), page, "the page around the results, with the search field, is not drawn again");
+  assert.deepEqual(search(env, "<b>nothing"), []);
+  assert.match(env.byId("trigger-results").innerHTML, /No trigger matches “&#60;b&#62;nothing”/);
+  assert.ok(search(env, " ").length > 10, "an empty search lists everything");
+});
+
+test("a settings push while searching keeps the words and the caret", async () => {
+  const env = load({ linear: LINEAR });
+  await openPicker(env);
+  search(env, "linear label");
+  const field = env.byId("trigger-search");
+  const caret = [];
+  Object.assign(field, { selectionStart: 6, focus: () => caret.push("focus"), setSelectionRange: (...at) => caret.push(at) });
+  env.context.document.activeElement = field;
+  env.context.settingsOpen = () => true;
+  env.context.showPage("connectors");
+  await flush();
+  assert.match(env.html(), /id="trigger-search"[^>]*value="linear label"/);
+  assert.doesNotMatch(env.html(), /A Linear issue changes status/);
+  assert.deepEqual(plain(caret.slice(0, 2)), ["focus", [6, 6]]);
+});
+
+test("picking a pull request event opens a workflow on that event, also after the detour to connect GitHub", async () => {
+  const connected = load({});
+  connected.context.__setSettings({ ...connected.context.__settings(), github: GITHUB });
+  await openPicker(connected);
+  await connected.context.__actions["pick-trigger"]({ dataset: { kind: "github-pr", on: "checks-failed" } });
+  assert.equal(connected.state().view.draft.graph.nodes[0].watch.on, "checks-failed");
+  assert.equal(connected.state().view.draft.name, "Fix failing GitHub CI");
+  assert.match(connected.state().view.draft.instructions, /^CI checks failed on the GitHub pull request below/);
+
+  let github = null;
+  const env = load({ reply: ({ cmd }) => (cmd === "get_settings" ? { ...env.context.__settings(), connectors: [], github } : (github = GITHUB)) });
+  await openPicker(env);
+  await env.context.__actions["connect-for-trigger"]({ dataset: { kind: "github-pr", on: "merged" } });
+  env.byId("github-token").value = "ghp_x";
+  await env.context.__actions["connect-github"]();
+  assert.equal(env.state().view.name, "edit");
+  assert.equal(env.state().view.draft.trigger.on, "merged");
+});
+
+test("a suggestion opens a filled-in, unsaved schedule that misses only its folder", async () => {
+  const want = {
+    "fix-ci": ["Fix CI failures", "0 8 * * *", "Every day at 08:00"],
+    "triage-issues": ["Triage new issues", "0 9 * * 1-5", "Weekdays at 09:00"],
+    "docs-current": ["Keep the docs current", "0 9 * * 3", "Every Wednesday at 09:00"],
+    "release-notes": ["Weekly release notes", "0 16 * * 5", "Every Friday at 16:00"],
+  };
+  for (const [id, [name, expr, when]] of Object.entries(want)) {
+    const env = atMonday(load({}));
+    await openPicker(env);
+    const card = env.html().match(new RegExp(`<button class="template" data-action="use-template" data-template="${id}">[\\s\\S]*?</button>`))[0];
+    assert.ok(card.includes(`<b>${name}</b>`) && card.includes(when), card);
+    await env.context.__actions["use-template"]({ dataset: { template: id } });
+    const { draft } = env.state().view;
+    assert.deepEqual([draft.id, draft.name, draft.enabled, draft.worktree], ["", name, true, true]);
+    assert.deepEqual(plain(draft.graph.nodes[0].watch), { kind: "schedule", schedule: { kind: "cron", expr }, tz: "America/Sao_Paulo" });
+    assert.match(draft.instructions, /without waiting for me\.\n\n1\. /);
+    assert.deepEqual(plain(draft.graph.nodes.flatMap((n) => env.context.graphNodeIssues(n, draft))), ["Choose the folder or the repository the session opens in."]);
+    assert.equal(env.state().view.open, draft.graph.nodes[1].id, "the step that misses the folder is open");
+  }
 });

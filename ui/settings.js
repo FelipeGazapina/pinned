@@ -893,7 +893,7 @@ const NEEDS = {
   posthog: { name: "PostHog", connected: () => posthogProjects().length > 0 },
 };
 const triggerReady = (kind) => NEEDS[TRIGGERS[kind]?.needs]?.connected() ?? true;
-/** The workflow a missing connector sent the user away from, as `{ kind }`, until they connect it,
+/** The workflow a missing connector sent the user away from, as `{ kind, on }`, until they connect it,
  * go back or dismiss the note. The draft itself stays in `view`. */
 let pendingWorkflow = null;
 
@@ -922,7 +922,7 @@ const connectForHtml = (kind) =>
  * the picked kind once its connector is connected (the picker again while it is not). Settings are
  * read again first, since the connector may have been connected in another window. */
 async function resumeWorkflow() {
-  const kind = pendingWorkflow?.kind;
+  const { kind, on } = pendingWorkflow ?? {};
   pendingWorkflow = null;
   try {
     await pullSettings();
@@ -931,7 +931,7 @@ async function resumeWorkflow() {
   }
   if (view.name !== "edit") view = { name: "pick" };
   showPage("connectors");
-  if (view.name === "pick" && kind && triggerReady(kind)) actions["pick-trigger"]({ dataset: { kind } });
+  if (view.name === "pick" && kind && triggerReady(kind)) actions["pick-trigger"]({ dataset: { kind, on } });
 }
 
 /** The channels the editor suggests belong to one bot: the one the workflow picks, the default when it picks none. */
@@ -1762,6 +1762,78 @@ function workflowNotice() {
   return offlineNotice();
 }
 
+/** Ready-made scheduled workflows. The folder is all that is left to choose. */
+const WORKFLOW_TEMPLATES = [
+  {
+    id: "fix-ci",
+    name: "Fix CI failures",
+    pitch: "Finds yesterday's most common CI failure and opens a pull request with the fix.",
+    cron: "0 8 * * *",
+    instructions: `Fix the CI failure that hit this repository most yesterday, end to end, without waiting for me.
+
+1. List yesterday's failed runs with gh run list --status failure --created <yesterday's date>, and read their logs with gh run view --log-failed. If nothing failed, say so and stop.
+2. Group the failures by cause and pick the one behind the most runs. If an open pull request already fixes it, say so and stop.
+3. Reproduce it, fix the root cause and run the project's existing tests and checks. Never skip, delete or loosen a test to make it pass.
+4. Commit, push and open a pull request with gh pr create. Say which runs failed, what caused it and how the fix works.`,
+  },
+  {
+    id: "triage-issues",
+    name: "Triage new issues",
+    pitch: "Reads each new GitHub issue, labels it and comments with what it found.",
+    cron: "0 9 * * 1-5",
+    instructions: `Triage this repository's new GitHub issues, without waiting for me.
+
+1. List the open issues that have no label and no triage comment yet with gh issue list. If there are none, say so and stop.
+2. Read each one and the code it touches. Decide whether it is a bug, a request or a question, how urgent it is, and whether another issue already covers it.
+3. Add the labels that fit, only ones the repository already has. Then leave one short comment with what you found: a bug's cause and where it lives, the detail that is missing, or a link to the duplicate.
+
+Never close an issue, and never edit, commit or push code.`,
+  },
+  {
+    id: "docs-current",
+    name: "Keep the docs current",
+    pitch: "Checks the docs against the week's merged changes and opens a pull request with the corrections.",
+    cron: "0 9 * * 3",
+    instructions: `Bring this repository's documentation up to date with its code, end to end, without waiting for me.
+
+1. List what merged in the last 7 days with gh pr list --state merged and git log. If an earlier documentation pull request of yours is still open, continue on its branch.
+2. Check the README, the docs and their examples against those changes: commands, options, defaults, paths and names. If everything still matches, say so and stop.
+3. Correct only what is wrong or missing, in each file's own voice and structure, and run the commands and examples you touch.
+4. Commit, push and open a pull request with gh pr create. List each correction with the change behind it.`,
+  },
+  {
+    id: "release-notes",
+    name: "Weekly release notes",
+    pitch: "Turns the week's merged pull requests into release notes, in a pull request.",
+    cron: "0 16 * * 5",
+    instructions: `Write this week's release notes for this repository, end to end, without waiting for me.
+
+1. List the pull requests merged in the last 7 days with gh pr list --state merged, and read each one whose title does not explain it. If nothing merged, say so and stop.
+2. Write for the people who use the product: what is new, what changed and what was fixed, one line each with its pull request number. Leave out internal work that changes nothing for them.
+3. Add the notes to the changelog file the repository already has, in its format, or to a new CHANGELOG.md.
+4. Commit, push and open a pull request with gh pr create, with the notes in its description. If this week's pull request is already open, update it instead.`,
+  },
+];
+
+/** Whether every word of `query` starts a word of `text`, in any order. */
+const matchesWords = (text, query) => {
+  const words = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return words(query).every((typed) => words(text).some((word) => word.startsWith(typed)));
+};
+
+/** The templates `query` finds, all of them without one, as cards that open a filled-in draft. */
+function templateListHtml(query = "") {
+  const cards = WORKFLOW_TEMPLATES.map((template) => ({ ...template, when: scheduleApi().describeCron(template.cron) }))
+    .filter(({ name, pitch, when }) => matchesWords(`Suggestions ${name} ${pitch} ${when} schedule`, query))
+    .map(
+      ({ id, name, pitch, when }) => `<button class="template" data-action="use-template" data-template="${id}">
+        ${iconHtml(STEPS["schedule-trigger"])}
+        <span><b>${esc(name)}</b><span class="hint">${esc(pitch)}</span><span class="hint">${esc(when)}</span></span>
+      </button>`,
+    );
+  return cards.length ? `<div class="template-list">${cards.join("")}</div>` : "";
+}
+
 function connectorsHtml() {
   if (view.name === "edit") return workflowEditorHtml();
   if (view.name === "pick") return triggerChoiceHtml();
@@ -1903,15 +1975,48 @@ function sentence(c) {
 function triggerChoiceHtml() {
   return `<div class="editor-bar"><button class="secondary" data-action="close-editor" title="Back to workflows">←</button><h2>New workflow</h2></div>
     <p class="hint">Pick what starts the agent. You set up the rest of the flow next.</p>
-    ${Object.entries(TRIGGERS)
-      .map(([kind, { text, pitch, needs, step }]) => {
-        const connected = triggerReady(kind);
-        return `<button class="template" data-action="${connected ? "pick-trigger" : "connect-for-trigger"}" data-kind="${kind}">
-        ${iconHtml(STEPS[step])}
-        <span><b>${text}</b><span class="hint">${connected ? pitch : `Connect ${NEEDS[needs].name} under Connectors first.`}</span></span>
-      </button>`;
-      })
-      .join("")}`;
+    <input type="search" id="trigger-search" aria-label="Search triggers" aria-controls="trigger-results" placeholder="Search triggers, such as “schedule” or “CI fail”" value="${esc(view.query ?? "")}" autocomplete="off" spellcheck="false">
+    <div id="trigger-results">${triggerResultsHtml(view.query)}</div>`;
+}
+
+/** What the new-workflow page groups under each provider. */
+const TRIGGER_GROUPS = {
+  Schedule: ["schedule"],
+  GitHub: ["github-issue", "github-pr"],
+  Linear: ["linear-label", "linear-status", "linear-assigned"],
+  Slack: ["slack-mention", "slack-message"],
+  PostHog: ["observability"],
+  Workflow: ["called", "manual"],
+};
+
+/** A kind's rows: one, or one per event for GitHub pull requests. `detail` is found by search and not shown. */
+const triggerRows = (kind) =>
+  kind === "github-pr"
+    ? Object.entries(GITHUB_PR_EVENTS).map(([on, { event, name, label, short }]) => ({ kind, on, title: `Pull request › ${event}`, pitch: name, detail: `${label} ${short}` }))
+    : [{ kind, title: TRIGGERS[kind].text, pitch: TRIGGERS[kind].pitch, detail: `${STEPS[TRIGGERS[kind].step].title} ${TRIGGERS[kind].terms ?? ""}` }];
+
+function triggerRowHtml({ kind, on, title, pitch }) {
+  const { needs, step } = TRIGGERS[kind];
+  const connected = triggerReady(kind);
+  return `<button class="template" data-action="${connected ? "pick-trigger" : "connect-for-trigger"}" data-kind="${kind}"${on ? ` data-on="${on}"` : ""}>
+      ${iconHtml(STEPS[step])}
+      <span><b>${esc(title)}</b><span class="hint">${esc(connected ? pitch : `Connect ${NEEDS[needs].name} under Connectors first.`)}</span></span>
+    </button>`;
+}
+
+function triggerResultsHtml(query = "") {
+  const section = (title, body) => (body ? `<section class="trigger-group"><h3>${title}</h3>${body}</section>` : "");
+  const groups = Object.entries(TRIGGER_GROUPS).map(([provider, kinds]) =>
+    section(
+      provider,
+      kinds
+        .flatMap(triggerRows)
+        .filter((row) => matchesWords(`${provider} ${row.title} ${row.pitch} ${row.detail}`, query))
+        .map(triggerRowHtml)
+        .join(""),
+    ),
+  );
+  return section("Suggestions", templateListHtml(query)) + groups.join("") || `<p class="hint" role="status">No trigger matches “${esc(query.trim())}”.</p>`;
 }
 
 function workflowEditorHtml() {
@@ -2763,8 +2868,15 @@ function refresh() {
 }
 
 function redraw() {
+  // The hub's settings push redraws the new-workflow page, which must not interrupt a search.
+  const typing = document.activeElement?.id === "trigger-search" ? document.activeElement.selectionStart : null;
   settingsPage.dataset.view = view.name;
   settingsPage.innerHTML = readOnlyWithoutHub("Workflows", connectorsHtml());
+  if (typing !== null) {
+    const search = document.getElementById("trigger-search");
+    search?.focus();
+    search?.setSelectionRange(typing, typing);
+  }
   if (view.name === "edit" && settingsPage.querySelector(".canvas")) refresh();
 }
 
@@ -2777,16 +2889,25 @@ function edit(index, draft = clone(settings.connectors[index]), open = null) {
   loadFolders(draft);
 }
 
-/** A fresh connector of `kind`, filled with the defaults that make it work once a folder is chosen. */
-function blank(kind) {
+/** Opens the editor on an unsaved draft, on its trigger or on the first step that misses something. */
+function openDraft(draft, onTrigger = false) {
+  if (graphApi()) draft.graph = graphApi().startingGraph(draft);
+  edit(-1, draft);
+  const { nodes } = draft.graph;
+  const missing = onTrigger ? null : nodes.find((n) => graphNodeIssues(n, draft).length);
+  showStep((missing ?? nodes[0]).id, true);
+}
+
+/** A fresh connector of `kind`, filled with the defaults that make it work once a folder is chosen.
+ * `was` holds what the trigger starts with. */
+function blank(kind, was) {
   const machine = active ? hubIdOf(active.machine) : "";
-  const { name, trigger, defaults } = TRIGGERS[kind];
+  const { trigger, defaults } = TRIGGERS[kind];
   const c = {
     id: "",
     account: "",
     enabled: true,
-    name,
-    trigger: trigger(),
+    trigger: trigger(was),
     folder: active?.view.cwd ?? "",
     machine,
     repo: "",
@@ -2801,7 +2922,7 @@ function blank(kind) {
     columns: { picked: "", coding: "", review: "" },
     ...clone(defaults ?? {}),
   };
-  return fitModels({ ...c, instructions: defaultText(c) });
+  return fitModels({ ...c, name: defaultName(c), instructions: defaultText(c) });
 }
 
 function commandPreview(c) {
@@ -3395,7 +3516,7 @@ const actions = {
     });
   },
   "connect-for-trigger"(button) {
-    pendingWorkflow = { kind: button.dataset.kind };
+    pendingWorkflow = { kind: button.dataset.kind, on: button.dataset.on };
     showPage("integrations");
     const needs = TRIGGERS[pendingWorkflow.kind].needs;
     // Cards lower on Connectors sit below the fold, under the note that sent the user here.
@@ -3408,10 +3529,11 @@ const actions = {
     showPage("integrations");
   },
   "pick-trigger"(button) {
-    const draft = blank(button.dataset.kind);
-    if (graphApi()) draft.graph = graphApi().startingGraph(draft);
-    edit(-1, draft);
-    showStep(draft.graph.nodes[0]?.id, true);
+    openDraft(blank(button.dataset.kind, { on: button.dataset.on }), true);
+  },
+  "use-template"(button) {
+    const { name, cron, instructions } = WORKFLOW_TEMPLATES.find((template) => template.id === button.dataset.template);
+    openDraft({ ...blank("schedule", { schedule: { expr: cron } }), name, instructions });
   },
   async "run-now"(button) {
     const c = settings.connectors[Number(button.closest(".flow-card").dataset.index)];
@@ -3850,6 +3972,11 @@ settingsPage.addEventListener("change", (e) => {
 });
 
 settingsPage.addEventListener("input", (e) => {
+  if (e.target.id === "trigger-search") {
+    view.query = e.target.value;
+    document.getElementById("trigger-results").innerHTML = triggerResultsHtml(view.query);
+    return;
+  }
   const path = e.target.dataset.bind;
   if (e.target.dataset.schedule && e.target.dataset.schedule !== "every") {
     const patch = schedulePatch(e.target);

@@ -325,6 +325,10 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
   border: 1px solid var(--border); border-radius: 10px; background: rgb(var(--s-ink-rgb, 255 255 255) / 0.02); }
 .template:hover { border-color: var(--working); }
 .template .hint { display: block; margin-top: 3px; line-height: 1.4; }
+.template-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+.template-list .template { margin: 0; }
+.trigger-group h3 { margin: 20px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.trigger-group > .template { margin: 6px 0; }
 
 .editor-bar { position: sticky; top: -14px; z-index: 2; display: flex; align-items: center; gap: 8px;
   margin: -14px -18px 10px; padding: 10px 18px; background: var(--s-bg, rgb(15 17 21)); border-bottom: 1px solid var(--border); }
