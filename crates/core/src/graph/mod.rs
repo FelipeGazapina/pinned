@@ -532,7 +532,7 @@ impl NodeKind {
         self.thread_step_kind().is_some()
     }
 
-    /// Whether the step acts on the run's Slack thread or Linear issue, which an observability run has neither of.
+    /// Whether the step acts on the run's Slack thread or Linear issue, which an observability or scheduled run has neither of.
     fn needs_thread_or_issue(&self) -> bool {
         self.needs_thread() || matches!(self, NodeKind::MoveColumn { .. } | NodeKind::StagePicked)
     }
@@ -693,6 +693,7 @@ impl Graph {
             Watch::GithubIssue { .. } => "a GitHub issue trigger",
             Watch::GithubPr { .. } => "a GitHub pull request trigger",
             Watch::Observability { .. } => "an observability trigger",
+            Watch::Schedule { .. } => "a schedule trigger",
             _ => "a GitHub or observability trigger",
         }
     }
@@ -702,8 +703,8 @@ impl Graph {
         for node in &self.nodes {
             match &node.kind {
                 NodeKind::Trigger { watch } => {
-                    // Manual and Schedule stay exempt so legacy migrated graphs and manual runs keep validating.
-                    if matches!(watch, Watch::Manual | Watch::Schedule { .. }) {
+                    // Manual stays exempt: a Run now passes these steps by.
+                    if matches!(watch, Watch::Manual) {
                         continue;
                     }
                     roots.push((&node.id, watch.provides_thread(), watch.provides_issue(), Self::subjectless_source(watch)));
@@ -1035,29 +1036,33 @@ mod tests {
     }
 
     #[test]
-    fn an_observability_trigger_refuses_steps_that_need_a_thread_or_an_issue() {
+    fn a_trigger_with_no_thread_and_no_issue_refuses_steps_that_need_one() {
         let none = BTreeSet::new();
-        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } });
-        let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
-        let ok = Graph { nodes: vec![trigger.clone(), talk], edges: vec![edge("trigger", "out", "talk")] };
-        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
-        let steps = [
-            ("Reply", NodeKind::Reply { text: String::new() }),
-            ("Page", NodeKind::Page { group: "@oncall".into() }),
-            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
-            ("Take", NodeKind::TakeIssue { issue: String::new() }),
-            ("Move", NodeKind::MoveColumn { column: "Done".into() }),
-            ("Picked", NodeKind::StagePicked),
-        ];
-        for (name, kind) in steps {
-            let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind.clone())], edges: vec![edge("trigger", "out", "step")] };
-            assert_eq!(
-                graph.validate(&|_| false, &none),
-                Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it"))
-            );
-            let manual = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
-            let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
-            assert_eq!(elsewhere.validate(&|_| false, &none), Ok(()), "{name} is fine under another trigger");
+        let observability = Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } };
+        let schedule = Watch::Schedule { schedule: crate::schedule::Schedule::Cron { expr: "0 9 * * *".into() }, tz: "UTC".into() };
+        for (watch, source) in [(observability, "an observability trigger"), (schedule, "a schedule trigger")] {
+            let trigger = node("trigger", "Start", NodeKind::Trigger { watch });
+            let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
+            let ok = Graph { nodes: vec![trigger.clone(), talk], edges: vec![edge("trigger", "out", "talk")] };
+            assert_eq!(ok.validate(&|_| false, &none), Ok(()));
+            let steps = [
+                ("Reply", NodeKind::Reply { text: String::new() }),
+                ("Page", NodeKind::Page { group: "@oncall".into() }),
+                ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
+                ("Take", NodeKind::TakeIssue { issue: String::new() }),
+                ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+                ("Picked", NodeKind::StagePicked),
+            ];
+            for (name, kind) in steps {
+                let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind.clone())], edges: vec![edge("trigger", "out", "step")] };
+                assert_eq!(
+                    graph.validate(&|_| false, &none),
+                    Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which {source} does not give it"))
+                );
+                let manual = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
+                let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
+                assert_eq!(elsewhere.validate(&|_| false, &none), Ok(()), "{name} is fine under another trigger");
+            }
         }
     }
 

@@ -8,8 +8,8 @@ const NOT_SEEN: &str = "the bot sees no such channel. Check the name, and invite
 const EMPTY: &str = "\"Tell the team\" posted nothing: its text came out empty. A variable is empty until the session sets it with pinned run set";
 
 #[derive(Default)]
-struct Heard {
-    calls: usize,
+pub(super) struct Heard {
+    pub(super) calls: usize,
     /// Each `chat.postMessage` Slack took, as its bearer token and its whole body.
     posts: Vec<(String, Value)>,
     /// A method and the error it answers.
@@ -17,14 +17,14 @@ struct Heard {
 }
 
 /// A stand-in for Slack whose bots are in #engg-chat and #support, and see #ops from outside.
-struct FakeSlack {
-    heard: Arc<Mutex<Heard>>,
+pub(super) struct FakeSlack {
+    pub(super) heard: Arc<Mutex<Heard>>,
     _restore: RestoreSlack,
     _api: std::sync::MutexGuard<'static, ()>,
 }
 
 impl FakeSlack {
-    fn serve() -> Self {
+    pub(super) fn serve() -> Self {
         let _api = slack::lock_api();
         install_rustls();
         let heard = Arc::new(Mutex::new(Heard::default()));
@@ -60,7 +60,7 @@ impl FakeSlack {
         FakeSlack { heard, _restore: RestoreSlack, _api }
     }
 
-    fn posts(&self) -> Vec<(String, Value)> {
+    pub(super) fn posts(&self) -> Vec<(String, Value)> {
         self.heard.lock().unwrap().posts.clone()
     }
 
@@ -74,7 +74,7 @@ impl FakeSlack {
 }
 
 /// Connectors with two Slack bots: UA, the default, and UB.
-fn two_bots(name: &str, workflows: Vec<Connector>) -> (Connectors, PathBuf) {
+pub(super) fn two_bots(name: &str, workflows: Vec<Connector>) -> (Connectors, PathBuf) {
     let (connectors, dir) = stored(name, workflows);
     let bot = |id: &str| slack::Bot { id: id.into(), team_id: "T1".into(), team: "Acme".into(), user_id: id.into(), name: "pinned".into(), app_id: String::new(), key_hint: String::new() };
     for (id, token) in [("UA", "xoxb-test-A"), ("UB", "xoxb-test-B")] {
@@ -89,14 +89,14 @@ fn two_bots(name: &str, workflows: Vec<Connector>) -> (Connectors, PathBuf) {
     (connectors, dir)
 }
 
-fn chain(watch: Watch, steps: Vec<Node>) -> Graph {
+pub(super) fn chain(watch: Watch, steps: Vec<Node>) -> Graph {
     let mut nodes = vec![node("t", "Trigger", NodeKind::Trigger { watch })];
     nodes.extend(steps);
     let edges = nodes.windows(2).map(|pair| edge(&pair[0].id.0, "out", &pair[1].id.0)).collect();
     Graph { nodes, edges }
 }
 
-fn post(channel: &str, text: &str) -> Node {
+pub(super) fn post(channel: &str, text: &str) -> Node {
     node("post", "Tell the team", NodeKind::PostInChannel { channel: channel.into(), text: text.into() })
 }
 
@@ -516,7 +516,7 @@ fn a_save_asks_slack_only_for_a_workflow_that_is_on_and_posts_with_its_own_bot()
 }
 
 const HELD: &str = "Slack bot @pinned is used by: Resolve. Move or delete those workflows first.";
-const NEVER: &str = "\"Tell the team\" would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
+const NEVER: &str = "\"Tell the team\" would never post: Run now opens only this workflow's first session. Start it from Slack, Linear, GitHub, PostHog or a schedule";
 
 fn connect_posthog(connectors: &Connectors) {
     connectors.storage.write_key(&posthog_key("12345"), "phx_test").unwrap();
@@ -550,23 +550,14 @@ fn a_workflow_that_posts_holds_its_bot_while_it_is_there_and_a_called_one_holds_
 }
 
 #[test]
-fn a_post_that_only_run_now_or_a_schedule_starts_is_refused_on_and_saves_off() {
+fn a_post_that_only_run_now_starts_is_refused_on_and_saves_off() {
     let (connectors, dir) = two_bots("post-by-hand", vec![]);
-    let off = |c: &Connector| Connector { enabled: false, ..c.clone() };
-    let cron = || schedule::Schedule::Cron { expr: "0 9 * * *".into() };
-    let by_hand = [
-        Connector { trigger: Trigger::Manual, graph: Some(chain(Watch::Manual, vec![post("engg-chat", "hi")])), ..linear_connector() },
-        Connector {
-            trigger: Trigger::Schedule { schedule: cron(), tz: "UTC".into() },
-            graph: Some(chain(Watch::Schedule { schedule: cron(), tz: "UTC".into() }, vec![post("engg-chat", "hi")])),
-            ..linear_connector()
-        },
-    ];
-    for workflow in &by_hand {
-        assert_eq!(connectors.save_connector(workflow.clone()).err().as_deref(), Some(NEVER));
-        assert!(connectors.save_connector(off(workflow)).is_ok(), "a draft saves");
-    }
+    let by_hand = Connector { trigger: Trigger::Manual, graph: Some(chain(Watch::Manual, vec![post("engg-chat", "hi")])), ..linear_connector() };
+    assert_eq!(connectors.save_connector(by_hand.clone()).err().as_deref(), Some(NEVER));
+    assert!(connectors.save_connector(Connector { enabled: false, ..by_hand }).is_ok(), "a draft saves");
     assert!(connectors.save_connector(on_label(vec![post("engg-chat", "hi")])).is_ok(), "a Linear label starts it");
+    let nine = Watch::Schedule { schedule: schedule::Schedule::Cron { expr: "0 9 * * *".into() }, tz: "UTC".into() };
+    assert!(connectors.save_connector(Connector { graph: Some(chain(nine, vec![post("engg-chat", "hi")])), ..linear_connector() }).is_ok(), "a schedule starts it");
     connect_posthog(&connectors);
     assert!(connectors.save_connector(on_error(vec![post("engg-chat", "hi")])).is_ok(), "a PostHog error starts it");
     let _ = std::fs::remove_dir_all(dir);

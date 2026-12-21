@@ -137,7 +137,7 @@ fn serve_multi(fake: Arc<Mutex<MultiFake>>) -> String {
     format!("http://{addr}/")
 }
 
-struct RestoreApis;
+pub(super) struct RestoreApis;
 impl Drop for RestoreApis {
     fn drop(&mut self) {
         linear::set_api(None);
@@ -1038,17 +1038,17 @@ fn run_check_answering(connectors: &Connectors, fail_with: Option<&str>) -> (Vec
 }
 
 #[derive(Clone, Default)]
-struct FaultyStorage {
-    inner: MemStorage,
+pub(super) struct FaultyStorage {
+    pub(super) inner: MemStorage,
     runs: Arc<Mutex<Option<Vec<u8>>>>,
-    fires: Arc<Mutex<BTreeMap<(String, String), String>>>,
-    fail_save: Arc<AtomicBool>,
-    fail_claim: Arc<AtomicBool>,
+    pub(super) fires: Arc<Mutex<BTreeMap<(String, String), String>>>,
+    pub(super) fail_save: Arc<AtomicBool>,
+    pub(super) fail_claim: Arc<AtomicBool>,
     fail_join: Arc<AtomicBool>,
     fail_claim_on_complete: Arc<AtomicBool>,
     timeout_after_join_commit: Arc<AtomicBool>,
     fail_clear_joins: Arc<AtomicBool>,
-    released: Arc<Mutex<Vec<String>>>,
+    pub(super) released: Arc<Mutex<Vec<String>>>,
 }
 
 impl Storage for FaultyStorage {
