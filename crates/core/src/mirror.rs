@@ -650,7 +650,7 @@ mod tests {
         }
     }
 
-    const PATHS: &[&str] = &["claude/s1.jsonl", "claude/s2.jsonl", "claude/memory/a.md", "claude/memory/b.md", "skills/tidy/SKILL.md", sync::HISTORY];
+    const PATHS: &[&str] = &["claude/memory/a.md", "claude/memory/b.md", "claude/memory/c.md", "claude/memory/d.md", "skills/tidy/SKILL.md", sync::HISTORY];
 
     /// xorshift64*, so a run's events repeat exactly.
     struct Draw(u64);

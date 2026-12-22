@@ -3068,8 +3068,9 @@ impl Machine {
             self.close_tab(&id);
             return Err(e);
         }
-        // `claude --resume` exits 1 and prints this when the conversation is gone. The hub then
-        // opens a new session seeded with the run's history. A live resume stays up, so the wait ends.
+        // `claude --resume` exits 1 and prints this when the conversation is not on this machine. The
+        // hub asks the next one, and when none has it opens a new session seeded with the run's
+        // history. A live resume stays up, so the wait ends.
         if run.args.windows(2).any(|w| w[0] == "--resume") && self.tab(&id, |t| t.account.provider != Provider::Antigravity)? {
             if let Err(e) = self.resume_missing(&id) {
                 self.close_tab(&id);

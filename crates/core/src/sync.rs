@@ -1,5 +1,6 @@
-//! A project's Claude memory and sessions, its skills git doesn't carry, and pinned's history of
-//! its turns, kept the same on every machine of the account through the hub.
+//! A project's Claude memory, its skills git doesn't carry, and pinned's history of its turns, kept
+//! the same on every machine of the account through the hub. A conversation's transcript stays on
+//! the machine that runs it, which other devices read it from (`Call::Thread`).
 //!
 //! A project is named by its git origin, since each machine keeps it in a folder of its own. Every
 //! machine compares its files with the hub's and with what both held at its last sync, so a file
@@ -18,10 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A session untouched this long is never sent the first time; one already shared keeps syncing.
-const SESSION_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Files bigger than this, compressed, stay on their machine.
 pub const FILE_LIMIT: u64 = 32 << 20;
 /// Compressed bytes sent or fetched in one call.
@@ -331,6 +330,9 @@ fn sync_checkout(hub: &impl Hub, state: &mut State, checkout: &Checkout, now: Sy
     let agreed_key = format!("{key} {}", checkout.path.display());
     let mut agreed = state.agreed.get(&agreed_key).cloned().unwrap_or_default();
     agreed.retain(|path, _| path.strip_prefix("skills/").is_none_or(syncable_project_skill));
+    // Older apps shared transcripts too. Kept here, their baseline would let an app put back to such
+    // a version take another machine's deletion of one for a change to apply.
+    agreed.retain(|path, _| !path.starts_with("claude/") || path.starts_with("claude/memory/"));
     if let Some(home) = &checkout.claude_home {
         let before = state.claude_homes.insert(agreed_key.clone(), home.clone());
         state.dirty |= before.as_ref() != Some(home);
@@ -342,7 +344,7 @@ fn sync_checkout(hub: &impl Hub, state: &mut State, checkout: &Checkout, now: Sy
             state.flush()?;
         }
     }
-    let synced = exchange(hub, state, key, &agreed_key, &mut agreed, &local, &|path| roots.local(path), now, true, shrinking)?;
+    let synced = exchange(hub, state, key, &agreed_key, &mut agreed, &local, &|path| roots.local(path), now, shrinking)?;
     state.keep_agreed(agreed_key, agreed);
     Ok(synced)
 }
@@ -356,7 +358,6 @@ fn exchange(
     local: &BTreeMap<String, (String, u64)>,
     resolve: &dyn Fn(&str) -> Option<PathBuf>,
     now: SystemTime,
-    sessions: bool,
     shrinking: bool,
 ) -> Result<Synced, String> {
     let remote: BTreeMap<String, Entry> = hub.list(key)?.into_iter().map(|e| (e.path.clone(), e)).collect();
@@ -401,11 +402,8 @@ fn exchange(
         } else if mine == before {
             pull.push(path.clone());
         } else if theirs == before {
-            let old = sessions && local.get(path).is_some_and(|(_, modified)| millis(now).saturating_sub(*modified) > SESSION_AGE.as_millis() as u64);
-            if !(before.is_none() && theirs.is_none() && old && path.starts_with("claude/") && path.ends_with(".jsonl")) {
-                push.push(path.clone());
-            }
-        } else if sessions && path.as_str() == HISTORY {
+            push.push(path.clone());
+        } else if path.as_str() == HISTORY {
             merge.push(path.clone());
         } else if local.get(path).map_or(0, |(_, m)| *m) >= remote.get(path).map_or(0, |e| e.modified) {
             push.push(path.clone());
@@ -426,7 +424,7 @@ fn exchange(
     // The history to send once the other files are: with the sha of the hub's copy listed when
     // only this machine changed it, with none when the hub's copy has to be merged in first.
     let mut history: Option<(String, Option<String>)> = None;
-    if let Some(at) = push.iter().position(|path| sessions && path.as_str() == HISTORY && resolve(path).is_some_and(|f| f.is_file())) {
+    if let Some(at) = push.iter().position(|path| path.as_str() == HISTORY && resolve(path).is_some_and(|f| f.is_file())) {
         let listed = remote.get(HISTORY).map_or(String::new(), |e| e.sha.clone());
         history = Some((push.remove(at), Some(listed)));
     }
@@ -681,12 +679,6 @@ impl Roots {
     fn files(&self) -> Vec<(String, PathBuf)> {
         let mut files = vec![];
         if let Some(claude) = &self.claude {
-            for entry in std::fs::read_dir(claude).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".jsonl") && entry.path().is_file() {
-                    files.push((format!("claude/{name}"), entry.path()));
-                }
-            }
             walk(&claude.join("memory"), "claude/memory", &mut files);
         }
         if let Some(skills) = &self.skills {
@@ -715,8 +707,7 @@ impl Roots {
         };
         let rest = Path::new(rest);
         let inside = rest.components().all(|c| matches!(c, Component::Normal(_))) && rest.components().next().is_some();
-        let shared = rest.starts_with("memory") || (rest.components().count() == 1 && rest.extension().is_some_and(|e| e == "jsonl"));
-        (inside && (!claude || shared)).then(|| root.join(rest))
+        (inside && (!claude || rest.starts_with("memory"))).then(|| root.join(rest))
     }
 }
 
@@ -805,7 +796,7 @@ fn sync_plugin_share(hub: &impl Hub, state: &mut State, share: &PluginShare, now
     let mut agreed = state.agreed.get(&agreed_key).cloned().unwrap_or_default();
     agreed.retain(|path, _| syncable_plugin_path(path));
     let keep = conflicting_user_skills(&local, &agreed, &hub.list(PLUGINS_KEY)?);
-    let synced = exchange(hub, state, PLUGINS_KEY, &agreed_key, &mut agreed, &local, &|path| if keep.contains(path) { None } else { plugin_local(share, path) }, now, false, shrinking)?;
+    let synced = exchange(hub, state, PLUGINS_KEY, &agreed_key, &mut agreed, &local, &|path| if keep.contains(path) { None } else { plugin_local(share, path) }, now, shrinking)?;
     state.keep_agreed(agreed_key, agreed);
     Ok(synced)
 }
@@ -1368,6 +1359,7 @@ fn millis(t: SystemTime) -> u64 {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::time::Duration;
 
     #[test]
     fn the_limit_notice_names_the_account_limit_or_says_the_hub_is_out_of_space() {
@@ -1477,14 +1469,13 @@ mod tests {
     }
 
     /// A Captain's plans stay on the machine that keeps them: `plans.json` in its data dir is no
-    /// file a sync collects or pushes, beside the sessions, memory, skills and turns it does.
+    /// file a sync collects or pushes, beside the memory, skills and turns it does.
     #[test]
     fn a_sync_never_pushes_the_machines_plans() {
         let hub = MemHub(RefCell::default());
         let mut mac = Side::new(&root("plans-stay"), "mac", "app");
         std::fs::write(mac.home.join(crate::plan_store::FILE), r#"{"cap-1":[{"id":"p1","title":"Ship the form"}]}"#).unwrap();
         std::fs::create_dir_all(mac.claude("memory")).unwrap();
-        std::fs::write(mac.claude("s1.jsonl"), "{}\n").unwrap();
         std::fs::write(mac.claude("memory/MEMORY.md"), "notes").unwrap();
         std::fs::create_dir_all(mac.home.join("history")).unwrap();
         std::fs::write(mac.home.join("history/app.jsonl"), "{}\n").unwrap();
@@ -1494,7 +1485,7 @@ mod tests {
         let collected: Vec<String> = Roots::new(&mac.checkout).files().into_iter().map(|(name, path)| format!("{name} {}", path.display())).collect();
         assert!(!collected.iter().any(|f| f.contains("plans.json")), "a sync collects plans.json: {collected:?}");
         let pushed = mac.sync(&hub).pushed;
-        assert_eq!(pushed.len(), 4, "the shared files go up: {pushed:?}");
+        assert_eq!(pushed, vec!["claude/memory/MEMORY.md", "skills/deploy/SKILL.md", "history.jsonl"], "the shared files go up");
         assert!(!pushed.iter().chain(hub.0.borrow().keys()).any(|path| path.contains("plans.json")), "a sync pushed plans.json: {pushed:?}");
     }
 
@@ -1540,7 +1531,7 @@ mod tests {
         let hub = MemHub::default();
         let mut mac = Side::new(&root, "mac", "app");
         put(&mac.claude("memory/MEMORY.md"), "- deploys go through the VPS");
-        put(&mac.claude("s1.jsonl"), "{}");
+        put(&mac.claude("memory/old.md"), "gone soon");
         mac.sync(&hub);
         let file = root.join("sync.json");
         let legacy = |side: &Side| {
@@ -1549,10 +1540,10 @@ mod tests {
             std::fs::write(&file, saved.to_string()).unwrap();
             State::load(&file, &side.home.join(".claude")).unwrap()
         };
-        std::fs::remove_file(mac.claude("s1.jsonl")).unwrap();
+        std::fs::remove_file(mac.claude("memory/old.md")).unwrap();
         mac.state = legacy(&mac);
-        assert_eq!(mac.sync(&hub).pushed, vec!["claude/s1.jsonl"], "a session deleted here is deleted on the hub");
-        assert!(hub.0.borrow()["claude/s1.jsonl"].data.is_none());
+        assert_eq!(mac.sync(&hub).pushed, vec!["claude/memory/old.md"], "a memory deleted here is deleted on the hub");
+        assert!(hub.0.borrow()["claude/memory/old.md"].data.is_none());
         mac.state = legacy(&mac);
         mac.checkout.claude_home = Some(root.join("mac/pinned/accounts/work"));
         assert_eq!(mac.sync(&hub).pulled, vec!["claude/memory/MEMORY.md"], "a project moved to another account before its first sync deletes nothing");
@@ -1561,16 +1552,16 @@ mod tests {
     }
 
     #[test]
-    fn memory_sessions_and_skills_reach_a_machine_that_keeps_the_project_elsewhere() {
+    fn memory_and_skills_reach_a_machine_that_keeps_the_project_elsewhere() {
         let root = root("reach");
         let hub = MemHub::default();
         let (mut mac, mut mini) = (Side::new(&root, "mac", "projetos/app"), Side::new(&root, "mini", "pinned/app"));
         put(&mac.claude("memory/MEMORY.md"), "- deploys go through the VPS");
         put(&mac.claude("s1.jsonl"), "{\"type\":\"user\"}\n");
-        put(&mac.claude("s1/subagents/a.jsonl"), "not shared");
+        put(&mac.claude("s1/subagents/a.jsonl"), "{\"type\":\"user\"}\n");
         put(&mac.checkout.path.join(".claude/skills/release/SKILL.md"), "---\nname: release\n---");
         let pushed = mac.sync(&hub).pushed;
-        assert_eq!(pushed, vec!["claude/memory/MEMORY.md", "claude/s1.jsonl", "skills/release/SKILL.md"]);
+        assert_eq!(pushed, vec!["claude/memory/MEMORY.md", "skills/release/SKILL.md"], "a conversation stays on the machine that runs it");
         assert_eq!(mini.sync(&hub).pulled, pushed);
         assert_eq!(std::fs::read_to_string(mini.claude("memory/MEMORY.md")).unwrap(), "- deploys go through the VPS");
         assert_eq!(std::fs::read_to_string(mini.checkout.path.join(".claude/skills/release/SKILL.md")).unwrap(), "---\nname: release\n---");
@@ -1667,12 +1658,42 @@ mod tests {
     }
 
     #[test]
-    fn an_old_session_stays_home_and_a_moved_checkout_deletes_nothing() {
-        let root = root("old");
+    fn a_conversation_an_older_app_synced_is_neither_pulled_nor_changed_nor_deleted() {
+        let root = root("older-app");
+        let hub = MemHub::default();
+        let sha = |text: &str| sha(text.as_bytes());
+        let stored = |path: &str, text: &str| File {
+            entry: Entry { path: path.into(), sha: sha(text), modified: 1, size: 1, executable: None },
+            data: Some(base64::engine::general_purpose::STANDARD.encode(pack(text.as_bytes()))),
+            agreed: None,
+            base: None,
+        };
+        let deleted = File { entry: Entry { path: "claude/dead.jsonl".into(), sha: String::new(), modified: 2, size: 0, executable: None }, data: None, agreed: None, base: None };
+        hub.push("github.com/acme/app", vec![stored("claude/grown.jsonl", "1"), stored("claude/gone.jsonl", "1"), stored("claude/theirs.jsonl", "1"), deleted]).unwrap();
+        let before: Vec<Entry> = hub.list("github.com/acme/app").unwrap();
+
+        let mut mac = Side::new(&root, "mac", "app");
+        put(&mac.claude("grown.jsonl"), "1\n2");
+        put(&mac.claude("dead.jsonl"), "1");
+        let key = format!("github.com/acme/app {}", mac.checkout.path.display());
+        let agreed = ["grown", "gone", "dead"].map(|name| (format!("claude/{name}.jsonl"), sha("1")));
+        mac.state.agreed.insert(key.clone(), agreed.into());
+        mac.state.claude_homes.insert(key.clone(), mac.checkout.claude_home.clone().unwrap());
+
+        assert_eq!(mac.sync(&hub), Synced::default());
+        assert_eq!(hub.list("github.com/acme/app").unwrap(), before);
+        assert_eq!(std::fs::read_to_string(mac.claude("grown.jsonl")).unwrap(), "1\n2");
+        assert_eq!(std::fs::read_to_string(mac.claude("dead.jsonl")).unwrap(), "1", "a deletion an older app sent takes no conversation here");
+        assert!(!mac.claude("gone.jsonl").exists() && !mac.claude("theirs.jsonl").exists());
+        assert!(mac.state.agreed[&key].is_empty(), "an app put back to an older version deletes none of them either");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_moved_checkout_deletes_nothing() {
+        let root = root("moved");
         let hub = MemHub::default();
         let mut mac = Side::new(&root, "mac", "app");
-        put(&mac.claude("old.jsonl"), "{}");
-        std::fs::File::options().write(true).open(mac.claude("old.jsonl")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(40 * 24 * 3600)).unwrap();
         put(&mac.claude("memory/notes.md"), "kept");
         assert_eq!(mac.sync(&hub).pushed, vec!["claude/memory/notes.md"]);
 
@@ -1688,7 +1709,7 @@ mod tests {
         let root = root("outside");
         let side = Side::new(&root, "mac", "app");
         let roots = Roots::new(&side.checkout);
-        for path in ["claude/../../.ssh/authorized_keys", "claude/settings.json", "claude/s1/subagents/a.jsonl", "skills/../../x", "/etc/passwd", "other/x"] {
+        for path in ["claude/../../.ssh/authorized_keys", "claude/settings.json", "claude/s1.jsonl", "claude/s1/subagents/a.jsonl", "skills/../../x", "/etc/passwd", "other/x"] {
             assert_eq!(roots.local(path), None, "{path}");
         }
         assert_eq!(roots.local("claude/memory/a/b.md"), Some(side.claude("memory/a/b.md")));
@@ -3557,25 +3578,25 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_push_keeps_a_session_this_machine_appended_to_that_another_machine_deleted() {
-        let root = root("stuck-keeps-session");
+    fn a_stuck_push_keeps_a_memory_this_machine_appended_to_that_another_machine_deleted() {
+        let root = root("stuck-keeps-memory");
         let hub = QuotaHub::new(u64::MAX);
         let (mut mac, mut mini) = (Side::new(&root, "mac", "app"), Side::new(&root, "mini", "app"));
-        put(&mac.claude("s1.jsonl"), "{\"turn\":1}\n");
+        put(&mac.claude("memory/s1.md"), "{\"turn\":1}\n");
         sync(&hub, &mut mac.state, &mac.checkout, SystemTime::now()).unwrap();
         sync(&hub, &mut mini.state, &mini.checkout, SystemTime::now()).unwrap();
         hub.limit.set(hub.used());
-        put(&mac.claude("s1.jsonl"), "{\"turn\":1}\n{\"turn\":2}\n");
-        age(&mac.claude("s1.jsonl"), 60);
+        put(&mac.claude("memory/s1.md"), "{\"turn\":1}\n{\"turn\":2}\n");
+        age(&mac.claude("memory/s1.md"), 60);
         big(&mac);
         assert!(matches!(sync(&hub, &mut mac.state, &mac.checkout, SystemTime::now()).unwrap().push, Push::Refused { .. }));
-        std::fs::remove_file(mini.claude("s1.jsonl")).unwrap();
-        assert_eq!(sync(&hub, &mut mini.state, &mini.checkout, SystemTime::now()).unwrap().pushed, vec!["claude/s1.jsonl"]);
-        assert!(hub.inner.0.borrow()["claude/s1.jsonl"].data.is_none());
+        std::fs::remove_file(mini.claude("memory/s1.md")).unwrap();
+        assert_eq!(sync(&hub, &mut mini.state, &mini.checkout, SystemTime::now()).unwrap().pushed, vec!["claude/memory/s1.md"]);
+        assert!(hub.inner.0.borrow()["claude/memory/s1.md"].data.is_none());
 
         let done = sync(&hub, &mut mac.state, &mac.checkout, SystemTime::now()).unwrap();
         assert!(matches!(done.push, Push::Refused { .. }));
-        assert_eq!(std::fs::read_to_string(mac.claude("s1.jsonl")).unwrap(), "{\"turn\":1}\n{\"turn\":2}\n");
+        assert_eq!(std::fs::read_to_string(mac.claude("memory/s1.md")).unwrap(), "{\"turn\":1}\n{\"turn\":2}\n");
         let _ = std::fs::remove_dir_all(root);
     }
 

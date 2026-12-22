@@ -2037,7 +2037,7 @@ fn a_hub_without_a_learning_database_keeps_no_dictation() {
 }
 
 #[test]
-fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
+fn a_memory_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
     let hub = TestHub::start("big_sync");
     let url = hub.url.clone();
     let (token, account) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
@@ -2053,7 +2053,7 @@ fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
     let ((mut mac, mac_home), (mut mini, mini_home)) = (start("mac"), start("mini"));
     let project = sync::Project { key: "github.com/acme/app".into(), name: "app".into(), repo: "git@github.com:acme/app.git".into() };
     let checkout = |home: &Path| sync::Checkout { project: project.clone(), path: home.join("app"), history: None, claude_home: Some(home.join(".claude")) };
-    let session = |home: &Path| sync::claude_dir(&home.join(".claude"), &home.join("app")).join("session.jsonl");
+    let memory = |home: &Path| sync::claude_dir(&home.join(".claude"), &home.join("app")).join("memory/big.md");
     // Random bytes don't compress, so the push carries about 19 MB of base64, past tungstenite's 16 MB default frame.
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let big: Vec<u8> = (0..14 << 20)
@@ -2064,15 +2064,15 @@ fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
             seed as u8
         })
         .collect();
-    std::fs::create_dir_all(session(&mac_home).parent().unwrap()).unwrap();
-    std::fs::write(session(&mac_home), &big).unwrap();
+    std::fs::create_dir_all(memory(&mac_home).parent().unwrap()).unwrap();
+    std::fs::write(memory(&mac_home), &big).unwrap();
 
     let now = std::time::SystemTime::now();
     let pushed = sync::sync(&Through(mac.link.as_ref().unwrap()), &mut sync::State::default(), &checkout(&mac_home), now);
-    assert_eq!(pushed.map(|s| s.pushed), Ok(vec!["claude/session.jsonl".to_owned()]));
+    assert_eq!(pushed.map(|s| s.pushed), Ok(vec!["claude/memory/big.md".to_owned()]));
     let pulled = sync::sync(&Through(mini.link.as_ref().unwrap()), &mut sync::State::default(), &checkout(&mini_home), now);
-    assert_eq!(pulled.map(|s| s.pulled), Ok(vec!["claude/session.jsonl".to_owned()]));
-    assert!(std::fs::read(session(&mini_home)).unwrap() == big, "the mini got the session byte for byte");
+    assert_eq!(pulled.map(|s| s.pulled), Ok(vec!["claude/memory/big.md".to_owned()]));
+    assert!(std::fs::read(memory(&mini_home)).unwrap() == big, "the mini got the memory byte for byte");
     assert!(mac.online() && mini.online(), "both links stay up");
     mac.kill();
     mini.kill();
