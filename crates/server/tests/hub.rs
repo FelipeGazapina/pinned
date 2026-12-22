@@ -988,6 +988,42 @@ fn a_connector_run_goes_to_its_machine_else_another_online_one() {
 }
 
 #[test]
+fn a_workflows_schedule_opens_its_session_on_the_machine_and_lists_the_run() {
+    let hub = TestHub::start("workflow_schedule");
+    let (token, account) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, repo) = (temp("schedule-node"), temp("schedule-repo"));
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "mac-mini", "macos").unwrap();
+    let node = Node::start(&dir, Credentials { hub: hub.url.clone(), email: account.email, user_token: token, machine_id: machine.id.clone(), machine_token });
+    wait_for("the machine online", || node.online());
+    let saved = client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Every minute", "enabled": true, "trigger": { "kind": "schedule", "schedule": { "kind": "cron", "expr": "* * * * *" }, "tz": "America/Sao_Paulo" },
+            "folder": repo, "model": "", "effort": "high", "permissionMode": "acceptEdits", "worktree": false,
+            "instructions": "Check the build.", "machine": machine.id,
+        } }))
+        .unwrap();
+    let id = saved["id"].as_str().unwrap().to_owned();
+
+    // The next minute comes within 60 seconds, and the hub's own check within a minute of it.
+    let start = Instant::now();
+    let runs = loop {
+        let runs = client.hub(json!({ "cmd": "workflow_runs", "workflow": id })).unwrap();
+        if runs[0]["session"]["state"] == "live" {
+            break runs;
+        }
+        assert!(start.elapsed() < Duration::from_secs(150), "no scheduled run opened a session: {runs}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
+    assert_eq!((&runs[0]["trigger"]["kind"], &runs[0]["trigger"]["expr"], &runs[0]["trigger"]["tz"]), (&json!("schedule"), &json!("* * * * *"), &json!("America/Sao_Paulo")));
+    let tabs: Vec<_> = node.machine.tabs().into_iter().filter(|t| t.connector.as_deref() == Some(&id)).collect();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].cwd, repo.display().to_string());
+}
+
+#[test]
 fn an_apps_first_sign_in_moves_its_connectors_into_an_empty_account_only() {
     let hub = TestHub::start("import");
     let url = hub.url.clone();
