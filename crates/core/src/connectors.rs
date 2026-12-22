@@ -964,6 +964,9 @@ pub struct BoxAsk {
     pub subject: Subject,
 }
 
+/// Why the hub opened no box for a run while its `BoxAsk` waits for the answer.
+pub const BOX_WAITS_FOR_YES: &str = "Upstash Box: waiting for a yes before it opens a box for this";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 struct BoxGrant {
     connector: String,
@@ -2115,8 +2118,8 @@ fn run_issue_id(run: &runner::Run) -> Option<String> {
 }
 
 /// How late a schedule's slot may still start. An hour covers a hub deploy, a restart and the run
-/// of the slot before it. It also keeps a workflow saved long ago, whose watermark is as old, from
-/// starting the moment a hub that runs schedules first checks it.
+/// of the slot before it. A workflow saved before hubs ran schedules has an old watermark, so its
+/// first check starts its newest slot when that is at most an hour past, as after a long stop.
 const SCHEDULE_LATE_LIMIT: chrono::Duration = chrono::Duration::hours(1);
 
 /// A schedule trigger whose slots passed: its watermark moves from `since` to the check's time, and
@@ -10203,8 +10206,13 @@ impl Connectors {
                 self.restore_inbox(inbox);
                 Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
             }
-            Err(why) if slot_is_late(&run.subject, Utc::now()) => {
+            // A person's answer may come hours after the question, and the run waits for it.
+            Err(why) if slot_is_late(&run.subject, Utc::now()) && why != BOX_WAITS_FOR_YES => {
                 self.restore_inbox(inbox);
+                // No other run has this subject, so nothing else would use or drop them.
+                if let Err(e) = self.forget_box_grant(owner, &run.subject) {
+                    eprintln!("pinned: could not drop the box question of run {}: {e}", run.id.0);
+                }
                 Err(format!("could not open a session in {}: {why}; its scheduled time is more than an hour past, so nothing tries it again", folder.display()))
             }
             // A reply or a page already reached the thread, or this is a multi-trigger or a
@@ -11210,12 +11218,13 @@ impl Connectors {
         self.store.lock().unwrap().box_grants.iter().find(|grant| grant.connector == connector && &grant.subject == subject).map(|grant| grant.allow)
     }
 
-    /// Drops a yes, so the next run of this work asks again once its box is gone.
+    /// Drops the question about a box for this work and its answer, so the next run of it asks again.
     pub fn forget_box_grant(&self, connector: &str, subject: &Subject) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
-        let before = store.box_grants.len();
+        let before = store.box_grants.len() + store.box_asks.len();
         store.box_grants.retain(|grant| !(grant.connector == connector && &grant.subject == subject));
-        if store.box_grants.len() == before {
+        store.box_asks.retain(|ask| !(ask.connector == connector && &ask.subject == subject));
+        if store.box_grants.len() + store.box_asks.len() == before {
             return Ok(());
         }
         self.save(&store)

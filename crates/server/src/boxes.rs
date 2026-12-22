@@ -1418,7 +1418,7 @@ impl Boxes {
                 Some(false) => return Err("Upstash Box: you said no to a box for this, so none was opened".into()),
                 None => {
                     connectors.ensure_box_ask(&run.connector, &run.subject).await?;
-                    return Err("Upstash Box: waiting for a yes before it opens a box for this".into());
+                    return Err(pinned_core::connectors::BOX_WAITS_FOR_YES.into());
                 }
             },
             BoxPermission::Off | BoxPermission::Fresh | BoxPermission::Fixed { .. } => {}

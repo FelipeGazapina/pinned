@@ -561,3 +561,68 @@ fn a_session_held_for_memory_keeps_its_run_until_a_machine_has_room() {
     assert_eq!(dues(&connectors), [NINE_UTC]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+const BOX_WAITS: &str = "Upstash Box: waiting for a yes before it opens a box for this";
+
+/// A check at `at` whose sessions open only on a yes to a box, as the hub's do under Ask: how many opened, and the error.
+fn check_asking(connectors: &Connectors, at: &str) -> (usize, Option<String>) {
+    let opened = Mutex::new(0);
+    let error = check_with(connectors, utc(at), |work| {
+        let opened = &opened;
+        async move {
+            let Work::Run(run) = work else { panic!("not a session to open") };
+            match connectors.box_grant("c1", &run.subject) {
+                Some(true) => {
+                    *opened.lock().unwrap() += 1;
+                    Ok(Some(Placement { machine: "box".into(), tab: "t1".into() }))
+                }
+                Some(false) => Err("Upstash Box: you said no to a box for this, so none was opened".into()),
+                None => {
+                    connectors.ensure_box_ask("c1", &run.subject).await?;
+                    Err(BOX_WAITS.into())
+                }
+            }
+        }
+    });
+    (opened.into_inner().unwrap(), error)
+}
+
+fn asked(connectors: &Connectors) -> Vec<String> {
+    connectors.get_settings().box_asks.iter().map(|ask| issue_of(&ask.subject).to_owned()).collect()
+}
+
+#[test]
+fn a_run_that_asks_for_a_box_waits_for_the_answer_past_its_hour_and_a_late_yes_opens_it() {
+    let (connectors, dir) = stored("schedule-box-yes", vec![opening(NINE, "2026-11-16T10:00:00Z")]);
+    let first = format!("schedule:t:{}", utc("2026-11-16T12:00:00Z").timestamp());
+    for at in ["2026-11-16T12:00:00Z", "2026-11-16T15:00:00Z", "2026-11-17T12:00:00Z"] {
+        let (opened, error) = check_asking(&connectors, at);
+        assert_eq!((opened, error.as_deref()), (0, Some(format!("could not open a session in /repo: {BOX_WAITS}; the next check tries again").as_str())), "{at}");
+        assert_eq!(asked(&connectors), [first.as_str()], "{at}: one question, not one per scheduled time");
+    }
+    assert_eq!(connectors.runs.lock().unwrap()[0].status, Status::Running);
+    connectors.answer_box(&connectors.get_settings().box_asks[0].id, true).unwrap();
+    assert_eq!(check_asking(&connectors, "2026-11-17T18:00:00Z"), (1, None));
+    assert_eq!(dues(&connectors), [NINE_UTC]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_run_that_ends_without_its_box_leaves_no_question_and_no_answer_behind() {
+    let (connectors, dir) = stored("schedule-box-no", vec![opening(NINE, "2026-11-16T10:00:00Z")]);
+    check_asking(&connectors, "2026-11-16T12:00:00Z");
+    connectors.answer_box(&connectors.get_settings().box_asks[0].id, false).unwrap();
+    check_asking(&connectors, "2026-11-16T15:00:00Z");
+    assert!(connectors.failed_runs(Utc::now())[0].why.contains("you said no to a box for this"));
+    let subject = connectors.runs.lock().unwrap()[0].subject.clone();
+    assert_eq!(connectors.box_grant("c1", &subject), None);
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (connectors, dir) = stored("schedule-box-off", vec![opening(NINE, "2026-11-16T10:00:00Z")]);
+    check_asking(&connectors, "2026-11-16T12:00:00Z");
+    assert_eq!(asked(&connectors).len(), 1);
+    check_with(&connectors, utc("2026-11-16T15:00:00Z"), |_| async { Err("Upstash Box is off for workflows: choose a box permission in Connectors settings".into()) });
+    assert!(connectors.failed_runs(Utc::now())[0].why.contains("Upstash Box is off for workflows"));
+    assert_eq!(asked(&connectors), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(dir);
+}
