@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as PinnedGraph from "./graph.js";
+import * as PinnedSchedule from "./schedule-rule.js";
 
 const read = (name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 const line = (src, start) => {
@@ -84,10 +86,10 @@ const settled = () => ({
   turns: [{ user: { id: "u1" }, answer: { id: "L:1" } }, { user: { id: "u2", steer: true }, answer: { id: "L:2" } }, { user: { id: "u3" }, answer: null }],
 });
 
-/** settings.js and gui-workflow-runs.js as the page runs them, Settings open, with the hub played by
+/** settings.js, gui-workflow-runs.js and gui-workflow-list.js as the page runs them, Settings open, with the hub played by
  * `answer` and the app's tabs by `tabs`. This Mac is `mac-1` on the account. Every tab's conversation is
  * `thread`, its turns kept on it, and `fetch` plays the read of one not loaded yet. */
-function app({ answer = async () => [], tabs = [{ key: "local:tab-4" }], reveal = async () => {}, thread = settled(), fetch = async () => {}, live = false, fork = async () => {} } = {}) {
+function app({ answer = async () => [], tabs = [{ key: "local:tab-4" }], reveal = async () => {}, thread = settled(), fetch = async () => {}, live = false, fork = async () => {}, connectors = [] } = {}) {
   const calls = [];
   const revealed = [];
   // The thread actions in the order they ran.
@@ -113,6 +115,11 @@ function app({ answer = async () => [], tabs = [{ key: "local:tab-4" }], reveal 
     picker: {},
     active: null,
     icon: () => "",
+    PinnedGraph,
+    PinnedSchedule,
+    APP_LOCALE: "en-US",
+    CSS: { escape: String },
+    accountsOf: async () => [],
     tabs,
     ago: (unix) => (agos.push(unix), "5m"),
     machineName: (id) => ({ local: "MacBook", mini: "Mini" })[id] ?? "machine",
@@ -139,10 +146,12 @@ function app({ answer = async () => [], tabs = [{ key: "local:tab-4" }], reveal 
       line(read("main.js"), "const tabByKey = "),
       read("settings.js"),
       read("gui-workflow-runs.js"),
+      read("gui-workflow-list.js"),
     ].join("\n"),
     context,
   );
   const state = (name) => vm.runInContext(name, context);
+  state("settings").connectors = connectors;
   const html = () => byId("settings-page").innerHTML;
   // Not awaiting the page's own load, which a test may hold open.
   const open = async () => {
@@ -178,13 +187,13 @@ test("Workflow runs sits right after Workflows in the nav, and index.html loads 
   assert.match(read("index.html"), /<script src="settings.js"><\/script>[\s\S]*<script src="gui-workflow-runs.js"><\/script>/);
 });
 
-test("opening the page shows Loading, asks for the default runs, and draws the answer only while it is open", async () => {
+test("opening the page shows Loading, asks for the runs the hub keeps, and draws the answer only while it is open", async () => {
   let answerNow;
   const { context, calls, html, open, state } = app({ answer: () => new Promise((resolve) => (answerNow = resolve)) });
   await open();
   assert.match(html(), /<h2>Workflow runs<\/h2>/);
   assert.match(html(), /Loading…/);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ cmd: "workflow_runs" }], "no arguments: the hub's default 50");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ cmd: "workflow_runs", limit: 500 }]);
   vm.runInContext('page = "general"', context);
   answerNow([running]);
   await flush();
@@ -198,18 +207,20 @@ test("each run is one row with its workflow, subject, status and times", async (
   const drawn = rows(html());
   assert.equal(drawn.length, 7);
   const summary = (row) => row.slice(0, row.indexOf("</summary>"));
-  assert.match(summary(drawn[0]), /<b>Resolve<\/b> <span>ENG-7 Export fails<\/span>[\s\S]*>Running<\/span>[\s\S]*Started 5m ago · last step 5m ago/);
-  assert.match(summary(drawn[1]), /<b>Triage Slack<\/b> <span>#alerts<\/span>[\s\S]*>Waiting<\/span>/);
-  assert.match(summary(drawn[2]), /<b>Triage PostHog errors<\/b> <span>TypeError in checkout<\/span>[\s\S]*>Done<\/span>/);
-  assert.match(summary(drawn[3]), /<b>c5<\/b> <span>uuid-8<\/span>[\s\S]*>Failed<\/span>[\s\S]*Started — · last step —/, "no trigger kind falls back to the subject, and no log to dashes");
-  assert.match(summary(drawn[4]), /<b>Resolve GitHub issues<\/b> <span>acme\/app#42 Fix login crash<\/span>[\s\S]*>Done<\/span>/);
-  assert.match(summary(drawn[5]), /<b>Ship on CI green<\/b> <span>acme\/app#42 · CI passed Add PR triggers<\/span>[\s\S]*>Done<\/span>/);
-  assert.match(summary(drawn[6]), /<b>Fix CI<\/b> <span>acme\/app#43 · CI failed Fix &#60;broken&#62; test<\/span>[\s\S]*>Running<\/span>/);
+  assert.match(summary(drawn[0]), /<b>Resolve<\/b> <span class="workflow-run-subject">ENG-7 Export fails<\/span>[\s\S]*<span class="workflow-run-when">5m ago<\/span>[\s\S]*data-status="running"><\/i>Running<\/span>/);
+  assert.match(summary(drawn[1]), /<b>Triage Slack<\/b> <span class="workflow-run-subject">#alerts<\/span>[\s\S]*data-status="waiting"><\/i>Waiting<\/span>/);
+  assert.match(summary(drawn[2]), /<b>Triage PostHog errors<\/b> <span class="workflow-run-subject">TypeError in checkout<\/span>[\s\S]*<\/i>Done<\/span>/);
+  assert.match(summary(drawn[3]), /<b>c5<\/b> <span class="workflow-run-subject">uuid-8<\/span>[\s\S]*<\/i>Failed<\/span>/, "no trigger kind falls back to the subject");
+  assert.match(drawn[3], /Started — · last step —/, "and no log to dashes");
+  assert.match(drawn[0], /Started 5m ago · last step 5m ago/);
+  assert.match(summary(drawn[4]), /<b>Resolve GitHub issues<\/b> <span class="workflow-run-subject">acme\/app#42 Fix login crash<\/span>[\s\S]*<\/i>Done<\/span>/);
+  assert.match(summary(drawn[5]), /<b>Ship on CI green<\/b> <span class="workflow-run-subject">acme\/app#42 · CI passed Add PR triggers<\/span>[\s\S]*<\/i>Done<\/span>/);
+  assert.match(summary(drawn[6]), /<b>Fix CI<\/b> <span class="workflow-run-subject">acme\/app#43 · CI failed Fix &#60;broken&#62; test<\/span>[\s\S]*<\/i>Running<\/span>/);
   assert.ok(agos.includes(Date.parse(AT) / 1000), "times go through ago in unix seconds");
-  assert.match(drawn[3], /<p class="error">Failed: gateway down<\/p>/);
-  assert.match(drawn[1], /Waiting on <b>Ask Claude<\/b> in Triage Slack · last step 5m ago/);
+  assert.match(drawn[3], /<b>The run failed<\/b><p class="error">gateway down<\/p>/);
+  assert.match(drawn[1], /Waiting on <b>Ask Claude<\/b> in Triage Slack<\/p>/);
   assert.match(drawn[0], /Waiting on <b>Sort<\/b> in Resolve/);
-  assert.doesNotMatch(drawn[2], /Waiting on|Failed:/, "a done run has neither");
+  assert.doesNotMatch(drawn[2], /Waiting on|The run failed/, "a done run has neither");
 });
 
 test("a row's detail holds the trigger, the classify answers, the session and every step", async () => {
@@ -395,7 +406,7 @@ test("every value of the answer is escaped, as text and inside attributes", asyn
   await open();
   const drawn = html();
   for (const raw of ["<img", "<script", "<b>x", "<i>", "<u>", "<s>", "<em>", "<q>", "<a>", "n<1>"]) assert.ok(!drawn.includes(raw), `${raw} reaches the page raw`);
-  for (const escaped of ["&#60;img src=x onerror=alert(1)&#62;", "&#60;script&#62;alert(1)&#60;/script&#62;", "Failed: &#34;&#62;&#60;b&#62;x&#60;/b&#62;", "Fix &#60;i&#62;it&#60;/i&#62;", "n&#60;1&#62;", "&#60;q&#62;: &#60;a&#62;", "Claude &#60;s&#62;c&#60;/s&#62;"]) {
+  for (const escaped of ["&#60;img src=x onerror=alert(1)&#62;", "&#60;script&#62;alert(1)&#60;/script&#62;", "&#34;&#62;&#60;b&#62;x&#60;/b&#62;", "Fix &#60;i&#62;it&#60;/i&#62;", "n&#60;1&#62;", "&#60;q&#62;: &#60;a&#62;", "Claude &#60;s&#62;c&#60;/s&#62;"]) {
     assert.ok(drawn.includes(escaped), `${escaped} is in the page`);
   }
   assert.ok(drawn.includes('data-tab="&#34;&#62;&#60;u&#62;t&#60;/u&#62;"'), "an attribute holds the escaped tab");
@@ -468,14 +479,108 @@ test("joined Linear+Linear and Linear+Slack runs show combined subjects and each
   const [first, second] = rows(html());
   const summary = (row) => row.slice(0, row.indexOf("</summary>"));
 
-  assert.match(summary(first), /<b>Review Alice&#39;s issues<\/b> <span>ENG-42 Fix auth<\/span>/, "duplicate Linear+Linear subjects collapse cleanly");
+  assert.match(summary(first), /<b>Review Alice&#39;s issues<\/b> <span class="workflow-run-subject">ENG-42 Fix auth<\/span>/, "duplicate Linear+Linear subjects collapse cleanly");
   assert.match(first, /<h3>Triggers<\/h3><ul class="workflow-run-triggers">/);
   assert.match(first, /<b>Ready to review<\/b> <span>ENG-42 Fix auth<\/span>/);
   assert.match(first, /<b>Assigned to Alice<\/b> <span>ENG-42 Fix auth<\/span>/);
 
-  assert.match(summary(second), /<b>QA handoff<\/b> <span>ENG-42 Fix auth · #qa<\/span>/, "cross-connector join shows both subjects");
+  assert.match(summary(second), /<b>QA handoff<\/b> <span class="workflow-run-subject">ENG-42 Fix auth · #qa<\/span>/, "cross-connector join shows both subjects");
   assert.ok(!second.includes("<ready>"), "joined trigger names are escaped");
   assert.match(second, /<b>Issue &#60;ready&#62;<\/b> <span>ENG-42 Fix auth<\/span>/);
   assert.match(second, /<b>QA ping<\/b> <span>#qa<\/span>/);
   assert.ok(second.includes(`<pre>${esc(JSON.stringify(qaSlack, null, 2))}</pre>`));
+});
+
+const workflow = (id, name, more = {}) => ({ id, name, enabled: true, trigger: { kind: "manual" }, folder: "/repo", machine: "", columns: {}, ...more });
+const stopped = (id, why, more = {}) => ({ ...failed, id, workflow: "w1", workflow_name: "Nightly", why, session: { state: "none" }, ...more });
+/** A button of `run`'s row, as the click handler hands it to its action. */
+const rowButton = (run, dataset = {}) => ({ dataset, closest: (selector) => (selector === "[data-workflow]" ? { dataset: { workflow: run.workflow } } : null) });
+
+test("the tabs count what they hold for the chosen workflow, and each one lists only its own runs", async () => {
+  const { context, html, open, state } = app({ answer: async () => [running, waiting, done, failed, stopped("w1:1", "x")], connectors: [workflow("w1", "Nightly <b>")] });
+  await open();
+  const tabs = () => html().match(/<nav class="page-tabs"[\s\S]*?<\/nav>/)[0].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  assert.equal(tabs(), "All 5 Needs another try 2 Waiting 1");
+  await context.runAction("workflow-runs-tab", { dataset: { tab: "failed" } });
+  assert.deepEqual(rows(html()).map((row) => row.match(/<b>([^<]*)<\/b>/)[1]), ["c5", "Nightly"]);
+  assert.match(html(), /<option value="w1"[^>]*>Nightly &#60;b&#62;<\/option>/, "a saved workflow is named as it is now");
+  assert.match(html(), /<option value="c1"[^>]*>Resolve<\/option>/, "and one deleted since by its run");
+  state("workflowRunsView").workflow = "w1";
+  context.drawWorkflowRuns();
+  assert.equal(tabs(), "All 1 Needs another try 1 Waiting 0");
+  await context.runAction("workflow-runs-tab", { dataset: { tab: "waiting" } });
+  assert.match(html(), /No run is waiting\./);
+});
+
+test("a scheduled run reads as its schedule and the time it was due, never as its raw id", async () => {
+  const trigger = { kind: "schedule", due_at: "2026-11-20T09:00:00Z", expr: "0 9 * * 1-5", tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  const due = PinnedSchedule.whenText(Date.parse(trigger.due_at), Date.now(), trigger.tz);
+  const { html, open } = app({ answer: async () => [stopped("w1:1", "x", { trigger, subject: { issue: "schedule:t:1" } }), stopped("w1:2", "x", { subject: { issue: "schedule:t:2" } })] });
+  await open();
+  assert.ok(html().includes(`<span class="workflow-run-subject">Weekdays at 09:00, due ${due}</span>`), html().slice(0, 900));
+  assert.match(html(), /<span class="workflow-run-subject">On its schedule<\/span>/);
+  assert.doesNotMatch(html(), /schedule:t:/);
+});
+
+test("a failed run leads with what went wrong in plain words and what to do about it", async () => {
+  const said = async (why) => {
+    const { html, open } = app({ answer: async () => [stopped("w1:1", why)], connectors: [workflow("w1", "Nightly")] });
+    await open();
+    return html().match(/<div class="workflow-run-failure"><b>([^<]*)<\/b><p>([^<]*)<\/p>/)?.slice(1);
+  };
+  assert.deepEqual(await said("no machine of the account is online"), ["No machine was online", "Open pinned on one of your machines, then run it again."]);
+  assert.match((await said("a session in /repo waits for free memory: mac has 1.0 GB"))[0], /short on memory/);
+  assert.match((await said("2 workers already run in this project, the most it allows at once."))[0], /Too many workers/);
+  assert.match((await said("Claude Code is not signed in for this account on mac"))[1], /Settings › Accounts/);
+  assert.match((await said("Slack is not connected"))[1], /Connect it under Connectors/);
+  assert.equal(await said("gateway down"), undefined, "any other reason is shown as it came");
+});
+
+test("Run again opens the workflow's first session and says how it went on the row, and a deleted workflow has neither button", async () => {
+  const gone = stopped("w9:1", "x", { workflow: "w9" });
+  const run = stopped("w1:1", "x");
+  const { context, calls, html, open } = app({
+    answer: async (call) => (call.cmd === "run_workflow" ? { workflow: "w1", machine: "mac-1", machine_name: "MacBook", tab: "tab-7" } : [run, gone]),
+    connectors: [workflow("w1", "Nightly")],
+  });
+  await open();
+  const [first, second] = rows(html());
+  assert.match(first, /data-action="run-now" data-run="w1:1"[^>]*>Run again<\/button><button[^>]*data-action="open-workflow"[^>]*>Open workflow</);
+  assert.match(first, /Run again opens only the workflow&#39;s first session/);
+  assert.match(second, /This workflow was deleted\./);
+  assert.doesNotMatch(second, /data-action="(run-now|open-workflow)"/);
+  await context.runAction("run-now", rowButton(run, { run: run.id }));
+  assert.deepEqual({ ...calls.at(-1) }, { cmd: "run_workflow", id: "w1" });
+  assert.match(rows(html())[0], /Started on MacBook\. <button class="link" data-action="run-now-open"/);
+});
+
+test("a workflow with no session of its own can't run again, and the row says why", async () => {
+  const { html, open } = app({ answer: async () => [stopped("w1:1", "x")], connectors: [workflow("w1", "Nightly", { trigger: { kind: "called" } })] });
+  await open();
+  assert.match(html(), /disabled[^>]*>Run again<\/button>/);
+  assert.match(html(), /<p class="hint">It answers only the Slack threads another workflow hands it\.<\/p>/);
+});
+
+test("Open workflow opens the run's workflow in the editor", async () => {
+  const run = stopped("w1:1", "x");
+  const { context, open, state } = app({ answer: async (call) => (call.cmd === "workflow_runs" ? [run] : []) });
+  state("settings").connectors = [workflow("w0", "Other"), { ...context.blank("manual"), id: "w1", name: "Nightly" }];
+  await open();
+  context.document.getElementById("settings-page").querySelector = () => element("any");
+  await context.runAction("open-workflow", rowButton(run));
+  assert.equal(state("page"), "connectors");
+  assert.equal(state("view").draft.id, "w1");
+});
+
+test("a run the list points at opens to its detail, and past 200 the page says which ones the hub drops", async () => {
+  const { context, html, state } = app({ answer: async () => [running, waiting] });
+  context.openWorkflowRuns({ run: waiting.id });
+  await flush();
+  assert.equal(state("page"), "workflow-runs");
+  assert.deepEqual(rows(html()).map((row) => / open>/.test(row.slice(0, row.indexOf("<summary")))), [false, true]);
+  assert.doesNotMatch(html(), /pinned keeps/);
+
+  const full = app({ answer: async () => Array.from({ length: 200 }, (_, i) => stopped(`w1:${i}`, "x")) });
+  await full.open();
+  assert.match(full.html(), /pinned keeps 200 finished runs, and drops the oldest of the workflow that has the most\./);
 });

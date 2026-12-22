@@ -13,6 +13,7 @@ import {
   joinProblem,
   layout,
   legacyThreadSteps,
+  missingSubjectSource,
   move,
   newNode,
   nextCaseId,
@@ -888,12 +889,27 @@ test("validate and nodeCapabilities require a Slack thread on every path into re
     assert.deepEqual(nodeCapabilities(joined, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: false }, `join ${step.type}`);
     assert.equal(validate(joined, () => true), null, `join ${step.type}`);
 
-    for (const exempt of [manual, sched]) {
-      const g = { nodes: [exempt, step], edges: [{ from: exempt.id, port: OUT, to: step.id }] };
-      assert.equal(validate(g, () => true), null, `${exempt.watch.kind} -> ${step.type}`);
-      assert.equal(nodeCapabilities(g, step.id).lacksThread, false, `${exempt.watch.kind} -> ${step.type}`);
-    }
+    const byHand = { nodes: [manual, step], edges: [{ from: manual.id, port: OUT, to: step.id }] };
+    assert.equal(validate(byHand, () => true), null, `manual -> ${step.type}`);
+    assert.equal(nodeCapabilities(byHand, step.id).lacksThread, false, `manual -> ${step.type}`);
+
+    const scheduled = { nodes: [sched, step], edges: [{ from: sched.id, port: OUT, to: step.id }] };
+    assert.equal(validate(scheduled, () => true), `“${step.name}” needs a Slack thread or a Linear issue, which a schedule trigger does not give it.`);
+    assert.deepEqual(nodeCapabilities(scheduled, step.id), { hasThread: false, hasIssue: false, lacksSubject: true, lacksThread: true }, `schedule -> ${step.type}`);
   }
+});
+
+test("a schedule reaches a session and a channel post, alone or beside another trigger, and a missing subject names it", () => {
+  const sched = { id: "t-sch", name: "Cron", position: [0, 0], type: "trigger", watch: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" } };
+  const issue = { id: "t-gh", name: "GitHub", position: [0, ROW], type: "trigger", watch: { kind: "github-issue", repo: "acme/app", label: "claude" } };
+  const session = { id: "s1", name: "Run session", position: [COL, 0], type: "session", prompt: "" };
+  const post = { id: "p1", name: "Post", position: [COL * 2, 0], type: "post-in-channel", channel: "eng", text: "Done" };
+  const move = { id: "m1", name: "Move", position: [COL * 2, 0], type: "move-column", column: "Done" };
+  const into = (triggers, last) => ({ nodes: [...triggers, session, last], edges: [...triggers.map((t) => ({ from: t.id, port: OUT, to: "s1" })), { from: "s1", port: OUT, to: last.id }] });
+  assert.equal(validate(into([sched], post), () => true), null);
+  assert.equal(validate(into([sched, issue], post), () => true), null);
+  assert.equal(missingSubjectSource(into([sched], move), "m1"), "a schedule trigger");
+  assert.equal(missingSubjectSource(into([sched, issue], move), "m1"), "a GitHub, observability or schedule trigger");
 });
 
 test("orTargets and addTrigger OR on a trigger feeding both a direct step and a Join connect to both targets", () => {

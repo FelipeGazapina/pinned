@@ -1469,7 +1469,7 @@ pub enum HubCall {
     /// on the machine the workflow names and under the limits of its project there.
     RunWorkflow { id: String },
     /// `Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s
-    /// trigger started when it names one. No `limit` answers 50; at most 200.
+    /// trigger started when it names one. No `limit` answers 50; at most 500.
     WorkflowRuns {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow: Option<String>,
@@ -3043,8 +3043,8 @@ mod tests {
             }),
         );
         round_trip(
-            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, posthog_projects: vec![], elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], bunny: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
-            json!({ "type": "settings", "settings": { "linear": null, "slack": null, "github": null, "vercel": null, "upstash": null, "connectors": [], "checked": null } }),
+            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, posthog_projects: vec![], elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], bunny: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None, schedule_triggers: true } },
+            json!({ "type": "settings", "settings": { "linear": null, "slack": null, "github": null, "vercel": null, "upstash": null, "connectors": [], "checked": null, "schedule_triggers": true } }),
         );
         let old: ToClient = serde_json::from_value(json!({ "type": "machines", "machines": [] })).unwrap();
         assert!(matches!(old, ToClient::Machines { tabs: None, .. }));

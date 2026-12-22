@@ -215,7 +215,7 @@ const BUILD_DIRS: &[&str] = &[
 pub enum WorktreeKind {
     /// Temporary worktree created by `new_worktree` or `detached_worktree` (`pinned-*`).
     PinnedTask,
-    /// Worktree created by a workflow connector session (`slack-*`, `gh-*`, `posthog-*`).
+    /// Worktree created by a workflow connector session (`is_run_name`).
     WorkflowRun,
 }
 
@@ -228,6 +228,12 @@ pub enum CleanupOutcome {
     Refused,
 }
 
+/// Whether `name` is one a workflow run gives its worktree: `slack-*`, `gh-*`, `posthog-*`, or
+/// `schedule-` and its time in unix seconds, which a person's own `schedule-page` has not.
+fn is_run_name(name: &str) -> bool {
+    ["slack-", "gh-", "posthog-"].iter().any(|prefix| name.starts_with(prefix)) || name.strip_prefix("schedule-").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Classifies `dir` when it sits under `<repo>/.claude/worktrees/` with a pinned-managed prefix.
 /// Main checkouts and user-named worktrees return None.
 pub fn worktree_kind(dir: &Path) -> Option<WorktreeKind> {
@@ -238,7 +244,7 @@ pub fn worktree_kind(dir: &Path) -> Option<WorktreeKind> {
     }
     if name.starts_with("pinned-") {
         Some(WorktreeKind::PinnedTask)
-    } else if name.starts_with("slack-") || name.starts_with("gh-") || name.starts_with("posthog-") {
+    } else if is_run_name(name) {
         Some(WorktreeKind::WorkflowRun)
     } else {
         None
@@ -251,7 +257,7 @@ pub fn is_pinned_worktree(dir: &Path) -> bool {
     worktree_kind(dir) == Some(WorktreeKind::PinnedTask)
 }
 
-/// Whether `dir` is a workflow worktree made under `<repo>/.claude/worktrees/{slack-,gh-,posthog-}*`.
+/// Whether `dir` is a workflow run's worktree under `<repo>/.claude/worktrees/`.
 pub fn is_workflow_worktree(dir: &Path) -> bool {
     worktree_kind(dir) == Some(WorktreeKind::WorkflowRun)
 }
@@ -308,7 +314,7 @@ pub fn cleanup_worktree(dir: &Path, path: Option<&str>) -> bool {
     removed
 }
 
-/// Deletes a workflow session's managed worktree (`slack-*`, `gh-*`, `posthog-*`), its regenerable
+/// Deletes a workflow session's managed worktree (`is_run_name`), its regenerable
 /// build folders (`BUILD_DIRS`), and its temporary branch. When `force` is false, preserves any
 /// worktree with uncommitted changes or unpushed commits (`auto_archive::unpushed`). Refuses main
 /// checkouts and user-named worktrees. Idempotent when the folder is already gone.
@@ -333,10 +339,7 @@ pub fn cleanup_workflow_worktree(dir: &Path, path: Option<&str>, force: bool) ->
             let _ = run(&root, path, "git", &["worktree", "prune"]);
             true
         });
-    let safe_branch = branch.starts_with("worktree-slack-")
-        || branch.starts_with("worktree-gh-")
-        || branch.starts_with("worktree-posthog-")
-        || branch.starts_with("pinned/");
+    let safe_branch = branch.strip_prefix("worktree-").is_some_and(is_run_name) || branch.starts_with("pinned/");
     if removed && safe_branch {
         let _ = run(&root, path, "git", &["branch", "-D", &branch]);
     }
@@ -666,6 +669,18 @@ mod tests {
         assert!(wt2.exists());
         assert_eq!(cleanup_workflow_worktree(&wt2, None, true), CleanupOutcome::Removed);
         assert!(!wt2.exists());
+
+        // Each kind of run's worktree goes, with the branch claude named after it.
+        for name in ["gh-12-a1b2c3", "posthog-0199a2b3", "schedule-1794830400-a1b2c3"] {
+            let wt = named_worktree(&repo, name).unwrap();
+            git(&wt, &["push", "-q", "-u", "origin", &format!("worktree-{name}")]);
+            assert_eq!(cleanup_workflow_worktree(&wt, None, false), CleanupOutcome::Removed, "{name}");
+            assert!(!wt.exists(), "{name}");
+            assert!(!of(&repo, None).unwrap().refs.iter().any(|r| r.name == format!("worktree-{name}")), "{name}");
+        }
+        let own = named_worktree(&repo, "schedule-page").unwrap();
+        assert_eq!(cleanup_workflow_worktree(&own, None, true), CleanupOutcome::Refused, "a person's own worktree about schedules");
+        assert!(own.exists());
 
         // Main checkout and user-named worktrees are always refused.
         let manual = named_worktree(&repo, "meu-experimento").unwrap();

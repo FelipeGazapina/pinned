@@ -3,7 +3,7 @@
 const WF_TRIGGER_LABELS = {
   manual: "Manual (Run now)",
   called: "Called by another workflow",
-  schedule: "Scheduled (cron)",
+  schedule: "Schedule",
   "linear-label": "Linear label",
   "linear-status": "Linear status",
   "linear-assigned": "Linear assigned",
@@ -79,7 +79,7 @@ function wfTransferTriggerSummary(trigger) {
   const kind = trigger?.kind ?? "manual";
   const base = WF_TRIGGER_LABELS[kind] ?? kind;
   if (kind === "schedule" && trigger?.schedule?.expr) {
-    return `${base}: ${trigger.schedule.expr}${trigger.tz ? ` (${trigger.tz})` : ""}`;
+    return `${base}: ${scheduleApi().describeCron(trigger.schedule.expr)}${zoneNote(trigger)}`;
   }
   if (kind === "github-pr" && trigger?.on) {
     return `${base}: ${WF_GITHUB_PR_EVENT_LABELS[trigger.on] ?? trigger.on}`;

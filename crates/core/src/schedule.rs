@@ -2,7 +2,8 @@
 //! stores them, and its scheduler (`pinned_server::scheduler`) fires the due tasks whose action is a
 //! workflow; prompt tasks are not fired yet.
 //!
-//! `next_after` is the one place that turns a [`Schedule`] and a time zone into unix time. The hub
+//! `next_after` is the one place that turns a [`Schedule`] and a time zone into unix time, for a task
+//! and for a workflow's schedule trigger (`connectors`). The hub
 //! evaluates with `chrono-tz`: a local time that a DST change skips runs at the first valid minute
 //! after it, and a local time that happens twice runs once, at the first.
 
@@ -283,6 +284,37 @@ pub fn next_after(schedule: &Schedule, tz: &str, after: i64) -> Result<Option<i6
     }
 }
 
+/// What a schedule last settled at some time owes at a later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// No run time passed since.
+    Nothing,
+    /// The newest run time that passed and is not too late.
+    Due(i64),
+    /// Run times passed, all of them too late.
+    TooLate,
+}
+
+/// What `schedule` owes at `now`, settled up to `since`, when a run time more than `late` seconds ago
+/// is too late. Looks at no run time older than that, so an old `since` costs no more than a new one.
+pub fn owed(schedule: &Schedule, tz: &str, since: i64, now: i64, late: i64) -> Result<Owed, String> {
+    if next_after(schedule, tz, since)?.is_none_or(|first| first > now) {
+        return Ok(Owed::Nothing);
+    }
+    let mut owed = Owed::TooLate;
+    let mut at = since.max(now - late - 1);
+    while let Some(next) = next_after(schedule, tz, at)?.filter(|next| *next > at && *next <= now) {
+        owed = Owed::Due(next);
+        at = next;
+    }
+    Ok(owed)
+}
+
+/// Unix time `at` as a person in the zone `tz` reads it: "Fri 13 Nov 09:00 -03".
+pub fn local_time(tz: &str, at: i64) -> Result<String, String> {
+    Ok(parse_tz(tz)?.timestamp_opt(at, 0).single().map(|t| t.format("%a %d %b %H:%M %Z").to_string()).unwrap_or_default())
+}
+
 /// The next [`DRY_RUN_COUNT`] run times after `after`, for `save_schedule`'s dry run.
 pub fn next_runs(schedule: &Schedule, tz: &str, after: i64) -> Result<Vec<i64>, String> {
     let mut out = Vec::with_capacity(DRY_RUN_COUNT);
@@ -319,11 +351,7 @@ pub struct SaveAnswer {
 
 /// `next_runs` with each time written in the zone `tz`, for the answer to a save.
 pub fn next_run_times(schedule: &Schedule, tz: &str, after: i64) -> Result<Vec<NextRun>, String> {
-    let zone = parse_tz(tz)?;
-    Ok(next_runs(schedule, tz, after)?
-        .into_iter()
-        .map(|at| NextRun { at, local: zone.timestamp_opt(at, 0).single().map(|t| t.format("%a %d %b %H:%M %Z").to_string()).unwrap_or_default() })
-        .collect())
+    next_runs(schedule, tz, after)?.into_iter().map(|at| Ok(NextRun { at, local: local_time(tz, at)? })).collect()
 }
 
 // ---- What the hub lets a save do (0.18.2 PR 4) ----
@@ -576,6 +604,41 @@ mod tests {
             runs(&cron("30 2 * * 0"), ts(NY, "2027-03-13T12:00")),
             ["2027-03-14T03:00-04:00", "2027-03-21T02:30-04:00", "2027-03-28T02:30-04:00"]
         );
+    }
+
+    #[test]
+    fn what_a_schedule_owes_is_its_newest_time_that_is_not_too_late() {
+        let nine = cron("0 9 * * *");
+        let at = ts(SP, "2026-11-13T09:00");
+        let since = at - 3600;
+        assert_eq!(owed(&nine, SP, since, at - 1, 3600), Ok(Owed::Nothing));
+        assert_eq!(owed(&nine, SP, since, at, 3600), Ok(Owed::Due(at)));
+        assert_eq!(owed(&nine, SP, at, at + 60, 3600), Ok(Owed::Nothing), "settled up to its own time");
+        assert_eq!(owed(&nine, SP, since, at + 3600, 3600), Ok(Owed::Due(at)), "as late as it may be");
+        assert_eq!(owed(&nine, SP, since, at + 3601, 3600), Ok(Owed::TooLate));
+        assert_eq!(owed(&nine, SP, at - 30 * 86_400, at + 60, 3600), Ok(Owed::Due(at)), "a month missed owes the newest");
+        assert_eq!(owed(&cron("*/10 * * * *"), SP, at - 30 * 86_400, at + 599, 3600), Ok(Owed::Due(at)));
+        assert!(owed(&nine, "Mars/Olympus", since, at, 3600).is_err());
+    }
+
+    #[test]
+    fn a_repeated_hour_never_owes_a_time_already_settled() {
+        // New York, 2026-11-01: 01:00 to 02:00 happens twice.
+        for expr in ["* * * * *", "*/15 * * * *", "30 1 * * *", "0 * * * *"] {
+            let mut since = ts(NY, "2026-11-01T00:00");
+            let end = ts(NY, "2026-11-01T04:00");
+            let mut now = since;
+            let mut runs = vec![];
+            while now < end {
+                now += 30;
+                if let Owed::Due(at) = owed(&cron(expr), NY, since, now, 3600).unwrap() {
+                    assert!(at > since && at <= now, "{expr} at {now}");
+                    runs.push(at);
+                    since = now;
+                }
+            }
+            assert!(!runs.is_empty() && runs.windows(2).all(|pair| pair[0] < pair[1]), "{expr}: {runs:?}");
+        }
     }
 
     #[test]

@@ -24,6 +24,14 @@ test("the graph editor loads as a module that settings.js reads when it renders"
   assert.deepEqual(topLevel, ["const graphApi = () => globalThis.PinnedGraph;"]);
 });
 
+test("the schedule rule loads as a module that settings.js reads when it renders", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /<script type="module" src="schedule-rule-load.js"><\/script>/);
+  const settings = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
+  const mentions = settings.split("\n").filter((line) => /PinnedSchedule/.test(line));
+  assert.deepEqual(mentions, ["const scheduleApi = () => globalThis.PinnedSchedule;"]);
+});
+
 // Classic scripts share one global scope. A second top-level `const` of a name throws and its
 // whole file never runs, and a second `function` of a name silently replaces the first.
 test("no two classic scripts declare the same top-level name", () => {

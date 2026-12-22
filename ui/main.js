@@ -1827,6 +1827,7 @@ function disconnectHub() {
   delete machines.get(LOCAL)?.syncStopped;
   resetAgentSurface();
   if (typeof resetWorkflowAlerts === "function") resetWorkflowAlerts();
+  if (typeof resetWorkflowRuns === "function") resetWorkflowRuns();
   globalThis.pinnedTelemetry?.leave();
   render();
 }

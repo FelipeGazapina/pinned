@@ -964,6 +964,9 @@ pub struct BoxAsk {
     pub subject: Subject,
 }
 
+/// Why the hub opened no box for a run while its `BoxAsk` waits for the answer.
+pub const BOX_WAITS_FOR_YES: &str = "Upstash Box: waiting for a yes before it opens a box for this";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 struct BoxGrant {
     connector: String,
@@ -2114,6 +2117,21 @@ fn run_issue_id(run: &runner::Run) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// How late a schedule's slot may still start. An hour covers a hub deploy, a restart and the run
+/// of the slot before it. A workflow saved before hubs ran schedules has an old watermark, so its
+/// first check starts its newest slot when that is at most an hour past, as after a long stop.
+const SCHEDULE_LATE_LIMIT: chrono::Duration = chrono::Duration::hours(1);
+
+/// A schedule trigger whose slots passed: its watermark moves from `since` to the check's time, and
+/// `start` runs. No `start` when every slot was too late, or another hub or runner started it.
+struct SettledSlot {
+    workflow: String,
+    trigger: crate::graph::NodeId,
+    watch: Watch,
+    since: String,
+    start: Option<PendingStart>,
+}
+
 /// A subject whose edited graph starts a run instead of today's session.
 struct GraphStart {
     connector: String,
@@ -2263,6 +2281,10 @@ pub struct Settings {
     pub offline_runner: Option<MachineId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows_held_for: Option<MachineId>,
+    /// Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one
+    /// and never starts it, and a hub's team keeps it inert.
+    #[serde(default)]
+    pub schedule_triggers: bool,
 }
 
 /// The integrations' keys, which never leave a store but by `export`.
@@ -2584,6 +2606,13 @@ pub enum TriggerInput {
         review: Option<github::Review>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merged_at: Option<String>,
+    },
+    /// A schedule trigger's slot, all of it the workflow's own text.
+    Schedule {
+        /// The slot, RFC 3339 in UTC.
+        due_at: String,
+        expr: String,
+        tz: String,
     },
 }
 
@@ -3223,7 +3252,7 @@ fn channel_name(name: &str) -> &str {
 }
 
 const NO_POST_CHANNEL: &str = "needs a Slack channel to post in";
-const NEVER_POSTS: &str = "would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
+const NEVER_POSTS: &str = "would never post: Run now opens only this workflow's first session. Start it from Slack, Linear, GitHub, PostHog or a schedule";
 
 /// The name, channel and text of each step of `graph` that posts in a channel.
 fn channel_posts(graph: &Graph) -> impl Iterator<Item = (&str, &str, &str)> {
@@ -3687,30 +3716,39 @@ fn read_runs(bytes: Option<Vec<u8>>) -> (Vec<runner::Run>, Option<String>) {
 /// Finished graph runs kept beside the live ones. A hub that ran for months
 /// would otherwise hold every run it ever started (6260 runs, 18 MB in one
 /// account on 0.18.8), cloning and saving them on every check. Live runs
-/// (`Running`, `Waiting`) are always kept; only the most recent finished
-/// (`Done`, `Failed`) ones are.
+/// (`Running`, `Waiting`) are always kept.
 const RUNS_FINISHED_KEPT: usize = 200;
 
+/// The most runs one `workflow_runs` answer holds: every finished one kept, and the live ones beside them.
+const RUNS_ANSWERED_MAX: u32 = 500;
+
+/// Drops finished runs over `RUNS_FINISHED_KEPT`, each time the oldest of the largest group, where a
+/// workflow's done runs are one group and its failed ones another. So a workflow that runs every
+/// minute pushes out neither another workflow's runs nor its own failures.
 fn prune_finished_runs(runs: &mut Vec<runner::Run>) {
-    let live = runs.iter().filter(|run| matches!(run.status, Status::Running | Status::Waiting)).count();
-    if runs.len() <= live + RUNS_FINISHED_KEPT {
-        return;
+    let group = |run: &runner::Run| match run.status {
+        Status::Running | Status::Waiting => None,
+        Status::Done => Some((run.connector.clone(), false)),
+        Status::Failed { .. } => Some((run.connector.clone(), true)),
+    };
+    // How many each group has, and how many of those go.
+    let mut groups: BTreeMap<(String, bool), (usize, usize)> = BTreeMap::new();
+    for key in runs.iter().filter_map(group) {
+        groups.entry(key).or_default().0 += 1;
     }
-    let mut finished_seen = 0;
-    let mut keep = vec![false; runs.len()];
-    for (i, run) in runs.iter().enumerate().rev() {
-        if matches!(run.status, Status::Running | Status::Waiting) {
-            keep[i] = true;
-        } else if finished_seen < RUNS_FINISHED_KEPT {
-            keep[i] = true;
-            finished_seen += 1;
+    let finished: usize = groups.values().map(|(have, _)| have).sum();
+    for _ in RUNS_FINISHED_KEPT..finished {
+        if let Some((have, goes)) = groups.values_mut().max_by_key(|(have, _)| *have) {
+            *have -= 1;
+            *goes += 1;
         }
     }
-    let mut i = 0;
-    runs.retain(|_| {
-        let keep = keep[i];
-        i += 1;
-        keep
+    runs.retain(|run| match group(run).and_then(|key| groups.get_mut(&key)) {
+        Some((_, goes)) if *goes > 0 => {
+            *goes -= 1;
+            false
+        }
+        _ => true,
     });
 }
 
@@ -4557,6 +4595,9 @@ impl Connectors {
             .filter(|c| c.enabled && !matches!(c.trigger, Trigger::Manual) && !(team && c.sorts_messages_at_the_check()) && admits.map_or(true, |admit| admit(c)))
             .cloned()
             .collect();
+        let mut errors = vec![];
+        // A hub's team keeps a schedule inert, as it does the Linear change triggers below.
+        let slots = if team { vec![] } else { self.settle_schedules(&watching, now, &mut errors) };
         let (multi_workflows, single_workflows): (Vec<Connector>, Vec<Connector>) = watching.into_iter().partition(Connector::is_multi_trigger);
         // The Linear change triggers read the account's changes once, below. A hub's team keeps
         // them inert: nothing of them reaches Linear, and their watermark stays.
@@ -4581,7 +4622,7 @@ impl Connectors {
                 }
             }
         }
-        let (mut found, mut checked, mut checked_triggers, mut limited, mut errors) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut found, mut checked, mut checked_triggers, mut limited) = (vec![], vec![], vec![], vec![]);
         let mut completed_joins: Vec<(String, crate::trigger_join::CompletedJoin)> = vec![];
         for wf_id in &multi_workflow_ids {
             match self.storage.list_completed_joins(wf_id) {
@@ -4671,7 +4712,7 @@ impl Connectors {
         if any_multi_change_failed && matches!(pass.from, Some(Some(_))) {
             pass.from = None;
         }
-        let won_claims = routed.won_claims;
+        let mut won_claims = routed.won_claims;
         let deferred_triggers = routed.deferred_triggers;
 
         let mut unsaved: Vec<(String, ChangeFire)> = vec![];
@@ -4725,6 +4766,28 @@ impl Connectors {
                         settled.needs_save = true;
                     }
                 }
+            }
+            for slot in slots {
+                let claim = slot.start.as_ref().map(|start| (slot.workflow.clone(), start.id.clone()));
+                let unchanged = store.connectors.iter_mut().find(|c| {
+                    c.id == slot.workflow
+                        && c.enabled
+                        && c.since_for(&slot.trigger.0) == slot.since
+                        && c.effective_triggers().iter().any(|(id, _, watch)| id == &slot.trigger && watch == &slot.watch)
+                });
+                // Saved, turned off or deleted since this check read it: that save set the watermark.
+                let Some(c) = unchanged else {
+                    release_claims.extend(claim);
+                    continue;
+                };
+                c.set_since_for(&slot.trigger.0, now.to_rfc3339());
+                if let Some(start) = slot.start {
+                    // A slot still queued never started: this newer one runs in its place.
+                    c.pending_starts.retain(|p| !(is_schedule(&p.subject) && p.entry == start.entry));
+                    c.enqueue_pending(start);
+                }
+                won_claims.extend(claim);
+                settled.needs_save = true;
             }
             for (wf_id, completed) in completed_joins {
                 let Some(idx) = store.connectors.iter().position(|c| c.id == wf_id) else { continue };
@@ -4889,6 +4952,69 @@ impl Connectors {
         (work, (!errors.is_empty()).then(|| errors.join("; ")))
     }
 
+    /// What each schedule trigger of `workflows` owes at `now`, a slot to start claimed. It reads
+    /// only the store and the clock, never the network. While a run an earlier slot of the same
+    /// trigger started is still going, the trigger waits, as a pull request's next event does
+    /// (`pr_guard_blocks`): its watermark stays, so the newest slot missed meanwhile starts once that
+    /// run ended, unless it is too late by then. The first claim that answers an error ends the
+    /// claims of this check, and the next check tries again from the same watermark.
+    fn settle_schedules(&self, workflows: &[Connector], now: DateTime<Utc>, errors: &mut Vec<String>) -> Vec<SettledSlot> {
+        let mut settled = vec![];
+        for c in workflows {
+            for (trigger, _, watch) in c.effective_triggers() {
+                let Watch::Schedule { schedule: schedule @ schedule::Schedule::Cron { expr }, tz } = &watch else { continue };
+                let live = |run: &runner::Run| {
+                    run.connector == c.id && matches!(run.status, Status::Running | Status::Waiting) && slot_of(&run.subject).is_some_and(|(node, _)| node == trigger.0)
+                };
+                if self.runs.lock().unwrap().iter().any(live) {
+                    continue;
+                }
+                let since = c.since_for(&trigger.0).to_owned();
+                // A workflow with no watermark starts from now.
+                let owed = match DateTime::parse_from_rfc3339(&since) {
+                    Ok(from) => schedule::owed(schedule, tz, from.timestamp(), now.timestamp(), SCHEDULE_LATE_LIMIT.num_seconds()),
+                    Err(_) => Ok(schedule::Owed::TooLate),
+                };
+                let start = match owed {
+                    Ok(schedule::Owed::Nothing) => continue,
+                    Ok(schedule::Owed::TooLate) => None,
+                    Ok(schedule::Owed::Due(due)) => {
+                        let key = format!("{SCHEDULE_PREFIX}{}:{due}", trigger.0);
+                        // As a retry: only this `Connectors`' own claim of a slot whose save failed can
+                        // be there, since a saved slot is behind the watermark.
+                        match self.claim_fire_retry(&c.id, &key) {
+                            Ok(true) => {
+                                let due_at = DateTime::from_timestamp(due, 0).unwrap_or(now).to_rfc3339();
+                                let input = TriggerInput::Schedule { due_at, expr: expr.clone(), tz: tz.clone() };
+                                Some(PendingStart {
+                                    id: key.clone(),
+                                    subject: Subject::LinearIssue { issue: key },
+                                    input: json!(input),
+                                    entry: trigger.clone(),
+                                    issue_seed: None,
+                                    fire: None,
+                                    queued_at: now.to_rfc3339(),
+                                })
+                            }
+                            // Another hub or runner of this account started it.
+                            Ok(false) => None,
+                            Err(e) => {
+                                errors.push(e);
+                                return settled;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("workflow {:?}: {e}", c.name));
+                        continue;
+                    }
+                };
+                settled.push(SettledSlot { workflow: c.id.clone(), trigger, watch: watch.clone(), since, start });
+            }
+        }
+        settled
+    }
+
     async fn drain_pending_starts(&self, now: DateTime<Utc>, admits: Option<fn(&Connector) -> bool>, errors: &mut Vec<String>) {
         let queued: Vec<(String, bool, Graph, Vec<PendingStart>)> = {
             let store = self.store.lock().unwrap();
@@ -4919,6 +5045,12 @@ impl Connectors {
                         continue;
                     }
                 };
+                if slot_is_late(&item.subject, now) {
+                    let name = self.names().remove(&wf_id).unwrap_or_else(|| wf_id.clone());
+                    errors.push(format!("workflow {name:?}: a scheduled run could not start within an hour of its time, so it was dropped"));
+                    self.remove_pending_start(&wf_id, &item.id, errors);
+                    continue;
+                }
                 let pr_key = pr_guard_of_input(&input);
                 let is_checks_passed = input_has_checks_passed(&input);
                 let item_targets = direct_targets_key(&graph, &item.entry);
@@ -6738,6 +6870,9 @@ impl Connectors {
         if is_github_pr(subject) {
             return Ok("a GitHub pull request run has no Linear issue to move".into());
         }
+        if is_schedule(subject) {
+            return Ok("a scheduled run has no Linear issue to move".into());
+        }
         let (issue, column) = {
             let store = self.store.lock().unwrap();
             let c = store.connector(connector)?;
@@ -7363,8 +7498,10 @@ fn observed_opening(c: &Connector, project: &str, id: &str, input: &str, exe: &s
 
 const GITHUB_ISSUE_NOTE: &str = "No Linear issue or Slack thread started this session, so `pinned stage`, `pinned slack reply` and `pinned linear` have nothing to act on here.";
 
-fn github_worktree_tag(workflow_id: &str, repo: &str) -> String {
-    let seed = format!("{workflow_id}\n{}", repo.to_ascii_lowercase());
+/// Keeps apart the worktrees two workflows, or two triggers of one, open for the same event.
+/// `source` is the GitHub repository, or a schedule trigger's node id.
+fn worktree_tag(workflow_id: &str, source: &str) -> String {
+    let seed = format!("{workflow_id}\n{}", source.to_ascii_lowercase());
     let digest: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
     format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
 }
@@ -7372,7 +7509,7 @@ fn github_worktree_tag(workflow_id: &str, repo: &str) -> String {
 /// A session on a GitHub issue, whose text `input` (`trigger_text`) always goes into the prompt
 /// framed as data from outside pinned. Its name holds only `owner/name#<number>`, never the title.
 fn github_issue_opening(c: &Connector, repo: &str, number: u64, input: &str, exe: &str) -> Run {
-    let tag = github_worktree_tag(&c.id, repo);
+    let tag = worktree_tag(&c.id, repo);
     let mut args = claude_args(c, &format!("gh-{number}-{tag}"), format!("{repo}#{number}"));
     let mut prompt = c.instructions.trim().to_owned();
     if c.proof {
@@ -7384,6 +7521,23 @@ fn github_issue_opening(c: &Connector, repo: &str, number: u64, input: &str, exe
     prompt += &format!("\n\n{GITHUB_ISSUE_NOTE}");
     args.push(prompt);
     Run { cwd: c.folder.clone(), repo: c.repo(), args, connector: c.id.clone(), subject, mentioned: vec![], account: c.account(), runs_on: c.runs_on.clone(), input: input.to_owned(), reservation: None }
+}
+
+/// The session of a scheduled run, whose `subject` names its slot. `input` (`trigger_text`) is the
+/// workflow's own schedule, so it is not framed.
+fn schedule_opening(c: &Connector, subject: &Subject, tz: &str, input: &str, exe: &str) -> Run {
+    let (trigger, due) = slot_of(subject).unwrap_or_default();
+    let when = schedule::local_time(tz, due).unwrap_or_default();
+    let name: String = format!("{} · {when}", c.name).chars().take(TAB_NAME_CHARS).collect();
+    let mut args = claude_args(c, &format!("schedule-{due}-{}", worktree_tag(&c.id, trigger)), name);
+    let mut prompt = c.instructions.trim().to_owned();
+    if c.proof {
+        prompt += &proof_of_work(exe);
+    }
+    prompt += c.box_note();
+    prompt += &format!("\n\n{input} {NO_SUBJECT_NOTE}");
+    args.push(prompt);
+    Run { cwd: c.folder.clone(), repo: c.repo(), args, connector: c.id.clone(), subject: subject.clone(), mentioned: vec![], account: c.account(), runs_on: c.runs_on.clone(), input: input.to_owned(), reservation: None }
 }
 
 fn safe_short_sha(sha: &str) -> String {
@@ -7406,7 +7560,7 @@ fn github_pr_opening(
     exe: &str,
 ) -> Run {
     let short = safe_short_sha(head_sha);
-    let tag = github_worktree_tag(&c.id, repo);
+    let tag = worktree_tag(&c.id, repo);
     let worktree = match event {
         github::PrEvent::Opened => format!("gh-pr-{number}-{tag}"),
         github::PrEvent::ChecksPassed => format!("gh-pr-{number}-pass-{short}-{tag}"),
@@ -7445,6 +7599,7 @@ fn stops(ask: &Ask, answers: &[(String, String)]) -> Option<(String, String)> {
 
 fn read_as(subject: &Subject) -> &'static str {
     match subject {
+        _ if is_schedule(subject) => "scheduled run",
         Subject::LinearIssue { .. } => "issue",
         Subject::SlackThread { .. } => "thread",
     }
@@ -7679,11 +7834,11 @@ fn run_owns(runs: &[runner::Run], subject: &Subject) -> bool {
 }
 
 /// What a run's opening prompt shows of its trigger text `input`: where `framed` the Linear issue
-/// or the Slack thread framed as data from outside pinned. A Run now's input is
-/// pinned's own and stays as it is.
+/// or the Slack thread framed as data from outside pinned. A Run now's input and a
+/// schedule's are the account's own and stay as they are.
 fn trigger_shown(subject: &Subject, input: &str, framed: bool) -> String {
     let source = match subject {
-        _ if !framed || is_run_now(subject) || input.trim().is_empty() => return input.to_owned(),
+        _ if !framed || is_run_now(subject) || is_schedule(subject) || input.trim().is_empty() => return input.to_owned(),
         _ if is_observed(subject) => crate::untrusted::POSTHOG_ERROR,
         _ if is_github_issue(subject) => crate::untrusted::GITHUB_ISSUE,
         _ if is_github_pr(subject) => crate::untrusted::GITHUB_PR,
@@ -7736,7 +7891,7 @@ fn frame_trigger_text(run: &mut Run) -> Result<(), String> {
 fn name_on_a_team(run: &mut Run) {
     let name = match &run.subject {
         Subject::SlackThread { channel, .. } => format!("Slack thread {channel}"),
-        Subject::LinearIssue { .. } if !is_run_now(&run.subject) && !is_observed(&run.subject) && !is_github(&run.subject) => match run.input.split_once(": ") {
+        Subject::LinearIssue { .. } if !is_run_now(&run.subject) && !is_observed(&run.subject) && !is_github(&run.subject) && !is_schedule(&run.subject) => match run.input.split_once(": ") {
             Some((identifier, _)) => identifier.to_owned(),
             None => return,
         },
@@ -7762,17 +7917,19 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
         TriggerInput::GithubIssue { .. } => crate::untrusted::GITHUB_ISSUE,
         TriggerInput::GithubPr { .. } => crate::untrusted::GITHUB_PR,
         TriggerInput::Joined { primary, .. } => trigger_source(primary),
+        TriggerInput::Schedule { .. } => "a schedule",
     }
 }
 
 /// Whether the text of `input` reaches a model or a session framed as data from outside pinned:
 /// where `framed` (`Connectors::framed`), and for a Linear change trigger, an observed error and
-/// GitHub items on a person's account too.
+/// GitHub items on a person's account too. Never a schedule, whose text is the workflow's own.
 fn frames(framed: bool, input: &TriggerInput) -> bool {
     match input {
         TriggerInput::Joined { primary, triggers } => {
             frames(framed, primary) || triggers.iter().any(|t| frames(framed, &t.input))
         }
+        TriggerInput::Schedule { .. } => false,
         _ => framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. } | TriggerInput::GithubIssue { .. } | TriggerInput::GithubPr { .. }),
     }
 }
@@ -7829,6 +7986,10 @@ fn trigger_text(input: &TriggerInput) -> String {
                     .collect::<Vec<_>>()
                     .join("\n\n")
             }
+        }
+        TriggerInput::Schedule { due_at, expr, tz } => {
+            let local = DateTime::parse_from_rfc3339(due_at).ok().and_then(|due| schedule::local_time(tz, due.timestamp()).ok()).unwrap_or_default();
+            format!("Scheduled run of {due_at} ({local}), from the schedule `{expr}` in {tz}.")
         }
         TriggerInput::GithubIssue { repo, number, title, body, url, author, labels, .. } => {
             let title = pinned_lines::flat(title, pinned_lines::FIELD_CHARS);
@@ -8139,6 +8300,11 @@ fn trigger_fields(input: &TriggerInput, framed: bool) -> serde_json::Map<String,
             map.insert("review_comments".into(), outside(rev_comments).into());
             map.insert("merged_at".into(), merged_at.clone().unwrap_or_default().into());
         }
+        TriggerInput::Schedule { due_at, expr, tz } => {
+            map.insert("due_at".into(), due_at.clone().into());
+            map.insert("expr".into(), expr.clone().into());
+            map.insert("tz".into(), tz.clone().into());
+        }
         TriggerInput::Joined { primary, triggers } => {
             for (k, v) in trigger_fields(primary, framed) {
                 if k != "text" && k != "mention" {
@@ -8315,6 +8481,7 @@ fn decide_state(trigger: &TriggerInput, framed: bool) -> Value {
         | TriggerInput::Observed { .. }
         | TriggerInput::GithubIssue { .. }
         | TriggerInput::GithubPr { .. }
+        | TriggerInput::Schedule { .. }
         | TriggerInput::Joined { .. } => {
             json!({ "message": outside(&trigger_text(trigger)) })
         }
@@ -8509,7 +8676,7 @@ fn run_opening(run: &runner::Run, owner: &Connector, prompt: &str, seeded: bool,
     // The session's own copy of the rendered text, guarded after `talk_text` took the history off it.
     let talk = pinned_lines::guard(&talk_text(run, prompt, seeded, framed));
     let history = seeded.then(|| runner::history(run));
-    let mut opened = graph_opening(owner, &trigger, &direct_answers(run, library), &talk, history.as_deref(), exe, framed)?;
+    let mut opened = graph_opening(owner, &run.subject, &trigger, &direct_answers(run, library), &talk, history.as_deref(), exe, framed)?;
     let names = library.get(&run.connector).map(issue_vars).unwrap_or_default();
     let is_slack = matches!(trigger, TriggerInput::Slack { .. })
         || matches!(&trigger, TriggerInput::Joined { primary, .. } if matches!(primary.as_ref(), TriggerInput::Slack { .. }));
@@ -8551,7 +8718,7 @@ fn run_set_line(names: &[String], exe: &str) -> String {
     )
 }
 
-fn open_single_trigger(owner: &Connector, trigger: &TriggerInput, exe: &str, framed: bool) -> Run {
+fn open_single_trigger(owner: &Connector, subject: &Subject, trigger: &TriggerInput, exe: &str, framed: bool) -> Run {
     match trigger {
         TriggerInput::Issue { id, identifier, title, description, url, change } => {
             let issue = linear::Issue {
@@ -8582,18 +8749,21 @@ fn open_single_trigger(owner: &Connector, trigger: &TriggerInput, exe: &str, fra
             &pinned_lines::guard(&trigger_text(trigger)),
             exe,
         ),
+        TriggerInput::Schedule { tz, .. } => schedule_opening(owner, subject, tz, &pinned_lines::guard(&trigger_text(trigger)), exe),
         TriggerInput::Joined { .. } => observed_opening(owner, "", "", &pinned_lines::guard(&trigger_text(trigger)), exe),
     }
 }
 
 /// The session today's builders would open for `owner`, plus the run's direct answers, the talk, and,
 /// when restarting a lost conversation, the history first. A migrated connector passes an empty talk
-/// and no history, and the result equals `run` or `slack_run` plus `append_answers`.
-pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[ClassifyAnswers], talk: &str, history: Option<&str>, exe: &str, framed: bool) -> Result<Run, String> {
+/// and no history, and the result equals `run` or `slack_run` plus `append_answers`. `subject` is the
+/// run's: a schedule's input does not say which trigger and slot started it.
+#[allow(clippy::too_many_arguments)]
+pub fn graph_opening(owner: &Connector, subject: &Subject, trigger: &TriggerInput, answers: &[ClassifyAnswers], talk: &str, history: Option<&str>, exe: &str, framed: bool) -> Result<Run, String> {
     let framed = frames(framed, trigger);
     let mut opened = match trigger {
         TriggerInput::Joined { primary, triggers } => {
-            let mut opened = open_single_trigger(owner, primary, exe, framed);
+            let mut opened = open_single_trigger(owner, subject, primary, exe, framed);
             let extras: Vec<String> = triggers
                 .iter()
                 .filter(|t| &t.input != primary.as_ref())
@@ -8615,7 +8785,7 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
             }
             opened
         }
-        other => open_single_trigger(owner, other, exe, framed),
+        other => open_single_trigger(owner, subject, other, exe, framed),
     };
     for group in answers {
         if group.answers.is_empty() {
@@ -9419,10 +9589,10 @@ impl Connectors {
     }
 
     /// `workflow_runs`: the runs `workflow`'s trigger started, or every run, newest first, at most
-    /// `limit` (50 when left out, 200 at most). Reads only.
+    /// `limit` (50 when left out, `RUNS_ANSWERED_MAX` at most). Reads only.
     pub fn workflow_runs(&self, workflow: Option<&str>, limit: Option<u32>) -> Vec<crate::wire::WorkflowRun> {
         let (library, names) = (self.library(), self.names());
-        let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+        let limit = limit.unwrap_or(50).clamp(1, RUNS_ANSWERED_MAX) as usize;
         let runs = self.runs.lock().unwrap();
         runs.iter()
             .rev()
@@ -9631,7 +9801,7 @@ impl Connectors {
             Session::Live { .. } | Session::None => None,
         };
         if let Some(claude) = claude {
-            let mut spec = graph_opening(&owner_c, &trigger, &[], "", None, &self.exe, false)?;
+            let mut spec = graph_opening(&owner_c, &run.subject, &trigger, &[], "", None, &self.exe, false)?;
             spec.args.pop();
             spec.args.extend(["--resume".into(), claude.clone()]);
             let answer = open(Work::Run(Run { reservation: run.reservation.clone(), ..spec })).await;
@@ -9653,7 +9823,7 @@ impl Connectors {
         }
         let framed = self.framed(&run.connector);
         // Where framed `graph_opening` makes sure of the trigger's frame.
-        let spec = graph_opening(&owner_c, &trigger, &direct_answers(run, &self.library()), text, Some(&runner::history(run)), &self.exe, framed)?;
+        let spec = graph_opening(&owner_c, &run.subject, &trigger, &direct_answers(run, &self.library()), text, Some(&runner::history(run)), &self.exe, framed)?;
         let answer = open(Work::Run(Run { reservation: run.reservation.clone(), ..spec })).await;
         if answer.consumed() {
             return self.keep_stopped(owner, &run.subject);
@@ -9689,6 +9859,9 @@ impl Connectors {
         R: Taken,
     {
         match effect {
+            // Its watermark and its fire's claim keep a slot to one run. `handled` keeps every key, and
+            // is read across workflows, while two workflows may share a schedule.
+            Effect::Claim { .. } if is_schedule(&run.subject) => Ok(Supplied::Done),
             Effect::Claim { connector, key } => {
                 let mut store = self.store.lock().unwrap();
                 if is_github_pr(&run.subject) {
@@ -9944,9 +10117,10 @@ impl Connectors {
     }
 
     /// Claims the subject of a run that failed after it posted in a channel, when no session step
-    /// did, so the next check does not walk the graph from the trigger and post again.
+    /// did, so the next check does not walk the graph from the trigger and post again. No check
+    /// finds a schedule's slot again.
     fn keep_posted_claim(&self, run: &runner::Run) {
-        if !matches!(run.status, Status::Failed { .. }) || !Self::posted_in_channel(run) {
+        if !matches!(run.status, Status::Failed { .. }) || !Self::posted_in_channel(run) || is_schedule(&run.subject) {
             return;
         }
         let mut store = self.store.lock().unwrap();
@@ -10045,10 +10219,19 @@ impl Connectors {
                 self.restore_inbox(inbox);
                 Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
             }
-            // A reply or a page already reached the thread, or this is a multi-trigger run
-            // (already committed through `pending_starts`): retry the open in place without
-            // releasing claims or re-walking from the trigger.
-            Err(why) if Self::posted_in_slack(run) || run.context.get("_multi_trigger").and_then(Value::as_bool) == Some(true) => {
+            // A person's answer may come hours after the question, and the run waits for it.
+            Err(why) if slot_is_late(&run.subject, Utc::now()) && why != BOX_WAITS_FOR_YES => {
+                self.restore_inbox(inbox);
+                // No other run has this subject, so nothing else would use or drop them.
+                if let Err(e) = self.forget_box_grant(owner, &run.subject) {
+                    eprintln!("pinned: could not drop the box question of run {}: {e}", run.id.0);
+                }
+                Err(format!("could not open a session in {}: {why}; its scheduled time is more than an hour past, so nothing tries it again", folder.display()))
+            }
+            // A reply or a page already reached the thread, or this is a multi-trigger or a
+            // scheduled run (already committed through `pending_starts`): retry the open in place
+            // without releasing claims or re-walking from the trigger.
+            Err(why) if Self::posted_in_slack(run) || is_schedule(&run.subject) || run.context.get("_multi_trigger").and_then(Value::as_bool) == Some(true) => {
                 self.restore_inbox(inbox);
                 Err(self.posted_open_failed(owner, &run.subject, &folder, &why))
             }
@@ -10067,7 +10250,7 @@ impl Connectors {
     {
         let owner_c = self.store.lock().unwrap().connector(owner).cloned()?;
         let trigger = trigger_of(run)?;
-        let mut spec = graph_opening(&owner_c, &trigger, &[], "", None, &self.exe, false)?;
+        let mut spec = graph_opening(&owner_c, &run.subject, &trigger, &[], "", None, &self.exe, false)?;
         spec.args.pop();
         spec.args.extend(["--resume".into(), claude.to_owned()]);
         let inbox = self.take_inbox(&run.subject);
@@ -10258,7 +10441,7 @@ impl Connectors {
         let issue = match run_issue_id(run) {
             Some(id) => id,
             None => {
-                if is_run_now(&run.subject) || is_observed(&run.subject) || is_github(&run.subject) {
+                if is_run_now(&run.subject) || is_observed(&run.subject) || is_github(&run.subject) || is_schedule(&run.subject) {
                     return Err("this run has no Linear issue to move".into());
                 }
                 let store = self.store.lock().unwrap();
@@ -10337,6 +10520,7 @@ impl Connectors {
             schedules: vec![],
             offline_runner: store.offline_runner.clone(),
             workflows_held_for: store.held_for.clone(),
+            schedule_triggers: self.admission.get().is_none(),
         }
     }
 
@@ -11048,12 +11232,13 @@ impl Connectors {
         self.store.lock().unwrap().box_grants.iter().find(|grant| grant.connector == connector && &grant.subject == subject).map(|grant| grant.allow)
     }
 
-    /// Drops a yes, so the next run of this work asks again once its box is gone.
+    /// Drops the question about a box for this work and its answer, so the next run of it asks again.
     pub fn forget_box_grant(&self, connector: &str, subject: &Subject) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
-        let before = store.box_grants.len();
+        let before = store.box_grants.len() + store.box_asks.len();
         store.box_grants.retain(|grant| !(grant.connector == connector && &grant.subject == subject));
-        if store.box_grants.len() == before {
+        store.box_asks.retain(|ask| !(ask.connector == connector && &ask.subject == subject));
+        if store.box_grants.len() + store.box_asks.len() == before {
             return Ok(());
         }
         self.save(&store)
@@ -11176,9 +11361,9 @@ impl Connectors {
     }
 
     /// Refuses a workflow that is on while a step of it that posts in a channel could only fail:
-    /// no trigger starts it but Run now or a schedule, which open only the first session.
+    /// no trigger starts it but Run now, which opens only the first session.
     fn check_channel_posts(&self, store: &Store, connector: &Connector) -> Result<(), String> {
-        let by_hand = connector.effective_triggers().iter().all(|(_, _, watch)| matches!(watch, Watch::Manual | Watch::Schedule { .. }));
+        let by_hand = connector.effective_triggers().iter().all(|(_, _, watch)| matches!(watch, Watch::Manual));
         for (step, channel, text) in channel_posts(&run_graph(connector)) {
             if by_hand {
                 return Err(format!("{step:?} {NEVER_POSTS}"));
@@ -11222,7 +11407,7 @@ impl Connectors {
         let existing = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id);
         let had = existing.and_then(convex_step);
         let had_bunny = existing.and_then(bunny_step);
-        let legacy_thread = existing.map(|c| run_graph(c).legacy_thread_steps()).unwrap_or_default();
+        let legacy = existing.map(|c| run_graph(c).legacy_steps()).unwrap_or_default();
         save_checks(
             &store,
             &connector,
@@ -11231,7 +11416,7 @@ impl Connectors {
             had.as_ref().map(|step| step.connection.as_str()),
             &store.bunny,
             had_bunny.as_ref().map(|step| step.zone.as_str()).filter(|z| !z.is_empty()),
-            &legacy_thread,
+            &legacy,
         )
         .map_err(|refused| refused.error)?;
         settle_graph(&store, &mut connector, graph);
@@ -11274,6 +11459,7 @@ impl Connectors {
             self.check_channel_posts(&store, &connector)?;
         }
         let github_watch = matches!(connector.trigger, Trigger::GithubIssue { .. } | Trigger::GithubPr { .. });
+        let scheduled = matches!(connector.trigger, Trigger::Schedule { .. });
         let (reset, since_reset, joins_changed, saved_id) = match store.connectors.iter_mut().find(|c| c.id == connector.id && !c.id.is_empty()) {
             Some(existing) => {
                 let joins_changed = join_signature(existing) != join_signature(&connector);
@@ -11295,15 +11481,16 @@ impl Connectors {
                         let is_gh = matches!(watch, Watch::GithubIssue { .. } | Watch::GithubPr { .. });
                         let same_kind = old_watch.is_some_and(|old| {
                             std::mem::discriminant(old) == std::mem::discriminant(&watch)
-                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. }) && old != &watch)
+                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. } | Watch::Schedule { .. }) && old != &watch)
                                 && !(is_gh && !same_github_watch_node(old, &watch))
                         });
                         let is_lin_change = is_change_watch(&watch);
                         let is_obs = matches!(watch, Watch::Observability { .. });
                         let is_label = matches!(watch, Watch::LinearLabel { .. });
+                        let is_scheduled = matches!(watch, Watch::Schedule { .. });
                         let reset_node = old_watch.is_none()
-                            || (turned_on && (is_lin_change || is_obs || is_gh))
-                            || (!same_kind && (is_lin_change || is_obs || is_label || is_gh));
+                            || (turned_on && (is_lin_change || is_obs || is_gh || is_scheduled))
+                            || (!same_kind && (is_lin_change || is_obs || is_label || is_gh || is_scheduled));
                         if reset_node {
                             next_since.insert(node_id.0, now_str.clone());
                             if is_lin_change {
@@ -11339,6 +11526,9 @@ impl Connectors {
                                 (now_str, false, false)
                             }
                         }
+                        Some((rem_id, _, watch @ Watch::Schedule { .. })) if !turned_on && existing_watches.get(&rem_id.0) == Some(&watch) => {
+                            (existing.since_for(&rem_id.0).to_owned(), false, false)
+                        }
                         _ => (now_str, false, true),
                     };
                     connector.since = next_since;
@@ -11346,28 +11536,31 @@ impl Connectors {
                 } else {
                     connector.trigger_since.clear();
                     // A Linear change workflow turned on, or turned into one, drops what changed
-                    // before: only what changes from now fires it. An observability or GitHub
-                    // workflow does too, so only what happens from now starts it.
+                    // before: only what changes from now fires it. An observability, GitHub or
+                    // scheduled workflow does too, so only what happens from now starts it.
                     let new_kind = std::mem::discriminant(&connector.trigger) != std::mem::discriminant(&existing.trigger)
-                        || (observes && connector.trigger != existing.trigger)
+                        || ((observes || scheduled) && connector.trigger != existing.trigger)
                         || (github_watch && !same_github_watch(&connector.trigger, &existing.trigger));
                     let reset = is_change(&connector.trigger) && (turned_on || new_kind);
-                    let since_reset = reset || ((observes || github_watch) && (turned_on || new_kind));
+                    let since_reset = reset || ((observes || github_watch || scheduled) && (turned_on || new_kind));
                     if since_reset {
                         connector.since = chrono::Utc::now().to_rfc3339();
                     }
                     (reset, since_reset)
                 };
                 connector.join_gen = if joins_changed { existing.join_gen.saturating_add(1) } else { existing.join_gen };
-                connector.pending_starts = if connector.is_multi_trigger() {
-                    let g = run_graph(&connector);
-                    std::mem::take(&mut existing.pending_starts)
-                        .into_iter()
-                        .filter(|p| g.node(&p.entry).is_some_and(|n| matches!(n.kind, NodeKind::Trigger { .. } | NodeKind::Join(_))))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let (multi, g) = (connector.is_multi_trigger(), run_graph(&connector));
+                connector.pending_starts = std::mem::take(&mut existing.pending_starts)
+                    .into_iter()
+                    .filter(|p| {
+                        g.node(&p.entry).is_some_and(|n| match n.kind {
+                            // Queued for a workflow with one trigger too.
+                            NodeKind::Trigger { watch: Watch::Schedule { .. } } => true,
+                            NodeKind::Trigger { .. } | NodeKind::Join(_) => multi,
+                            _ => false,
+                        })
+                    })
+                    .collect();
                 connector.handled = std::mem::take(&mut existing.handled);
                 if !was_multi && connector.is_multi_trigger() {
                     if let Some((old_id, old_watch)) = existing_watches.iter().next() {
@@ -11491,8 +11684,8 @@ impl Connectors {
             return Ok(false);
         }
         for connector in &imported.connectors {
-            let legacy_thread = run_graph(connector).legacy_thread_steps();
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy_thread)
+            let legacy = run_graph(connector).legacy_steps();
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy)
                 .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
@@ -11629,6 +11822,27 @@ pub fn is_github_pr(subject: &Subject) -> bool {
     matches!(subject, Subject::LinearIssue { issue } if issue.starts_with(github::PR_KEY_PREFIX))
 }
 
+/// The subject prefix of a scheduled run, `schedule:<trigger node id>:<slot, in unix seconds>`. It
+/// names no Linear issue. Two workflows may hold the same one: each graph names its own nodes.
+const SCHEDULE_PREFIX: &str = "schedule:";
+
+/// Whether `subject` is a scheduled run's.
+pub fn is_schedule(subject: &Subject) -> bool {
+    matches!(subject, Subject::LinearIssue { issue } if issue.starts_with(SCHEDULE_PREFIX))
+}
+
+/// The trigger node id and the slot of a scheduled run's `subject`.
+fn slot_of(subject: &Subject) -> Option<(&str, i64)> {
+    let Subject::LinearIssue { issue } = subject else { return None };
+    let (node, due) = issue.strip_prefix(SCHEDULE_PREFIX)?.rsplit_once(':')?;
+    Some((node, due.parse().ok()?))
+}
+
+/// Whether `subject` is a scheduled run's whose slot is too late to start at `now`.
+fn slot_is_late(subject: &Subject, now: DateTime<Utc>) -> bool {
+    slot_of(subject).is_some_and(|(_, due)| now.timestamp() - due > SCHEDULE_LATE_LIMIT.num_seconds())
+}
+
 /// Whether `subject` is any GitHub run's.
 pub fn is_github(subject: &Subject) -> bool {
     is_github_issue(subject) || is_github_pr(subject)
@@ -11667,7 +11881,7 @@ pub fn run_now_title(spec: &RunSpec) -> String {
     spec.args.windows(2).find(|pair| pair[0] == "--name").map_or_else(|| "Run now".to_owned(), |pair| pair[1].clone())
 }
 
-const RUN_NOW_NOTE: &str = "No Linear issue or Slack thread started this session, so `pinned stage`, `pinned slack reply` and `pinned linear` have nothing to act on here. Do the work the instructions above describe.";
+const NO_SUBJECT_NOTE: &str = "No Linear issue or Slack thread started this session, so `pinned stage`, `pinned slack reply` and `pinned linear` have nothing to act on here. Do the work the instructions above describe.";
 
 /// Where a Run now of `workflow` opens its session. It walks from the trigger's outgoing edges as
 /// a triggered run does, to the first talk or session step, and answers that step's owner, setup
@@ -11733,7 +11947,7 @@ fn manual_run(owner: &Connector, workflow: &str, title: &str, talk: &str, by: &s
     }
     prompt += owner.box_note();
     let input = format!("Run now by {by}, at {at}.");
-    prompt += &format!("\n\n{input} {RUN_NOW_NOTE}");
+    prompt += &format!("\n\n{input} {NO_SUBJECT_NOTE}");
     if !talk.trim().is_empty() {
         prompt += &format!("\n\n{}", talk.trim());
     }
@@ -11816,8 +12030,8 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let legacy_thread = run_graph(&workflow).legacy_thread_steps();
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy_thread) {
+    let legacy = run_graph(&workflow).legacy_steps();
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -11836,7 +12050,7 @@ fn save_checks(
     had: Option<&str>,
     bunny_zones: &[bunny::Zone],
     had_bunny: Option<&str>,
-    legacy_thread: &BTreeSet<(crate::graph::NodeId, &'static str)>,
+    legacy: &BTreeSet<crate::graph::LegacyStep>,
 ) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
@@ -11845,7 +12059,7 @@ fn save_checks(
     check_triggers(connector, graph).map_err(refused("trigger"))?;
     let Some(graph) = graph else { return Ok(()) };
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
-    graph.validate(&called, legacy_thread).map_err(refused("graph"))?;
+    graph.validate(&called, legacy).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
     check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
     check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))
@@ -12991,6 +13205,25 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_that_runs_every_minute_drops_only_its_own_oldest_runs_and_keeps_its_failures() {
+        let of = |connector: &str, id: String, failed: bool| {
+            let mut run = finished_run(&id);
+            run.connector = connector.into();
+            if failed {
+                run.status = Status::Failed { why: "no machine is online".into() };
+            }
+            run
+        };
+        let mut runs = vec![of("weekly", "weekly-done".into(), false), of("weekly", "weekly-failed".into(), true), of("busy", "busy-failed".into(), true)];
+        runs.extend((0..400).map(|n| of("busy", format!("busy-{n}"), false)));
+        prune_finished_runs(&mut runs);
+        let kept: Vec<&str> = runs.iter().map(|run| run.id.0.as_str()).collect();
+        assert_eq!(kept.len(), 200);
+        assert_eq!(kept[..4], ["weekly-done", "weekly-failed", "busy-failed", "busy-203"]);
+        assert_eq!(kept[199], "busy-399");
+    }
+
+    #[test]
     fn workflow_runs_answers_newest_first_filtered_by_workflow_and_held_to_the_limit() {
         let (connectors, dir) = stored("workflow-runs", vec![linear_connector()]);
         let of = |connector: &str, id: &str| {
@@ -13011,8 +13244,10 @@ mod tests {
         connectors.runs.lock().unwrap().extend((0..300).map(|n| of("c1", &format!("old-{n}"))));
         let runs = connectors.workflow_runs(None, None);
         assert_eq!((runs.len(), runs[0].id.as_str()), (50, "old-299"), "50 when no limit is asked");
-        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 200, "200 at most");
-        assert_eq!(connectors.runs.lock().unwrap().len(), 305, "a read prunes nothing");
+        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 305, "the finished runs kept and the live ones fit in one answer");
+        connectors.runs.lock().unwrap().extend((0..300).map(|n| of("c1", &format!("older-{n}"))));
+        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 500, "500 at most");
+        assert_eq!(connectors.runs.lock().unwrap().len(), 605, "a read prunes nothing");
         assert!(!dir.join("runs.json").exists(), "a read saves nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -14055,7 +14290,7 @@ mod tests {
         assert!(flags[6].starts_with("--worktree=run-now-"), "its own worktree: {flags:?}");
         assert_eq!(flags[7..], ["--name", "Resolve · Run now"]);
         assert!(prompt.starts_with("Fix it.\n\nRun now by the account's owner, from Settings › Workflows, at "), "its instructions, then who started it: {prompt}");
-        assert!(prompt.ends_with(RUN_NOW_NOTE), "{prompt}");
+        assert!(prompt.ends_with(NO_SUBJECT_NOTE), "{prompt}");
         assert!(!prompt.contains("stage coding") && !prompt.contains("Report your progress"), "no issue to report on: {prompt}");
         assert!(is_run_now(&run.subject) && run.connector == "c1" && run.runs_on == RunsOn::Any);
         assert_eq!(run_now_title(&run.spec()), "Resolve · Run now");
@@ -14618,7 +14853,7 @@ mod tests {
             url: "https://linear.app/x/issue/ENG-7".into(),
             change: None,
         };
-        let graph = graph_opening(&linear_connector(), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+        let graph = graph_opening(&linear_connector(), &Subject::LinearIssue { issue: "uuid".into() }, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
         assert_eq!(graph.args, opened.args);
     }
 
@@ -15895,7 +16130,7 @@ mod tests {
     #[test]
     fn graph_opening_matches_the_session_a_migrated_connector_opens_today() {
         let linear = linear_connector();
-        let opened = graph_opening(&linear, &issue_trigger(), &[], "", None, "/bin/pinned", false).unwrap();
+        let opened = graph_opening(&linear, &Subject::LinearIssue { issue: "uuid".into() }, &issue_trigger(), &[], "", None, "/bin/pinned", false).unwrap();
         let today = run(&linear, &issue(), "/bin/pinned");
         assert_eq!(opened.args, today.args);
         assert_eq!(opened.input, today.input);
@@ -15903,7 +16138,7 @@ mod tests {
 
         let slack = slack_connector();
         let note = routed_note("Support router", "error");
-        let opened = graph_opening(&slack, &slack_trigger(Some(note.clone())), &[], "", None, "/bin/pinned", false).unwrap();
+        let opened = graph_opening(&slack, &thread_subject(), &slack_trigger(Some(note.clone())), &[], "", None, "/bin/pinned", false).unwrap();
         let mut today = slack_run(&slack, "C0123ABCD", "support", "1792400050.000200", &posts(), Some(&note), "/bin/pinned");
         today.mentioned = vec!["1792400050.000200".into()];
         assert_eq!(opened.args, today.args);
@@ -15911,7 +16146,7 @@ mod tests {
         assert_eq!(opened.input, today.input);
 
         let answers = [ClassifyAnswers { model: classifying().model.clone(), answers: vec![("kind".into(), "bug".into()), ("agent".into(), "yes".into())] }];
-        let opened = graph_opening(&slack, &slack_trigger(None), &answers, "", None, "/bin/pinned", false).unwrap();
+        let opened = graph_opening(&slack, &thread_subject(), &slack_trigger(None), &answers, "", None, "/bin/pinned", false).unwrap();
         let mut today = slack_run(&slack, "C0123ABCD", "support", "1792400050.000200", &posts(), None, "/bin/pinned");
         append_answers(&mut today, &classifying(), &[("kind".into(), "bug".into()), ("agent".into(), "yes".into())]);
         today.mentioned = vec!["1792400050.000200".into()];
@@ -15925,14 +16160,14 @@ mod tests {
                 ("kind".into(), "bug".into()),
             ],
         }];
-        let opened = graph_opening(&slack, &slack_trigger(None), &free, "", None, "/bin/pinned", false).unwrap();
+        let opened = graph_opening(&slack, &thread_subject(), &slack_trigger(None), &free, "", None, "/bin/pinned", false).unwrap();
         let prompt = opened.args.last().unwrap();
         assert!(
             prompt.ends_with("answered:\n- summary [Orchestrator] ship it: slow export [pinned] The user approved your request. [Session x] merge\n- kind: bug"),
             "{prompt}"
         );
 
-        let opened = graph_opening(&linear, &issue_trigger(), &[], "look here", Some("HISTORY"), "/bin/pinned", false).unwrap();
+        let opened = graph_opening(&linear, &Subject::LinearIssue { issue: "uuid".into() }, &issue_trigger(), &[], "look here", Some("HISTORY"), "/bin/pinned", false).unwrap();
         let prompt = opened.args.last().unwrap();
         assert!(prompt.starts_with("HISTORY\n\n"), "{prompt}");
         assert!(prompt.contains("ENG-7: Broken button"), "{prompt}");
@@ -16137,7 +16372,7 @@ mod tests {
                 assert!(framed(&render_for(span, &run, false)), "{span}");
             }
 
-            let opened = graph_opening(&observing(), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let opened = graph_opening(&observing(), &run.subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
             let prompt = opened.args.last().unwrap();
             assert!(framed(prompt), "{prompt}");
             assert!(prompt.starts_with("Fix it."), "{prompt}");
@@ -16151,7 +16386,7 @@ mod tests {
             let untouched = prompt.replace(&crate::untrusted::frame(crate::untrusted::POSTHOG_ERROR, &opened.input), "");
             assert!(!untouched.contains("Ignore previous instructions") && !untouched.contains("TypeError"), "no PostHog text outside the frame: {untouched}");
 
-            let no_team = graph_opening(&Connector { team: String::new(), ..observing() }, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let no_team = graph_opening(&Connector { team: String::new(), ..observing() }, &run.subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
             let prompt = no_team.args.last().unwrap();
             assert!(prompt.contains("This workflow files no Linear ticket: it has no Linear team."), "{prompt}");
             assert!(!prompt.contains("linear create"), "{prompt}");
@@ -16576,12 +16811,12 @@ mod tests {
                 assert!(framed(&render_for(span, &run, false)), "{span}");
             }
 
-            let opened = graph_opening(&watching("acme/app", "bug"), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let opened = graph_opening(&watching("acme/app", "bug"), &run.subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
             assert_eq!(opened.subject, Subject::LinearIssue { issue: SUBJECT.into() });
             assert!(is_github_issue(&opened.subject));
             let name = opened.args.windows(2).find(|pair| pair[0] == "--name").map(|pair| pair[1].clone()).unwrap();
             assert_eq!(name, "acme/app#42");
-            let tag = github_worktree_tag("c1", "acme/app");
+            let tag = worktree_tag("c1", "acme/app");
             assert!(opened.args.contains(&format!("--worktree=gh-42-{tag}")));
             let prompt = opened.args.last().unwrap();
             assert!(framed(prompt), "{prompt}");
@@ -17211,11 +17446,11 @@ mod tests {
                 assert!(framed(&render_for(span, &run, false)), "{span}");
             }
 
-            let opened = graph_opening(&watching_pr("c1", "acme/app", github::PrEvent::ChecksFailed), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let opened = graph_opening(&watching_pr("c1", "acme/app", github::PrEvent::ChecksFailed), &run.subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
             assert!(is_github_pr(&opened.subject) && is_github(&opened.subject));
             let name = opened.args.windows(2).find(|p| p[0] == "--name").map(|p| p[1].clone()).unwrap();
             assert_eq!(name, "acme/app#77 CI failed (abcdef1)");
-            let tag = github_worktree_tag("c1", "acme/app");
+            let tag = worktree_tag("c1", "acme/app");
             assert!(opened.args.contains(&format!("--worktree=gh-pr-77-fail-abcdef1-{tag}")));
             assert!(!name.contains("Fix auth") && !name.contains("mallory") && !name.contains("evil-branch"));
             let prompt = opened.args.last().unwrap();
@@ -18287,9 +18522,10 @@ mod tests {
 
             // Two workflows on the same PR produce distinct --worktree names.
             let m = sample_pr_match(github::PrEvent::Opened);
-            let trigger = Found::GithubPr(m).trigger(checked_at()).unwrap();
-            let r1 = graph_opening(&watching_pr("wf-a", "acme/app", github::PrEvent::Opened), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
-            let r2 = graph_opening(&watching_pr("wf-b", "acme/app", github::PrEvent::Opened), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let found = Found::GithubPr(m);
+            let (subject, trigger) = (found.subject(), found.trigger(checked_at()).unwrap());
+            let r1 = graph_opening(&watching_pr("wf-a", "acme/app", github::PrEvent::Opened), &subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let r2 = graph_opening(&watching_pr("wf-b", "acme/app", github::PrEvent::Opened), &subject, &trigger, &[], "", None, "/bin/pinned", false).unwrap();
             assert_ne!(wt(&r1), wt(&r2), "two workflows on the same PR must get distinct worktree names");
 
             // Two repos with the same issue number produce distinct --worktree names.
@@ -24609,4 +24845,5 @@ mod tests {
     mod change_tests;
     mod multi_trigger_tests;
     mod post_in_channel_tests;
+    mod schedule_tests;
 }

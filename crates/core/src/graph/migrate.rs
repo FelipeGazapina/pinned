@@ -72,7 +72,7 @@ pub fn migrate(connector: &Connector) -> Graph {
         lay_decide(&mut built, column, &tails, decide);
         return built.finish();
     }
-    let no_linear_stage = matches!(connector.trigger, Trigger::Observability { .. } | Trigger::GithubIssue { .. } | Trigger::GithubPr { .. });
+    let no_linear_stage = matches!(connector.trigger, Trigger::Observability { .. } | Trigger::GithubIssue { .. } | Trigger::GithubPr { .. } | Trigger::Schedule { .. });
     if !tails.is_empty() && !no_linear_stage && !connector.columns.picked.trim().is_empty() {
         let stage = built.add("stage", "Picked", column, 0, NodeKind::StagePicked);
         built.link(&tails, &stage);
