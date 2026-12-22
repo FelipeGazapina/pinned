@@ -335,7 +335,9 @@ fn the_session_is_told_that_a_schedule_started_it_when_and_that_it_has_no_issue_
          No Linear issue or Slack thread started this session, so `pinned stage`, `pinned slack reply` and `pinned linear` have nothing to act on here. Do the work the instructions above describe."
     );
     assert_eq!(flag(&opened[0], "--name"), "Resolve · Mon 16 Nov 09:00 -03");
-    assert!(opened[0].args.contains(&format!("--worktree=schedule-{due}-{}", worktree_tag("c1", "trigger"))), "{:?}", opened[0].args);
+    let worktree = format!("schedule-{due}-{}", worktree_tag("c1", "trigger"));
+    assert!(opened[0].args.contains(&format!("--worktree={worktree}")), "{:?}", opened[0].args);
+    assert!(crate::branches::is_workflow_worktree(&std::path::Path::new("/repo/.claude/worktrees").join(&worktree)), "the cleanup knows {worktree}");
     assert_eq!(opened[0].subject, Subject::LinearIssue { issue: format!("schedule:trigger:{due}") });
     assert_eq!(block_on(connectors.stage("c1", &opened[0].subject, Stage::Coding)).as_deref(), Ok("a scheduled run has no Linear issue to move"));
     let _ = std::fs::remove_dir_all(dir);
