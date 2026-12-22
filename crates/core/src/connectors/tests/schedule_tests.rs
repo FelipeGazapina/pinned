@@ -512,9 +512,11 @@ fn a_hub_and_a_runner_of_one_account_start_one_run_between_them() {
 }
 
 #[test]
-fn a_hubs_team_starts_nothing_on_a_schedule() {
+fn a_hubs_team_starts_nothing_on_a_schedule_and_its_settings_say_so() {
     let (connectors, dir) = stored("schedule-team", vec![ending(NINE, SP, "2026-11-16T10:00:00Z")]);
+    assert!(connectors.get_settings().schedule_triggers, "a person's do start");
     connectors.set_admission(std::sync::Arc::new(TeamAdmission));
+    assert!(!connectors.get_settings().schedule_triggers);
     check_opens_none(&connectors, "2026-11-16T12:00:00Z");
     assert_eq!(dues(&connectors), Vec::<String>::new());
     assert_eq!(on_disk(&dir)["connectors"][0]["since"], "2026-11-16T10:00:00Z");

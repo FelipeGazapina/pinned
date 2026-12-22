@@ -2281,6 +2281,10 @@ pub struct Settings {
     pub offline_runner: Option<MachineId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows_held_for: Option<MachineId>,
+    /// Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one
+    /// and never starts it, and a hub's team keeps it inert.
+    #[serde(default)]
+    pub schedule_triggers: bool,
 }
 
 /// The integrations' keys, which never leave a store but by `export`.
@@ -10516,6 +10520,7 @@ impl Connectors {
             schedules: vec![],
             offline_runner: store.offline_runner.clone(),
             workflows_held_for: store.held_for.clone(),
+            schedule_triggers: self.admission.get().is_none(),
         }
     }
 

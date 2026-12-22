@@ -72128,6 +72128,11 @@
               "string",
               "null"
             ]
+          },
+          "schedule_triggers": {
+            "description": "Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one\nand never starts it, and a hub's team keeps it inert.",
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -72137,7 +72142,8 @@
           "vercel",
           "upstash",
           "connectors",
-          "checked"
+          "checked",
+          "schedule_triggers"
         ],
         "$defs": {
           "Account": {
@@ -75450,6 +75456,11 @@
               "string",
               "null"
             ]
+          },
+          "schedule_triggers": {
+            "description": "Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one\nand never starts it, and a hub's team keeps it inert.",
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -87012,6 +87023,11 @@
                   "string",
                   "null"
                 ]
+              },
+              "schedule_triggers": {
+                "description": "Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one\nand never starts it, and a hub's team keeps it inert.",
+                "type": "boolean",
+                "default": false
               }
             },
             "required": [
@@ -87021,7 +87037,8 @@
               "vercel",
               "upstash",
               "connectors",
-              "checked"
+              "checked",
+              "schedule_triggers"
             ]
           },
           "Account": {
@@ -92987,6 +93004,11 @@
                   "string",
                   "null"
                 ]
+              },
+              "schedule_triggers": {
+                "description": "Whether a workflow's schedule trigger starts runs here. A hub from before they did saves one\nand never starts it, and a hub's team keeps it inert.",
+                "type": "boolean",
+                "default": false
               }
             },
             "required": [
