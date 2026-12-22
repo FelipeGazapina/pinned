@@ -527,26 +527,34 @@ impl NodeKind {
         }
     }
 
-    /// Whether the step acts directly on a Slack thread, which non-Slack triggers cannot provide.
-    fn needs_thread(&self) -> bool {
-        self.thread_step_kind().is_some()
+    /// The step's kind when it acts on the run's Slack thread or Linear issue, which an observability or scheduled run has neither of.
+    fn thread_or_issue_step_kind(&self) -> Option<&'static str> {
+        match self {
+            NodeKind::MoveColumn { .. } => Some("move-column"),
+            NodeKind::StagePicked => Some("stage-picked"),
+            _ => self.thread_step_kind(),
+        }
     }
+}
 
-    /// Whether the step acts on the run's Slack thread or Linear issue, which an observability or scheduled run has neither of.
-    fn needs_thread_or_issue(&self) -> bool {
-        self.needs_thread() || matches!(self, NodeKind::MoveColumn { .. } | NodeKind::StagePicked)
-    }
+/// A step a stored graph holds from before a save refused it there, by its id and kind, so an older
+/// workflow can still be saved, turned off or imported and no other step can take its place.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LegacyStep {
+    /// A thread step a path reaches with a Linear issue and no Slack thread, such as Linear + Page.
+    NoThread(NodeId, &'static str),
+    /// A thread or issue step a schedule reaches, which gives neither. Its run fails there and says why.
+    OnSchedule(NodeId, &'static str),
 }
 
 impl Graph {
     /// Checks the invariants on `Graph`. `called` says whether a connector id holds a graph whose
-    /// trigger is `Watch::Called`, for `call` targets. `allow_legacy_thread_steps` lists `(id, kind)`
-    /// pairs already present in the stored graph under a Linear trigger so older workflows can still
-    /// be saved or imported. Errors name the node, for the editor.
+    /// trigger is `Watch::Called`, for `call` targets. `legacy` holds the stored graph's
+    /// `legacy_steps`. Errors name the node, for the editor.
     ///
     /// A cycle that runs through another connector's graph is rejected at save, which can see every
     /// connector. This callback only answers whether one id is a legal call target.
-    pub fn validate(&self, called: &dyn Fn(&str) -> bool, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
+    pub fn validate(&self, called: &dyn Fn(&str) -> bool, legacy: &BTreeSet<LegacyStep>) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         let mut triggers = Vec::new();
         let mut convex = None;
@@ -626,8 +634,7 @@ impl Graph {
                 }
             }
         }
-        self.check_capabilities(allow_legacy_thread_steps)?;
-        Ok(())
+        self.check_capabilities(legacy)
     }
 
     fn check_join(&self, node: &Node, join: &Join) -> Result<(), String> {
@@ -653,12 +660,17 @@ impl Graph {
         Ok(())
     }
 
-    /// Thread-only steps (`page`, `reply`, `file-issue`, `take-issue`) already reachable without a
-    /// Slack thread in a stored graph, keyed by `(id, kind)`, so older workflows (such as Linear +
-    /// Page) can still be saved, turned off, or imported without letting another step reuse the id.
-    pub fn legacy_thread_steps(&self) -> BTreeSet<(NodeId, &'static str)> {
-        let mut legacy = BTreeSet::new();
-        for (root, has_thread, has_issue, _) in self.capability_roots() {
+    /// The steps of a stored graph that `validate` lets pass again.
+    pub fn legacy_steps(&self) -> BTreeSet<LegacyStep> {
+        self.unmet_steps().into_iter().filter_map(|(step, _)| step).collect()
+    }
+
+    /// Each step some path reaches without the Slack thread or Linear issue it acts on: what a save
+    /// says of it, and the `LegacyStep` it is when a stored graph may hold it.
+    fn unmet_steps(&self) -> Vec<(Option<LegacyStep>, String)> {
+        let mut unmet = vec![];
+        for (root, has_thread, has_issue, source) in self.capability_roots() {
+            let scheduled = self.node(root).is_some_and(|node| matches!(node.kind, NodeKind::Trigger { watch: Watch::Schedule { .. } }));
             let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
             let mut stack: Vec<(NodeId, bool, bool)> = self
                 .edges
@@ -671,12 +683,22 @@ impl Graph {
                     continue;
                 }
                 let Some(node) = self.node(&id) else { continue };
+                // A Join is evaluated as its own root with the union of its inputs.
                 if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
                     continue;
                 }
-                if !thread && issue {
-                    if let Some(kind) = node.kind.thread_step_kind() {
-                        legacy.insert((node.id.clone(), kind));
+                match (thread, issue) {
+                    (true, _) => {}
+                    (false, true) => {
+                        if let Some(kind) = node.kind.thread_step_kind() {
+                            unmet.push((Some(LegacyStep::NoThread(id.clone(), kind)), format!("\"{}\" needs a Slack thread on every path into it", node.name)));
+                        }
+                    }
+                    (false, false) => {
+                        if let Some(kind) = node.kind.thread_or_issue_step_kind() {
+                            let step = scheduled.then(|| LegacyStep::OnSchedule(id.clone(), kind));
+                            unmet.push((step, format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name)));
+                        }
                     }
                 }
                 let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
@@ -685,7 +707,7 @@ impl Graph {
                 }
             }
         }
-        legacy
+        unmet
     }
 
     fn subjectless_source(watch: &Watch) -> &'static str {
@@ -732,44 +754,11 @@ impl Graph {
         roots
     }
 
-    fn check_capabilities(&self, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
-        for (root, has_thread, has_issue, source) in self.capability_roots() {
-            let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
-            let mut stack: Vec<(NodeId, bool, bool)> = self
-                .edges
-                .iter()
-                .filter(|e| &e.from == root)
-                .map(|e| (e.to.clone(), has_thread, has_issue))
-                .collect();
-            while let Some((id, thread, issue)) = stack.pop() {
-                if !visited.insert((id.clone(), thread, issue)) {
-                    continue;
-                }
-                let Some(node) = self.node(&id) else { continue };
-                // A Join is evaluated as its own root with the union of its inputs.
-                if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
-                    continue;
-                }
-                if !thread {
-                    if let Some(kind) = node.kind.thread_step_kind() {
-                        if !issue {
-                            return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
-                        }
-                        if !allow_legacy_thread_steps.contains(&(node.id.clone(), kind)) {
-                            return Err(format!("\"{}\" needs a Slack thread on every path into it", node.name));
-                        }
-                    }
-                }
-                if !thread && !issue && node.kind.needs_thread_or_issue() {
-                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
-                }
-                let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
-                for edge in self.edges.iter().filter(|e| e.from == id) {
-                    stack.push((edge.to.clone(), thread, next_issue));
-                }
-            }
+    fn check_capabilities(&self, legacy: &BTreeSet<LegacyStep>) -> Result<(), String> {
+        match self.unmet_steps().into_iter().find(|(step, _)| !step.as_ref().is_some_and(|step| legacy.contains(step))) {
+            Some((_, why)) => Err(why),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn check_switch(&self, node: &Node, switch: &Switch) -> Result<(), String> {
@@ -1396,7 +1385,7 @@ mod tests {
             nodes: vec![t_label.clone(), page],
             edges: vec![edge("t1", "out", "pg")],
         };
-        let legacy_set = legacy_linear_page.legacy_thread_steps();
+        let legacy_set = legacy_linear_page.legacy_steps();
         assert_eq!(legacy_linear_page.validate(&|_| false, &legacy_set), Ok(()));
         let swapped_kind = Graph {
             nodes: vec![t_label, node("pg", "Reply", NodeKind::Reply { text: "hi".into() })],

@@ -11384,7 +11384,7 @@ impl Connectors {
         let existing = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id);
         let had = existing.and_then(convex_step);
         let had_bunny = existing.and_then(bunny_step);
-        let legacy_thread = existing.map(|c| run_graph(c).legacy_thread_steps()).unwrap_or_default();
+        let legacy = existing.map(|c| run_graph(c).legacy_steps()).unwrap_or_default();
         save_checks(
             &store,
             &connector,
@@ -11393,7 +11393,7 @@ impl Connectors {
             had.as_ref().map(|step| step.connection.as_str()),
             &store.bunny,
             had_bunny.as_ref().map(|step| step.zone.as_str()).filter(|z| !z.is_empty()),
-            &legacy_thread,
+            &legacy,
         )
         .map_err(|refused| refused.error)?;
         settle_graph(&store, &mut connector, graph);
@@ -11661,8 +11661,8 @@ impl Connectors {
             return Ok(false);
         }
         for connector in &imported.connectors {
-            let legacy_thread = run_graph(connector).legacy_thread_steps();
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy_thread)
+            let legacy = run_graph(connector).legacy_steps();
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy)
                 .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
@@ -12007,8 +12007,8 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let legacy_thread = run_graph(&workflow).legacy_thread_steps();
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy_thread) {
+    let legacy = run_graph(&workflow).legacy_steps();
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -12027,7 +12027,7 @@ fn save_checks(
     had: Option<&str>,
     bunny_zones: &[bunny::Zone],
     had_bunny: Option<&str>,
-    legacy_thread: &BTreeSet<(crate::graph::NodeId, &'static str)>,
+    legacy: &BTreeSet<crate::graph::LegacyStep>,
 ) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
@@ -12036,7 +12036,7 @@ fn save_checks(
     check_triggers(connector, graph).map_err(refused("trigger"))?;
     let Some(graph) = graph else { return Ok(()) };
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
-    graph.validate(&called, legacy_thread).map_err(refused("graph"))?;
+    graph.validate(&called, legacy).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
     check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
     check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))

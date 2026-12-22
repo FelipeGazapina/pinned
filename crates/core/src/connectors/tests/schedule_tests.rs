@@ -298,27 +298,60 @@ fn an_account_with_only_schedules_calls_nothing_on_the_network() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn a_step_that_needs_a_thread_or_an_issue_is_refused_on_save_and_a_stored_one_still_loads() {
-    let steps = [
+/// Every step that acts on a Slack thread or a Linear issue.
+fn subject_steps() -> [NodeKind; 6] {
+    [
         NodeKind::Reply { text: "hi".into() },
         NodeKind::Page { group: "@oncall".into() },
         NodeKind::FileIssue { team: "Engineering".into(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() },
         NodeKind::TakeIssue { issue: "ENG-1".into() },
         NodeKind::MoveColumn { column: "Done".into() },
         NodeKind::StagePicked,
-    ];
-    for kind in steps {
-        let refused = flow(chain(cron(NINE, SP), vec![node("step", "Step", kind.clone()), talk()]), "2026-11-16T12:00:00Z");
-        let (connectors, dir) = stored("schedule-refused", vec![refused.clone()]);
-        assert_eq!(connectors.get_settings().connectors[0].graph, refused.graph, "{kind:?} loads");
-        assert_eq!(check(&connectors, "2026-11-16T12:01:00Z").1, None, "{kind:?} breaks no check");
-        assert_eq!(
-            connectors.save_connector(refused).err().as_deref(),
-            Some("\"Step\" needs a Slack thread or a Linear issue, which a schedule trigger does not give it"),
-            "{kind:?}"
-        );
+    ]
+}
+
+const NO_SUBJECT_ON_SCHEDULE: &str = "\"Step\" needs a Slack thread or a Linear issue, which a schedule trigger does not give it";
+
+fn with_step(watch: Watch, step: NodeKind) -> Connector {
+    flow(chain(watch, vec![node("step", "Step", step), talk()]), "2026-11-16T12:00:00Z")
+}
+
+#[test]
+fn a_step_that_needs_a_thread_or_an_issue_is_refused_on_save() {
+    for kind in subject_steps() {
+        let (connectors, dir) = stored("schedule-refused", vec![opening(NINE, "2026-11-16T12:00:00Z")]);
+        assert_eq!(connectors.save_connector(with_step(cron(NINE, SP), kind.clone())).err().as_deref(), Some(NO_SUBJECT_ON_SCHEDULE), "{kind:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_step_stored_before_that_refusal_loads_and_its_workflow_can_be_turned_off_and_imported() {
+    for kind in subject_steps() {
+        let old = with_step(cron(NINE, SP), kind.clone());
+        let (connectors, dir) = stored("schedule-old-step", vec![old.clone()]);
+        assert_eq!(connectors.get_settings().connectors[0].graph, old.graph, "{kind:?} loads");
+        assert_eq!(check(&connectors, "2026-11-16T12:01:00Z").1, None, "{kind:?} breaks no check");
+
+        let (account, account_dir) = stored("schedule-old-step-import", vec![]);
+        let beside = Connector { id: "c2".into(), name: "Beside".into(), ..opening(NINE, "2026-11-16T12:00:00Z") };
+        let export = json!(Store { connectors: vec![old.clone(), beside], ..Store::default() });
+        assert_eq!(account.import(export, Keys::default()), Ok(true), "{kind:?}");
+        assert_eq!(account.get_settings().connectors.len(), 2, "{kind:?}");
+
+        let off = connectors.save_connector(Connector { enabled: false, ..old.clone() }).unwrap();
+        assert!(!off.enabled, "{kind:?}");
+        let other = if matches!(kind, NodeKind::StagePicked) { NodeKind::MoveColumn { column: "Done".into() } } else { NodeKind::StagePicked };
+        assert_eq!(connectors.save_connector(with_step(cron(NINE, SP), other)).err().as_deref(), Some(NO_SUBJECT_ON_SCHEDULE), "another step in the place of {kind:?}");
+        let elsewhere = with_step(Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } }, kind.clone());
+        assert_eq!(
+            connectors.save_connector(elsewhere).err().as_deref(),
+            Some("\"Step\" needs a Slack thread or a Linear issue, which an observability trigger does not give it"),
+            "{kind:?} under another trigger"
+        );
+        for dir in [dir, account_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
