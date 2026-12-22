@@ -1123,7 +1123,8 @@ pub async fn stuck_boxes(hub: &Hub, account: &Arc<Account>) -> Result<Vec<StuckB
 /// delegated tasks used this UTC month. The key stays here: an error that names it is scrubbed.
 pub async fn usage(hub: &Hub, account: &Arc<Account>) -> Result<BoxUsage, String> {
     let stuck = stuck_boxes(hub, account).await?;
-    let Some(key) = hub.connectors(account).await?.box_api_key() else {
+    let connectors = hub.connectors(account).await?;
+    let Some(key) = connectors.box_api_key() else {
         return Ok(BoxUsage { stuck, ..BoxUsage::default() });
     };
     let since = upstash::month_start(unix_millis() / 1000);
@@ -1135,8 +1136,11 @@ pub async fn usage(hub: &Hub, account: &Arc<Account>) -> Result<BoxUsage, String
             let opened = hub.db.opened_boxes(account.id).await?;
             let ids: Vec<&str> = opened.iter().map(|o| o.upstash.as_str()).collect();
             (boxes, usage.others) = upstash::keep_opened(boxes, &ids, since);
+            let access = connectors.box_access();
             for row in &mut boxes {
-                row.pinned = opened.iter().find(|o| o.upstash == row.id).map(|o| PinnedBox { project: Some(project_name(o.folder.as_deref(), o.repo.as_deref())), role: o.role.clone(), machine: o.machine.clone() });
+                let own = opened.iter().find(|o| o.upstash == row.id);
+                row.keep_alive = own.is_some_and(|o| access.owns_row(&o.id));
+                row.pinned = own.map(|o| PinnedBox { project: Some(project_name(o.folder.as_deref(), o.repo.as_deref())), role: o.role.clone(), machine: o.machine.clone() });
             }
             (usage.boxes, usage.upstash) = (boxes, totals);
         }
