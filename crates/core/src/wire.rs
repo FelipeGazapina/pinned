@@ -1469,7 +1469,7 @@ pub enum HubCall {
     /// on the machine the workflow names and under the limits of its project there.
     RunWorkflow { id: String },
     /// `Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s
-    /// trigger started when it names one. No `limit` answers 50; at most 200.
+    /// trigger started when it names one. No `limit` answers 50; at most 500.
     WorkflowRuns {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow: Option<String>,

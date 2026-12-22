@@ -6619,7 +6619,7 @@
                 ]
               },
               {
-                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 200.",
+                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 500.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -23128,7 +23128,7 @@
                 ]
               },
               {
-                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 200.",
+                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 500.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -35219,7 +35219,7 @@
                 ]
               },
               {
-                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 200.",
+                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 500.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -48518,7 +48518,7 @@
                 ]
               },
               {
-                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 200.",
+                "description": "`Vec<WorkflowRun>`: the account's workflow runs, newest first, only those `workflow`'s\ntrigger started when it names one. No `limit` answers 50; at most 500.",
                 "type": "object",
                 "properties": {
                   "cmd": {

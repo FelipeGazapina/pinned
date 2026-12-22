@@ -3712,30 +3712,39 @@ fn read_runs(bytes: Option<Vec<u8>>) -> (Vec<runner::Run>, Option<String>) {
 /// Finished graph runs kept beside the live ones. A hub that ran for months
 /// would otherwise hold every run it ever started (6260 runs, 18 MB in one
 /// account on 0.18.8), cloning and saving them on every check. Live runs
-/// (`Running`, `Waiting`) are always kept; only the most recent finished
-/// (`Done`, `Failed`) ones are.
+/// (`Running`, `Waiting`) are always kept.
 const RUNS_FINISHED_KEPT: usize = 200;
 
+/// The most runs one `workflow_runs` answer holds: every finished one kept, and the live ones beside them.
+const RUNS_ANSWERED_MAX: u32 = 500;
+
+/// Drops finished runs over `RUNS_FINISHED_KEPT`, each time the oldest of the largest group, where a
+/// workflow's done runs are one group and its failed ones another. So a workflow that runs every
+/// minute pushes out neither another workflow's runs nor its own failures.
 fn prune_finished_runs(runs: &mut Vec<runner::Run>) {
-    let live = runs.iter().filter(|run| matches!(run.status, Status::Running | Status::Waiting)).count();
-    if runs.len() <= live + RUNS_FINISHED_KEPT {
-        return;
+    let group = |run: &runner::Run| match run.status {
+        Status::Running | Status::Waiting => None,
+        Status::Done => Some((run.connector.clone(), false)),
+        Status::Failed { .. } => Some((run.connector.clone(), true)),
+    };
+    // How many each group has, and how many of those go.
+    let mut groups: BTreeMap<(String, bool), (usize, usize)> = BTreeMap::new();
+    for key in runs.iter().filter_map(group) {
+        groups.entry(key).or_default().0 += 1;
     }
-    let mut finished_seen = 0;
-    let mut keep = vec![false; runs.len()];
-    for (i, run) in runs.iter().enumerate().rev() {
-        if matches!(run.status, Status::Running | Status::Waiting) {
-            keep[i] = true;
-        } else if finished_seen < RUNS_FINISHED_KEPT {
-            keep[i] = true;
-            finished_seen += 1;
+    let finished: usize = groups.values().map(|(have, _)| have).sum();
+    for _ in RUNS_FINISHED_KEPT..finished {
+        if let Some((have, goes)) = groups.values_mut().max_by_key(|(have, _)| *have) {
+            *have -= 1;
+            *goes += 1;
         }
     }
-    let mut i = 0;
-    runs.retain(|_| {
-        let keep = keep[i];
-        i += 1;
-        keep
+    runs.retain(|run| match group(run).and_then(|key| groups.get_mut(&key)) {
+        Some((_, goes)) if *goes > 0 => {
+            *goes -= 1;
+            false
+        }
+        _ => true,
     });
 }
 
@@ -9576,10 +9585,10 @@ impl Connectors {
     }
 
     /// `workflow_runs`: the runs `workflow`'s trigger started, or every run, newest first, at most
-    /// `limit` (50 when left out, 200 at most). Reads only.
+    /// `limit` (50 when left out, `RUNS_ANSWERED_MAX` at most). Reads only.
     pub fn workflow_runs(&self, workflow: Option<&str>, limit: Option<u32>) -> Vec<crate::wire::WorkflowRun> {
         let (library, names) = (self.library(), self.names());
-        let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+        let limit = limit.unwrap_or(50).clamp(1, RUNS_ANSWERED_MAX) as usize;
         let runs = self.runs.lock().unwrap();
         runs.iter()
             .rev()
@@ -13191,6 +13200,25 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_that_runs_every_minute_drops_only_its_own_oldest_runs_and_keeps_its_failures() {
+        let of = |connector: &str, id: String, failed: bool| {
+            let mut run = finished_run(&id);
+            run.connector = connector.into();
+            if failed {
+                run.status = Status::Failed { why: "no machine is online".into() };
+            }
+            run
+        };
+        let mut runs = vec![of("weekly", "weekly-done".into(), false), of("weekly", "weekly-failed".into(), true), of("busy", "busy-failed".into(), true)];
+        runs.extend((0..400).map(|n| of("busy", format!("busy-{n}"), false)));
+        prune_finished_runs(&mut runs);
+        let kept: Vec<&str> = runs.iter().map(|run| run.id.0.as_str()).collect();
+        assert_eq!(kept.len(), 200);
+        assert_eq!(kept[..4], ["weekly-done", "weekly-failed", "busy-failed", "busy-203"]);
+        assert_eq!(kept[199], "busy-399");
+    }
+
+    #[test]
     fn workflow_runs_answers_newest_first_filtered_by_workflow_and_held_to_the_limit() {
         let (connectors, dir) = stored("workflow-runs", vec![linear_connector()]);
         let of = |connector: &str, id: &str| {
@@ -13211,8 +13239,10 @@ mod tests {
         connectors.runs.lock().unwrap().extend((0..300).map(|n| of("c1", &format!("old-{n}"))));
         let runs = connectors.workflow_runs(None, None);
         assert_eq!((runs.len(), runs[0].id.as_str()), (50, "old-299"), "50 when no limit is asked");
-        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 200, "200 at most");
-        assert_eq!(connectors.runs.lock().unwrap().len(), 305, "a read prunes nothing");
+        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 305, "the finished runs kept and the live ones fit in one answer");
+        connectors.runs.lock().unwrap().extend((0..300).map(|n| of("c1", &format!("older-{n}"))));
+        assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 500, "500 at most");
+        assert_eq!(connectors.runs.lock().unwrap().len(), 605, "a read prunes nothing");
         assert!(!dir.join("runs.json").exists(), "a read saves nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
