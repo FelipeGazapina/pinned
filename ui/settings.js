@@ -1851,7 +1851,7 @@ function sentence(c) {
   const triggers = graphTriggers(c);
   if (triggers.length > 1) {
     if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Open this workflow to repair its trigger.";
-    return `When ${multiTriggerPhrase(c)}, ${who(c)} runs${where}.`;
+    return `${multiTriggerPhrase(c)}: ${who(c)} runs${where}.`;
   }
   // An unknown trigger still gets a row, so the workflow can be opened and fixed.
   if (!TRIGGERS[c.trigger?.kind]) return "Open this workflow to repair its trigger.";

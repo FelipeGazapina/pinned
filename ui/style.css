@@ -308,7 +308,8 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
   border: 1px solid var(--border); border-radius: 10px; background: rgb(var(--s-ink-rgb, 255 255 255) / 0.02); }
 .template:hover { border-color: var(--working); }
 .template .hint { display: block; margin-top: 3px; line-height: 1.4; }
-.template-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+#trigger-search { display: block; }
+.template-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 10px; }
 .template-list .template { margin: 0; }
 .trigger-group h3 { margin: 20px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .trigger-group > .template { margin: 6px 0; }
@@ -626,7 +627,8 @@ body[data-page="login"] #login { display: flex; flex-direction: column; gap: 10p
     border-bottom: 1px solid var(--border); }
   #settings-nav button { flex: none; }
   #settings-page { padding: 12px 12px 24px; }
-  .editor-bar { top: -12px; margin: -12px -12px 10px; padding: 10px 12px; }
+  .editor-bar { flex-wrap: wrap; top: -12px; margin: -12px -12px 10px; padding: 10px 12px; }
+  #settings .editor-bar input.title { flex-basis: calc(100% - 100px); }
   #projects { width: calc(100% - 16px); }
   .tab .close { visibility: visible; }
 }
