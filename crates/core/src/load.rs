@@ -157,6 +157,7 @@ pub fn machines_json(views: &[MachineView], this: Option<&str>) -> Value {
 }
 
 /// The one-minute load average per core as a percent, capped at 100.
+#[cfg(any(not(target_os = "macos"), test))]
 fn percent_of(load: f64, cpus: u32) -> u32 {
     if cpus == 0 || !load.is_finite() || load < 0.0 {
         return 0;
@@ -168,9 +169,56 @@ fn percent_of(load: f64, cpus: u32) -> u32 {
 /// disk that holds the projects.
 pub fn sample(disk: &std::path::Path, memory: Memory) -> Load {
     let cpus = std::thread::available_parallelism().ok().and_then(|n| u32::try_from(n.get()).ok());
+    #[cfg(target_os = "macos")]
+    let cpu_percent = busy_since_last_read();
+    #[cfg(not(target_os = "macos"))]
+    let cpu_percent = cpus.and_then(|cpus| load_average().map(|load| percent_of(load, cpus)));
     let Memory { total_mb: mem_total_mb, available_mb: mem_available_mb, .. } = memory;
     let (disk_total_mb, disk_free_mb) = disk_of(disk);
-    Load { cpus, cpu_percent: cpus.and_then(|cpus| load_average().map(|load| percent_of(load, cpus))), mem_total_mb, mem_available_mb, disk_total_mb, disk_free_mb }
+    Load { cpus, cpu_percent, mem_total_mb, mem_available_mb, disk_total_mb, disk_free_mb }
+}
+
+/// The ticks all cores spent in user, system, idle and nice since boot, as `host_cpu_load_info`
+/// counts them at 100 a second per core.
+#[cfg(any(target_os = "macos", test))]
+type Ticks = [u32; 4];
+
+/// The percent of the ticks between `before` and `after` that the cores spent busy. None when less
+/// than a second of one core's ticks passed, too few to tell.
+#[cfg(any(target_os = "macos", test))]
+fn busy_percent(before: Ticks, after: Ticks) -> Option<u32> {
+    let [user, system, idle, nice] = std::array::from_fn(|state| u64::from(after[state].wrapping_sub(before[state])));
+    let total = user + system + idle + nice;
+    (total >= 100).then(|| (((total - idle) * 100 + total / 2) / total) as u32)
+}
+
+/// How busy the CPU was since the last time this process read it. macOS's load average counts
+/// threads waiting on the disk and kernel_task, and reads 100% on a Mac that is 40% idle. None on
+/// the first reading, and the last answer when the hub asks again within a moment.
+#[cfg(target_os = "macos")]
+fn busy_since_last_read() -> Option<u32> {
+    static LAST: std::sync::Mutex<Option<(Ticks, Option<u32>)>> = std::sync::Mutex::new(None);
+    let now = cpu_ticks()?;
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (before, said) = last.unwrap_or((now, None));
+    let percent = busy_percent(before, now);
+    *last = Some(if percent.is_some() { (now, percent) } else { (before, said) });
+    percent.or(said)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn cpu_ticks() -> Option<Ticks> {
+    // libc marks mach_host_self deprecated in favor of the mach2 crate, which this project does not use.
+    // Each call to mach_host_self adds a reference to the host port, which overflows if taken per reading.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: mach_host_self takes no arguments.
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    let mut info = libc::host_cpu_load_info { cpu_ticks: [0; libc::CPU_STATE_MAX as usize] };
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` is the host_cpu_load_info that HOST_CPU_LOAD_INFO fills, and `count` says its size in integers.
+    let read = unsafe { libc::host_statistics(host, libc::HOST_CPU_LOAD_INFO, (&raw mut info).cast(), &mut count) } == libc::KERN_SUCCESS;
+    read.then_some(info.cpu_ticks)
 }
 
 /// How the OS rates memory pressure, from least to worst.
@@ -389,7 +437,7 @@ fn table_of(text: &str) -> Vec<Process> {
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn load_average() -> Option<f64> {
     let mut average = [0f64; 1];
     // SAFETY: the buffer holds the one sample asked for.
@@ -489,27 +537,24 @@ fn pressure_of_psi(text: &str) -> Option<Pressure> {
     })
 }
 
-/// This machine's memory now: what macOS calls free (`kern.memorystatus_level`, a percent) and its
-/// pressure, else `vm_stat`'s free pages.
+/// This machine's memory now, from `vm_stat`, its RAM, the swap in use and the pressure macOS rates.
 #[cfg(target_os = "macos")]
 pub fn memory() -> Memory {
+    let vm_stat = crate::process::command("vm_stat").output().ok().and_then(|out| String::from_utf8(out.stdout).ok()).unwrap_or_default();
     let total_mb = sysctl::<u64>(c"hw.memsize").map(|bytes| bytes / (1024 * 1024));
-    let free_percent = sysctl::<u32>(c"kern.memorystatus_level").filter(|percent| *percent <= 100);
-    let available_mb = match total_mb.zip(free_percent) {
-        Some((total, percent)) => Some(total * u64::from(percent) / 100),
-        None => available_from_vm_stat(&crate::process::command("vm_stat").output().ok().and_then(|out| String::from_utf8(out.stdout).ok()).unwrap_or_default()),
-    };
-    Memory { total_mb, available_mb, pressure: sysctl::<u32>(c"kern.memorystatus_vm_pressure_level").and_then(pressure_of), os: "macOS" }
+    let swap_mb = sysctl::<libc::xsw_usage>(c"vm.swapusage").map(|swap| swap.xsu_used / (1024 * 1024));
+    macos_memory(&vm_stat, total_mb, swap_mb, sysctl::<u32>(c"kern.memorystatus_vm_pressure_level").and_then(pressure_of))
 }
 
-/// The value of the sysctl `name`, when it is a `T`.
+/// The value of the sysctl `name`, when it is a `T`, a plain C value.
 #[cfg(target_os = "macos")]
-fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
-    let mut value = T::default();
+fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
     let mut len = std::mem::size_of::<T>();
     // SAFETY: the buffer holds one `T`, and `len` says so; a value of another size is refused below.
-    let read = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-    (read && len == std::mem::size_of::<T>()).then_some(value)
+    let read = unsafe { libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+    // SAFETY: sysctl filled the whole `T`, a C struct or integer that any bytes make.
+    (read && len == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -517,13 +562,36 @@ pub fn memory() -> Memory {
     Memory::default()
 }
 
-/// Free, inactive, speculative and purgeable pages of `vm_stat`'s output, in MB.
+/// A Mac's memory from `vm_stat`'s output, its RAM (`total_mb`), the swap in use (`swap_mb`) and
+/// the pressure macOS rates (`os`).
+///
+/// Free is the free, file-backed and purgeable pages: the kernel drops those without writing
+/// anything out. Inactive pages are not free, since on a pressed Mac most are anonymous and only
+/// compressing or swapping them frees them. Speculative pages are file-backed read-ahead, counted
+/// already.
+///
+/// macOS stays at normal pressure while the compressor fills and swap grows, so the pressure is
+/// at least warn once a quarter of the RAM is compressed or swap is in use with under a tenth of
+/// it free, and critical at two fifths compressed or under a twentieth free while swapping.
 #[cfg(any(target_os = "macos", test))]
-fn available_from_vm_stat(text: &str) -> Option<u64> {
-    let size = text.lines().next()?.split("page size of ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()?;
-    let pages = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches('.').parse::<u64>().ok());
-    let free = pages("Pages free:")? + ["Pages inactive:", "Pages speculative:", "Pages purgeable:"].into_iter().filter_map(pages).sum::<u64>();
-    Some(free * size / (1024 * 1024))
+fn macos_memory(vm_stat: &str, total_mb: Option<u64>, swap_mb: Option<u64>, os: Option<Pressure>) -> Memory {
+    let page = vm_stat.lines().next().and_then(|line| line.split("page size of ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok());
+    let pages = |key: &str| vm_stat.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches('.').parse::<u64>().ok());
+    let mb = |pages: u64| page.map(|size| pages * size / (1024 * 1024));
+    let available_mb = pages("Pages free:").zip(pages("File-backed pages:")).and_then(|(free, file)| mb(free + file + pages("Pages purgeable:").unwrap_or(0)));
+    let compressed_mb = pages("Pages occupied by compressor:").and_then(mb).unwrap_or(0);
+    let read = total_mb.filter(|total| *total > 0).zip(available_mb).map(|(total, free)| {
+        let (compressed, free) = (compressed_mb * 100 / total, free * 100 / total);
+        let swapping = swap_mb.is_some_and(|mb| mb > 0);
+        if compressed >= 40 || swapping && free < 5 {
+            Pressure::Critical
+        } else if compressed >= 25 || swapping && free < 10 {
+            Pressure::Warn
+        } else {
+            Pressure::Normal
+        }
+    });
+    Memory { total_mb, available_mb, pressure: read.max(os), os: "macOS" }
 }
 
 #[cfg(test)]
@@ -603,10 +671,128 @@ mod tests {
         assert_eq!((percent_of(2.0, 8), percent_of(30.0, 8), percent_of(1.0, 0), percent_of(f64::NAN, 4)), (25, 100, 0, 0));
     }
 
+    /// `vm_stat` built to the figures of a 16 GB MacBook Air that swapped: about 15 GB used, 7.3 GB
+    /// of it in the compressor, and the inactive pages mostly anonymous.
+    const PRESSED_VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                6100.
+Pages active:                            210000.
+Pages inactive:                          205000.
+Pages speculative:                         2400.
+Pages throttled:                              0.
+Pages wired down:                        145000.
+Pages purgeable:                           1900.
+\"Translation faults\":                 912345678.
+Pages copy-on-write:                   41234567.
+Pages zero filled:                    501234567.
+Pages reactivated:                     61234567.
+Pages purged:                           2345678.
+File-backed pages:                        58000.
+Anonymous pages:                         359400.
+Pages stored in compressor:             1380000.
+Pages occupied by compressor:            478000.
+Decompressions:                        81234567.
+Compressions:                         112345678.
+Pageins:                               21234567.
+Pageouts:                                345678.
+Swapins:                                1234567.
+Swapouts:                               2345678.
+";
+
+    fn vm_stat(free: u64, file_backed: u64, purgeable: u64, compressor: u64) -> String {
+        format!("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      {free}.\nPages purgeable:      {purgeable}.\nFile-backed pages:      {file_backed}.\nPages occupied by compressor:      {compressor}.\n")
+    }
+
     #[test]
-    fn vm_stat_pages_become_available_megabytes() {
-        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               1000.\nPages active:                             5000.\nPages inactive:                           3000.\nPages speculative:                        1000.\nPages purgeable:                           500.\n";
-        assert_eq!(available_from_vm_stat(out), Some(5500 * 16384 / (1024 * 1024)));
+    fn a_mac_that_swaps_has_its_file_cache_free_not_its_anonymous_inactive_pages() {
+        // kern.memorystatus_level read 72% here, which pinned took for 16_384 * 72 / 100 = 11_796 MB free.
+        let memory = macos_memory(PRESSED_VM_STAT, Some(16_384), Some(2_560), Some(Pressure::Normal));
+        assert_eq!(memory.available_mb, Some((6_100 + 58_000 + 1_900) / 64), "free, file-backed and purgeable pages of 16 KB, not 11_796 MB");
+        assert_eq!(memory.pressure, Some(Pressure::Critical), "the compressor holds 7.3 GB of 16 GB, whatever the OS still says");
+        assert_eq!((memory.total_mb, memory.os), (Some(16_384), "macOS"));
+    }
+
+    #[test]
+    fn a_16_gb_macbook_with_its_compressor_full_is_critical_and_nowhere_near_10_gb_free() {
+        // Measured: 115 MB free (7_360 pages), 6.3 GB in the compressor (412_900 pages), 1.13 GB of
+        // swap (1_157 MB). The file-backed (20_000) and purgeable (3_000) pages are ASSUMED, not
+        // measured. The old reading was 16_384 - (active 3.4 GB + wired 2.6 GB) = about 10_400 MB.
+        let memory = macos_memory(&vm_stat(7_360, 20_000, 3_000, 412_900), Some(16_384), Some(1_157), Some(Pressure::Normal));
+        // (7_360 + 20_000 + 3_000) pages = 30_360 pages / 64 per MB.
+        assert_eq!(memory.available_mb, Some(474));
+        assert!(memory.available_mb.unwrap() <= 4_198, "the Orchestrator's 4.1 GB ceiling");
+        assert!(memory.available_mb.unwrap().abs_diff(10_400) > 9_000, "not the old 10_400 MB");
+        // The compressor is 6_451 MB, 39% of the RAM, under the 40% line; 474 MB is 2% free while swapping.
+        assert_eq!(memory.pressure, Some(Pressure::Critical));
+    }
+
+    /// `vm_stat`, unedited, from a 16 GB MacBook on 2026-12-16 at 14:59:25 -0300.
+    const MACBOOK_VM_STAT: &str = r#"Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     6486.
+Pages active:                                 306906.
+Pages inactive:                               300380.
+Pages speculative:                              5714.
+Pages throttled:                                   0.
+Pages wired down:                             149147.
+Pages purgeable:                                2934.
+"Translation faults":                      311594912.
+Pages copy-on-write:                        13703605.
+Pages zero filled:                         195656637.
+Pages reactivated:                          47798805.
+Pages purged:                                4869972.
+File-backed pages:                            163286.
+Anonymous pages:                              449714.
+Pages stored in compressor:                   579524.
+Pages occupied by compressor:                 239542.
+Decompressions:                             44122272.
+Compressions:                               54755050.
+Pageins:                                    13514950.
+Pageouts:                                     100099.
+Swapins:                                      266777.
+Swapouts:                                     417430.
+"#;
+
+    #[test]
+    fn a_real_macbook_vm_stat_reads_every_field_and_is_normal_with_2_698_mb_free_not_10_gb() {
+        // Same moment: hw.memsize 17179869184 = 16_384 MB; vm.swapusage used = 1227.88M, which
+        // `xsu_used / (1024 * 1024)` truncates to 1_227 MB; kern.memorystatus_vm_pressure_level 1 is Normal.
+        let memory = macos_memory(MACBOOK_VM_STAT, Some(16_384), Some(1_227), pressure_of(1));
+        // kern.memorystatus_level read 61% and memory_pressure printed "System-wide memory free
+        // percentage: 61%": the same rejected percentage, which counts compressible pages as free.
+        // So the free figure here is deliberately NOT close to 61% of 16_384 MB = 9_994 MB.
+        // (6_486 free + 163_286 file-backed + 2_934 purgeable) = 172_706 pages / 64 per MB = 2_698.5, floored.
+        assert_eq!(memory.available_mb, Some(2_698), "every field was read, not None");
+        assert!(memory.available_mb.unwrap() < 3_000, "nowhere near the old 9_994 MB");
+        // The compressor holds 239_542 pages / 64 = 3_742 MB, 22% of the RAM (under the 25% warn
+        // line); 2_698 MB is 16% free (over the 10% line) although 1_227 MB of swap is in use.
+        assert_eq!(memory.pressure, Some(Pressure::Normal));
+        assert_eq!((memory.total_mb, memory.os), (Some(16_384), "macOS"));
+    }
+
+    #[test]
+    fn mac_pressure_rises_with_the_compressor_and_with_swap_once_little_is_free() {
+        let pressure = |text: &str, swap_mb, os| macos_memory(text, Some(16_384), Some(swap_mb), Some(os)).pressure;
+        let calm = vm_stat(60_000, 300_000, 2_000, 30_000);
+        assert_eq!(macos_memory(&calm, Some(16_384), Some(0), Some(Pressure::Normal)), Memory { total_mb: Some(16_384), available_mb: Some(5_656), pressure: Some(Pressure::Normal), os: "macOS" });
+        assert_eq!(pressure(&calm, 0, Pressure::Critical), Some(Pressure::Critical), "never calmer than macOS says");
+        assert_eq!(pressure(&calm, 4_096, Pressure::Normal), Some(Pressure::Normal), "swap left over from earlier while plenty is free");
+        assert_eq!(pressure(&vm_stat(60_000, 300_000, 2_000, 262_144), 0, Pressure::Normal), Some(Pressure::Warn), "a quarter of the RAM compressed");
+        assert_eq!(pressure(&vm_stat(60_000, 300_000, 2_000, 425_000), 0, Pressure::Normal), Some(Pressure::Critical), "two fifths of the RAM compressed");
+        assert_eq!(pressure(&vm_stat(10_000, 80_000, 0, 30_000), 1_024, Pressure::Normal), Some(Pressure::Warn), "swapping with under a tenth free");
+        assert_eq!(pressure(&vm_stat(10_000, 30_000, 0, 30_000), 1_024, Pressure::Normal), Some(Pressure::Critical), "swapping with under a twentieth free");
+        assert_eq!(pressure(&vm_stat(10_000, 30_000, 0, 30_000), 0, Pressure::Normal), Some(Pressure::Normal), "little free but no swap: the cache is still the kernel's to drop");
+        assert_eq!(macos_memory("", Some(16_384), None, Some(Pressure::Warn)), Memory { total_mb: Some(16_384), available_mb: None, pressure: Some(Pressure::Warn), os: "macOS" }, "no vm_stat leaves the OS's rating");
+    }
+
+    #[test]
+    fn mac_cpu_is_the_busy_share_of_the_ticks_between_two_readings_not_the_load_average() {
+        // user, system, idle, nice over 20 s on 8 cores: 9_600 of 16_000 ticks busy. The load
+        // average, which counts threads waiting on disk and kernel_task, read 11.5 there.
+        let before = [1_200_000, 800_000, 9_000_000, 20_000];
+        let after = [1_206_000, 803_400, 9_006_400, 20_200];
+        assert_eq!((busy_percent(before, after), percent_of(11.5, 8)), (Some(60), 100));
+        assert_eq!(busy_percent([u32::MAX - 99, 0, u32::MAX - 99, 0], [100, 0, 100, 0]), Some(50), "a counter that wrapped");
+        assert_eq!(busy_percent(after, after), None, "no time between them");
+        assert_eq!(busy_percent(before, [1_200_010, 800_000, 9_000_010, 20_000]), None, "too little time to tell");
     }
 
     #[test]
