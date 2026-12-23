@@ -72,6 +72,9 @@ struct LiveApproval {
     pr: approver::Pr,
     /// Why the Approver only scores it and it never merges, when it does.
     score_only: Option<&'static str>,
+    /// The runs on this head that left no verdict to read. Kept in memory only, so a restart runs
+    /// none of them again.
+    tried: Vec<approver::Try>,
 }
 
 /// Why the Approver only scores a pull request while the global orchestrator's auto-merge is off.
@@ -3632,7 +3635,7 @@ impl Machine {
             t.message = Some(reason.clone());
             t.updated = Some(unix_now());
         });
-        self.approver_ended_without_verdict(tab, format!("the Approver did not start: {}", pinned_lines::field(&reason)));
+        self.approver_ended_without_verdict(tab, approver::Hold::Unread(format!("the Approver did not start: {}", pinned_lines::field(&reason))));
         let event = AgentEvent { status: AgentStatus::Failed, cwd: None, message: Some(reason), tab: Some(tab.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None };
         self.settle_thread_task(tab, &event);
         self.emit_tabs();
@@ -4210,7 +4213,7 @@ impl Machine {
     /// its session's processes end, so a resume of its conversation sent next never runs beside them.
     fn forget_tab(&self, tab: &str) -> (bool, Closed) {
         self.escalations.cancel_for_tab(tab);
-        self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
+        self.approver_ended_without_verdict(tab, approver::Hold::NoVerdict("the Approver was closed before its verdict".into()));
         let delegates = self.delegates.running_under(tab);
         let thread = self.thread_task(tab, false);
         let (closed, last, gone) = {
@@ -4497,7 +4500,7 @@ impl Machine {
         approvals.insert(link.url.clone(), Judging::Starting);
         let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
         let score_only = (!settings.auto_merge).then_some(AUTO_MERGE_OFF);
-        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr, score_only })
+        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr, score_only, tried: vec![] })
     }
 
     fn start_approval(&self, live: LiveApproval) {
@@ -4529,6 +4532,7 @@ impl Machine {
             workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
             workspace::Failure::Said(said) => said,
         });
+        let before = live.pr.head.clone();
         let view = match gh(&["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url]).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())) {
             Ok(view) => view,
             Err(error) => {
@@ -4537,7 +4541,10 @@ impl Machine {
                 return self.report_approval(live, None, approval);
             }
         };
-        let live = LiveApproval { pr: approver::Pr::read(&view), ..live };
+        let mut live = LiveApproval { pr: approver::Pr::read(&view), ..live };
+        if live.pr.head != before {
+            live.tried.clear();
+        }
         let records = approver::records(self.orchestration_dir.as_deref());
         if !live.pr.open || live.pr.draft {
             return self.leave_quietly(&live.pr.url);
@@ -4554,8 +4561,10 @@ impl Machine {
         let taste = tastes.resolve(&captain_scope(&history::project_of(&cwd)));
         let profile = approver::profile(&tastes, repo.as_deref());
         let author_model = live.model.clone().or_else(|| taste.default_model.as_ref().map(|m| m.model.clone()));
-        let rungs = approver::models(&profile, &taste, author_model.as_deref()).into_iter().filter(|rung| crate::delegate::token_ok(&rung.model));
-        let Some((model, account)) = rungs.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
+        let rungs: Vec<_> = approver::models(&profile, &taste, author_model.as_deref()).into_iter().filter(|rung| crate::delegate::token_ok(&rung.model)).collect();
+        let untried = |rung: &&crate::taste::ModelRef| !live.tried.iter().any(|run| run.model == rung.model);
+        let runs = |rung: &crate::taste::ModelRef| self.reviewer_account(rung).map(|account| (rung.clone(), account));
+        let Some((model, account)) = rungs.iter().filter(untried).find_map(runs).or_else(|| rungs.iter().find_map(runs)) else {
             return self.settle_approval(live, Err(approver::Hold::ForNow("no account on this machine can run the Approver now".into())));
         };
         let tree = match branches::detached_worktree(&cwd, &live.pr.head, path) {
@@ -4581,7 +4590,7 @@ impl Machine {
             let live = self.take_approval_of(&id);
             self.close_tab(&id);
             if let Some(live) = live {
-                self.settle_approval(LiveApproval { tab: String::new(), ..live }, Err(approver::Hold::NoVerdict(format!("the Approver did not start: {}", pinned_lines::field(&error)))));
+                self.settle_or_run_again(LiveApproval { tab: String::new(), ..live }, model.model, Err(approver::Hold::Unread(format!("the Approver did not start: {}", pinned_lines::field(&error)))));
             }
             return;
         }
@@ -4640,27 +4649,58 @@ impl Machine {
     fn approver_turn_ended(&self, tab: &str, event: &AgentEvent) {
         let Some(live) = self.take_approval_of(tab) else { return };
         let verdict = match event.status {
-            AgentStatus::Failed => Err(approver::Hold::NoVerdict(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed"))))),
+            AgentStatus::Failed => Err(approver::Hold::Unread(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed"))))),
             _ => approver::verdict(&self.reply_of(tab, event).unwrap_or_default()),
         };
         self.settle_and_close_approver(live, verdict);
     }
 
-    /// The Approver in `tab` ends with no verdict, for `why`: its session ended, its start failed or
-    /// it was closed. Its pull request waits for the user, and its tab closes.
-    fn approver_ended_without_verdict(&self, tab: &str, why: String) {
+    /// The Approver in `tab` ends with no verdict, for `hold`: its session ended, its start failed or
+    /// it was closed. Its tab closes, and `settle_or_run_again` takes the hold.
+    fn approver_ended_without_verdict(&self, tab: &str, hold: approver::Hold) {
         if let Some(live) = self.take_approval_of(tab) {
-            self.settle_and_close_approver(live, Err(approver::Hold::NoVerdict(why)));
+            self.settle_and_close_approver(live, Err(hold));
         }
     }
 
     fn settle_and_close_approver(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
         let Some(machine) = self.me.upgrade() else { return };
+        let model = self.tab(&live.tab, |t| t.model.clone()).ok().flatten().unwrap_or_default();
         std::thread::spawn(move || {
             let tab = live.tab.clone();
+            if matches!(verdict, Err(approver::Hold::Unread(_))) {
+                machine.close_tab(&tab);
+                return machine.settle_or_run_again(LiveApproval { tab: String::new(), ..live }, model, verdict);
+            }
             machine.settle_approval(live, verdict);
             machine.close_tab(&tab);
         });
+    }
+
+    /// The Approver's run on `model` ended with `verdict`. No verdict to read (`Hold::Unread`) on a
+    /// head with runs left starts the Approver again, on a model no run took yet when one can run,
+    /// else on the same one; after `approver::TRIES` runs it settles as `Hold::NoVerdict` naming
+    /// each. A pull request another start took meanwhile, and any other verdict, settle as they are.
+    fn settle_or_run_again(&self, mut live: LiveApproval, model: String, verdict: Result<approver::Verdict, approver::Hold>) {
+        if let Err(approver::Hold::Unread(why)) = &verdict {
+            live.tried.push(approver::Try { model, why: why.clone() });
+            if live.tried.len() >= approver::TRIES {
+                let last = approver::no_verdict(&live.tried);
+                return self.settle_approval(live, Err(last));
+            }
+            let claimed = {
+                let mut approvals = self.approvals.lock().unwrap();
+                let free = !approvals.contains_key(&live.pr.url);
+                if free {
+                    approvals.insert(live.pr.url.clone(), Judging::Starting);
+                }
+                free
+            };
+            if claimed {
+                return self.start_approval(live);
+            }
+        }
+        self.settle_approval(live, verdict);
     }
 
     /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
@@ -4841,7 +4881,7 @@ impl Machine {
             let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
             let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
             let score_only = approval.score_only.is_some().then_some(AUTO_MERGE_OFF);
-            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only };
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only, tried: vec![] };
             self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
             held = true;
         }
@@ -7534,7 +7574,7 @@ impl Machine {
                 let author = self.find_tab(&role_env(Role::Orchestrator, &project)).unwrap_or_default();
                 let pr = approver::Pr { number, url, ..approver::Pr::default() };
                 let score_only = (!settings.auto_merge).then_some(AUTO_MERGE_OFF);
-                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only };
+                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only, tried: vec![] };
                 return self.start_approval_in_background(live);
             }
         }
@@ -9987,7 +10027,7 @@ impl Machine {
             self.sign_in_changed(&account);
         }
         let reason = stop_reason(task.and_then(|task| self.delegates.get(&task)).as_ref(), code);
-        self.approver_ended_without_verdict(tab, format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}"))));
+        self.approver_ended_without_verdict(tab, approver::Hold::NoVerdict(format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}")))));
         self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
             (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
@@ -29726,10 +29766,100 @@ Review each worker's diff before you accept its work.";
             ended_without_verdict("approver-closed", |m, approver| assert!(!m.close_tab(approver)), |why| why == "the Approver was closed before its verdict");
         }
 
+        /// The Approver running on PR #12 that is not `before`, and its model.
+        fn next_approver(m: &Machine, before: &str) -> (String, String) {
+            wait_for("another Approver", || m.approver_of_url(URL).is_some_and(|tab| tab != before));
+            let tab = m.approver_of_url(URL).unwrap();
+            let model = m.tab(&tab, |t| t.model.clone()).unwrap().unwrap();
+            (tab, model)
+        }
+
+        /// A turn end with no reply from the Stop hook, and no transcript to read one from.
+        fn silent(tab: &str) -> AgentEvent {
+            AgentEvent { reply: None, ..done(tab, "") }
+        }
+
+        fn failed_turn(tab: &str, why: &str) -> AgentEvent {
+            AgentEvent { status: AgentStatus::Failed, message: Some(why.into()), reply: None, ..done(tab, "") }
+        }
+
+        /// The Approver of PR #12 ends with no verdict to read in `first`, runs again on another
+        /// model, and ends so again in `second`: one last word with no score names both runs, their
+        /// models and `whys`, the Captain hears it, and no third Approver starts.
+        fn no_verdict_twice(name: &str, first: impl FnOnce(&Machine, &str), second: impl FnOnce(&Machine, &str), whys: [&str; 2]) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let one = approver_tab(&m);
+            let one_model = m.tab(&one, |t| t.model.clone()).unwrap().unwrap();
+            first(&m, &one);
+            let (two, two_model) = next_approver(&m, &one);
+            assert_ne!(two_model, one_model, "the next rung that has an account");
+            assert!(!gh_log(&dir).contains("pr comment"), "the first run is not the last word: {}", gh_log(&dir));
+            second(&m, &two);
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.retry), (None, Outcome::Human, false), "{:?}", kept.holds);
+            assert_eq!(kept.holds, [format!("no verdict after 2 Approver runs: {one_model}: {}; {two_model}: {}", whys[0], whys[1])]);
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&kept.holds[0]), "{told}");
+            wait_for("the Approvers' tabs closed", || !m.tabs.lock().unwrap().contains_key(&one) && !m.tabs.lock().unwrap().contains_key(&two));
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), m.approvals.lock().unwrap().contains_key(URL)), (None, false), "no third run");
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert!(log.contains("**pinned Approver** · no valid verdict") && log.contains("Decision: **espera sua revisão**") && !merged(&log), "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
         #[test]
-        fn an_approver_whose_start_fails_leaves_it_for_the_human() {
-            let first_run = |m: &Machine, approver: &str| m.end_start(approver, "claude shows a sign-in screen".into());
-            ended_without_verdict("approver-start-failed", first_run, |why| why == "the Approver did not start: \"claude shows a sign-in screen\"");
+        fn an_approver_whose_start_fails_runs_again_and_a_second_failed_start_leaves_it_for_the_human() {
+            let start_fails = |m: &Machine, approver: &str| m.end_start(approver, "claude shows a sign-in screen".into());
+            let why = "the Approver did not start: \"claude shows a sign-in screen\"";
+            no_verdict_twice("approver-start-failed", start_fails, start_fails, [why, why]);
+        }
+
+        #[test]
+        fn an_approver_with_an_empty_reply_runs_again_and_a_reply_with_no_json_leaves_it_for_the_human() {
+            let empty = |m: &Machine, approver: &str| m.record_event(silent(approver));
+            let prose = |m: &Machine, approver: &str| m.record_event(done(approver, "Looks fine to me, merge it."));
+            no_verdict_twice("approver-unread-twice", empty, prose, ["the Approver's reply was empty", "the Approver's verdict could not be read: expected value at line 1 column 1"]);
+        }
+
+        #[test]
+        fn an_approver_whose_turn_fails_runs_again_and_a_second_failed_turn_leaves_it_for_the_human() {
+            let fails = |m: &Machine, approver: &str| m.record_event(failed_turn(approver, "API Error: 503 jev-1.14 is unavailable"));
+            let why = "the Approver's turn failed: \"API Error: 503 jev-1.14 is unavailable\"";
+            no_verdict_twice("approver-failed-twice", fails, fails, [why, why]);
+        }
+
+        #[test]
+        fn an_approver_with_no_verdict_to_read_runs_again_on_the_next_model_whose_verdict_settles_the_pull_request() {
+            let (m, dir, _) = captain_with_pr("approver-read-again", true, &["src/parser.rs"]);
+            let first = approver_tab(&m);
+            let first_model = m.tab(&first, |t| t.model.clone()).unwrap().unwrap();
+            m.record_event(silent(&first));
+            let (second, second_model) = next_approver(&m, &first);
+            assert_ne!(second_model, first_model, "the next rung that has an account");
+            wait_for("the first Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&first));
+            assert!(approver::records(Some(&dir.join("config"))).is_empty() && !gh_log(&dir).contains("pr comment"), "nothing is reported before the second run: {}", gh_log(&dir));
+            m.record_event(done(&second, &verdict(91, "medium", "medium")));
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.retry, kept.head), (Some(91), Outcome::Merge, false, head(&dir)), "{:?}", kept.holds);
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))), "{}", gh_log(&dir));
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_verdict_the_approver_gave_on_purpose_is_its_last_word_without_a_second_run() {
+            let over = "```json\n{\"kind\":\"bug\",\"size\":\"small\",\"severity\":\"low\",\"score\":150,\"decision\":\"merge\",\"reasons\":[]}\n```";
+            let (m, dir, _) = captain_with_pr("approver-refused", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, over));
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds), (None, Outcome::Human, vec!["the Approver's score 150 is over 100".to_owned()]));
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), None, "no second run");
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         /// What pinned kept first, once a record is there.
@@ -29923,14 +30053,6 @@ Review each worker's diff before you accept its work.";
             let (log, kept) = judged("approver-auth", &["src/auth/login.rs"], &verdict(100, "small", "low"));
             assert!(!merged(&log), "{log}");
             assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["it touches auth (src/auth/login.rs), which always needs a person".to_owned()]));
-        }
-
-        #[test]
-        fn invalid_output_is_left_for_the_human() {
-            let (log, kept) = judged("approver-invalid", &["src/parser.rs"], "Looks great, merge it.");
-            assert!(!merged(&log), "{log}");
-            assert!(log.contains("**pinned Approver** · no valid verdict") && log.contains("Decision: **espera sua revisão**"), "{log}");
-            assert_eq!((kept.score, kept.outcome), (None, Outcome::Human));
         }
 
         #[test]
