@@ -5624,7 +5624,7 @@ impl Machine {
                 self.deliver_escalation_notice(&target_tab, &notice, &format!("remote-cap:{}", esc.id))?;
                 Ok("delivered".into())
             }
-            Decider::Auto => Err("invalid escalation tier".into()),
+            Decider::Auto | Decider::Owner => Err("invalid escalation tier".into()),
         }
     }
 
@@ -5950,7 +5950,63 @@ impl Machine {
     fn waiting(&self) -> Result<Vec<global::Waiting>, String> {
         let mut waiting = self.projects_overview()?.waiting;
         waiting.extend(self.confirmations_waiting());
+        waiting.extend(self.escalations_waiting());
         Ok(waiting)
+    }
+
+    /// The escalations that wait on a Captain or the global orchestrator here, as the `waiting`
+    /// tool lists them: its title holds the id `decide_permission` takes.
+    fn escalations_waiting(&self) -> Vec<global::Waiting> {
+        use crate::escalation::{summarize_tool, Decider, Subject};
+        let (here, here_name) = self.machine_ids();
+        self.escalations
+            .pending()
+            .into_iter()
+            .map(|p| {
+                let (what, ask, tool, detail, decider) = match p.subject {
+                    Subject::GuardedCommand { command, label, paths, decider } => {
+                        let on = if paths.is_empty() { String::new() } else { format!(" on {}", paths.join(", ")) };
+                        (format!("Guarded command ({label}){on}"), global::AskKind::Approval, Some("Bash".to_owned()), command, Some(decider))
+                    }
+                    Subject::ToolPermission { tool, input, detail } => {
+                        let detail = if detail.is_empty() { summarize_tool(&tool, &input) } else { detail };
+                        (format!("Permission to use {tool}"), global::AskKind::Approval, Some(tool), detail, None)
+                    }
+                    Subject::StartupScreen { screen, folder, detail } => (format!("Startup prompt for {} in {folder}", screen.label()), global::AskKind::Approval, None, detail, None),
+                    Subject::Question { summary, .. } => ("Open question".to_owned(), global::AskKind::Question, None, summary, None),
+                };
+                let waits = match p.tier {
+                    Decider::Orchestrator => format!("Waits on the Global Orchestrator: answer it with decide_permission id={:?}.", p.id),
+                    _ => "Waits on the Captain, then on the Global Orchestrator.".to_owned(),
+                };
+                let grant = match decider {
+                    Some(Some(Decider::Captain)) => " The Captain may allow it.",
+                    Some(Some(Decider::Orchestrator)) => " The Captain may only deny it or escalate it; the Global Orchestrator may allow it.",
+                    Some(None | Some(Decider::Auto)) => " The Captain may only deny it or escalate it; a Global Orchestrator in Full access may allow it.",
+                    Some(Some(Decider::Owner)) => " The Captain and a Global Orchestrator in Full access may only deny it or escalate it; only the owner may allow it.",
+                    None => "",
+                };
+                let project = p.machine.is_none().then(|| self.tab(&p.tab, |t| role_of(&t.env).map(|(_, project)| project.display().to_string())).ok().flatten()).flatten();
+                let (machine, machine_name) = match p.machine {
+                    Some(origin) => (origin.clone(), origin),
+                    None => (here.clone(), here_name.clone()),
+                };
+                global::Waiting {
+                    machine,
+                    machine_name,
+                    tab: p.tab,
+                    kind: global::WaitingKind::NeedsInput,
+                    ask: Some(ask),
+                    tool,
+                    detail: Some(detail).filter(|d| !d.is_empty()),
+                    project,
+                    title: Some(format!("Escalation {}", p.id)),
+                    message: Some(format!("{what}. {waits}{grant}")),
+                    since: None,
+                    questions: None,
+                }
+            })
+            .collect()
     }
 
     /// The agents' actions that wait on the user's approval, as the `waiting` tool lists them. None
@@ -29367,6 +29423,76 @@ Review each worker's diff before you accept its work.";
         assert_eq!(wait_escalation_id(&global_inbox, 0), id2);
         assert_eq!(m.decide_permission(&global, &id2, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
         assert_eq!(h2.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: None });
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_command_shows_in_waiting_with_its_escalation_id_until_a_tier_answers_it() {
+        use crate::escalation::{Decider, Outcome, Subject};
+        let dir = temp("escalation-waiting");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox) = (dir.join("cap.bin"), dir.join("global.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        m.tab(&global, |t| t.bypass = true).unwrap();
+        let worker = add_worker_for(&m, &project, &captain);
+        let command = "cat > notes.md <<'EOF'\n$(date)\nEOF\nrm -rf /Users/felipe/outra-pasta";
+        let held = Subject::GuardedCommand { command: command.into(), label: "delete outside the worktree".into(), paths: vec!["/Users/felipe/outra-pasta".into()], decider: None };
+        let escalations = |m: &Machine| m.waiting().unwrap().into_iter().filter(|w| w.title.as_deref().is_some_and(|t| t.starts_with("Escalation esc-"))).collect::<Vec<_>>();
+
+        let (m1, w1) = (m.clone(), worker.clone());
+        let h = std::thread::spawn(move || m1.escalate(&w1, held));
+        let id = wait_escalation_id(&cap_inbox, 0);
+        let listed = escalations(&m);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let w = &listed[0];
+        assert_eq!(w.title, Some(format!("Escalation {id}")));
+        assert_eq!((w.tab.as_str(), w.machine.as_str(), w.kind, w.ask), (worker.as_str(), m.listed_id().as_str(), global::WaitingKind::NeedsInput, Some(global::AskKind::Approval)));
+        assert_eq!((w.tool.as_deref(), w.detail.as_deref(), w.project.as_deref()), (Some("Bash"), Some(command), Some(path.as_str())));
+        assert_eq!(
+            w.message.as_deref(),
+            Some("Guarded command (delete outside the worktree) on /Users/felipe/outra-pasta. Waits on the Captain, then on the Global Orchestrator. The Captain may only deny it or escalate it; a Global Orchestrator in Full access may allow it.")
+        );
+
+        assert_eq!(m.decide_permission(&captain, &id, "escalate", None, None), Ok("Escalated to Global Orchestrator.".into()));
+        assert_eq!(wait_escalation_id(&global_inbox, 0), id);
+        assert_eq!(
+            escalations(&m).iter().map(|w| (w.title.clone(), w.message.clone())).collect::<Vec<_>>(),
+            [(
+                Some(format!("Escalation {id}")),
+                Some(format!("Guarded command (delete outside the worktree) on /Users/felipe/outra-pasta. Waits on the Global Orchestrator: answer it with decide_permission id={id:?}. The Captain may only deny it or escalate it; a Global Orchestrator in Full access may allow it."))
+            )]
+        );
+        assert_eq!(m.decide_permission(&global, &id, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
+        assert_eq!(h.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: None });
+        assert_eq!(escalations(&m), [], "an answered escalation waits on no one");
+
+        m.record_event(hook(&captain, AgentStatus::Done));
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Done) });
+        let push = Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: Some(Decider::Owner) };
+        let (m1, w1) = (m.clone(), worker.clone());
+        let h = std::thread::spawn(move || m1.escalate(&w1, push));
+        let id = wait_escalation_id(&cap_inbox, 1);
+        let messages = |m: &Machine| escalations(m).into_iter().map(|w| w.message).collect::<Vec<_>>();
+        assert_eq!(
+            messages(&m),
+            [Some("Guarded command (force-push). Waits on the Captain, then on the Global Orchestrator. The Captain and a Global Orchestrator in Full access may only deny it or escalate it; only the owner may allow it.".into())]
+        );
+        assert!(m.decide_permission(&captain, &id, "allow", None, None).is_err());
+        assert_eq!(m.decide_permission(&captain, &id, "escalate", None, None), Ok("Escalated to Global Orchestrator.".into()));
+        assert_eq!(wait_escalation_id(&global_inbox, 1), id);
+        assert!(m.decide_permission(&global, &id, "allow", None, None).unwrap_err().contains("pass it to the owner"));
+        assert_eq!(m.decide_permission(&global, &id, "escalate", None, None), Ok("Escalated to user.".into()));
+        assert_eq!(h.join().unwrap(), Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() });
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);

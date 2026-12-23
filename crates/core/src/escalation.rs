@@ -50,8 +50,10 @@ pub enum Subject {
         /// What it deletes, as the guard read the line.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
-        /// The lowest tier that may allow it. `None` from an app before this field: the Captain
-        /// passes it on, and only a Global Orchestrator with Full access may allow it.
+        /// The lowest tier that may allow it. `Owner`: no tier may, the Captain and a Global
+        /// Orchestrator with Full access may deny it or pass it on to the owner. `None`, as from an
+        /// app before this field: the Captain passes it on, and only a Global Orchestrator with
+        /// Full access may allow it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decider: Option<Decider>,
     },
@@ -68,13 +70,17 @@ pub enum Subject {
     },
 }
 
-/// Which tier owns or decided an escalation.
+/// Which tier owns or decided an escalation. `Owner` is the user, whom only the end of the ladder
+/// reaches: never a tier that decides.
+// A doc comment on a variant turns the schema into a `oneOf`, which `wire-contract` reads as
+// dropping the other variants.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Decider {
     Auto,
     Captain,
     Orchestrator,
+    Owner,
 }
 
 impl Decider {
@@ -83,6 +89,15 @@ impl Decider {
             Decider::Auto => "auto",
             Decider::Captain => "Captain",
             Decider::Orchestrator => "Global Orchestrator",
+            Decider::Owner => "owner",
+        }
+    }
+
+    /// Who an `escalate` from this tier passes the request to.
+    fn next_label(self) -> &'static str {
+        match self {
+            Decider::Captain => "the Global Orchestrator",
+            _ => "the owner",
         }
     }
 }
@@ -170,7 +185,7 @@ pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &S
         return Authority::MustSkip;
     }
     match actor {
-        Decider::Auto => Authority::MustSkip,
+        Decider::Auto | Decider::Owner => Authority::MustSkip,
         Decider::Captain => {
             if read_only {
                 return Authority::MustSkip;
@@ -189,6 +204,9 @@ pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &S
             Subject::StartupScreen { .. } | Subject::GuardedCommand { decider: None | Some(Decider::Auto), .. } => {
                 if full_access { Authority::MayGrant } else { Authority::MustSkip }
             }
+            Subject::GuardedCommand { decider: Some(Decider::Owner), .. } => {
+                if full_access { Authority::MayReviewOrEscalate } else { Authority::MustSkip }
+            }
         },
     }
 }
@@ -204,8 +222,9 @@ pub fn validate_decision(actor: Decider, full_access: bool, read_only: bool, sub
             match authority(actor, full_access, read_only, subject) {
                 Authority::MayGrant => Ok(()),
                 Authority::MayReviewOrEscalate => Err(format!(
-                    "{} cannot approve this request; call decide_permission with decision=\"escalate\" to pass it to the Global Orchestrator, or decision=\"deny\" with a reason",
-                    actor.label()
+                    "{} cannot approve this request; call decide_permission with decision=\"escalate\" to pass it to {}, or decision=\"deny\" with a reason",
+                    actor.label(),
+                    actor.next_label()
                 )),
                 Authority::MustSkip => Err(format!("{} does not have authority to approve this request", actor.label())),
             }
@@ -315,7 +334,9 @@ pub fn format_notice(
             "Reply now using mcp__pinned__decide_permission with id={id:?} and decision=\"allow\", \"deny\" (with reason), or \"escalate\" (with optional reason)."
         ),
         (_, Authority::MayReviewOrEscalate) => format!(
-            "You cannot approve this directly. Call mcp__pinned__decide_permission with id={id:?} and either decision=\"escalate\" (optional reason) to pass it to the Global Orchestrator, or decision=\"deny\" (with reason)."
+            "You cannot approve this directly{}. Call mcp__pinned__decide_permission with id={id:?} and either decision=\"escalate\" (optional reason) to pass it to {}, or decision=\"deny\" (with reason).",
+            if matches!(subject, Subject::GuardedCommand { decider: Some(Decider::Owner), .. }) { ": only the owner may allow it" } else { "" },
+            tier.next_label()
         ),
         (_, Authority::MustSkip) => format!(
             "You lack authority to approve this. Call mcp__pinned__decide_permission with id={id:?} and decision=\"escalate\"."
@@ -374,6 +395,18 @@ pub struct RemoteEntry {
     pub target_tab: Option<String>,
     pub subject: Subject,
     pub created_at: Instant,
+}
+
+/// An escalation that waits on a decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub id: String,
+    /// The session that asks: a tab of this machine, or of `machine` when it came through the hub.
+    pub tab: String,
+    pub machine: Option<String>,
+    /// The tier whose `decide_permission` it waits on.
+    pub tier: Decider,
+    pub subject: Subject,
 }
 
 /// What `apply_decision` produced.
@@ -600,6 +633,31 @@ impl EscalationStore {
         let state = self.state.lock().unwrap();
         state.local.values().any(|entry| entry.requester_tab == tab && !matches!(entry.stage, Stage::Resolved(_)))
     }
+
+    /// Every escalation here that no tier has decided yet. One the Captain passed on waits on the
+    /// Global Orchestrator.
+    pub fn pending(&self) -> Vec<Pending> {
+        let mut state = self.state.lock().unwrap();
+        sweep_remote(&mut state.remote);
+        let local = state.local.iter().filter_map(|(id, entry)| {
+            let tier = match &entry.stage {
+                Stage::Waiting { tier, .. } => *tier,
+                Stage::Escalated { .. } => Decider::Orchestrator,
+                Stage::Resolved(_) => return None,
+            };
+            Some(Pending { id: id.clone(), tab: entry.requester_tab.clone(), machine: None, tier, subject: entry.subject.clone() })
+        });
+        let remote = state.remote.values().map(|entry| Pending {
+            id: entry.id.clone(),
+            tab: entry.origin_tab.clone(),
+            machine: Some(entry.origin_machine.clone()),
+            tier: entry.target_tier,
+            subject: entry.subject.clone(),
+        });
+        let mut pending: Vec<Pending> = local.chain(remote).collect();
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
+        pending
+    }
 }
 
 fn sweep_remote(remote: &mut HashMap<String, RemoteEntry>) {
@@ -706,6 +764,34 @@ mod tests {
     }
 
     #[test]
+    fn a_guarded_command_only_the_owner_may_allow_is_denied_or_passed_on_by_every_tier() {
+        let owner = Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: Some(Decider::Owner) };
+        assert_eq!(authority(Decider::Captain, true, false, &owner), Authority::MayReviewOrEscalate);
+        assert_eq!(authority(Decider::Orchestrator, true, false, &owner), Authority::MayReviewOrEscalate);
+        assert_eq!(authority(Decider::Orchestrator, false, false, &owner), Authority::MustSkip);
+        assert_eq!(
+            validate_decision(Decider::Orchestrator, true, false, &owner, &Decision::Allow { note: None }),
+            Err("Global Orchestrator cannot approve this request; call decide_permission with decision=\"escalate\" to pass it to the owner, or decision=\"deny\" with a reason".into())
+        );
+        let notice = format_notice("esc-1", Decider::Orchestrator, true, "Worker", "/repo", &owner, None);
+        assert!(notice.ends_with("You cannot approve this directly: only the owner may allow it. Call mcp__pinned__decide_permission with id=\"esc-1\" and either decision=\"escalate\" (optional reason) to pass it to the owner, or decision=\"deny\" (with reason)."), "{notice}");
+
+        let store = EscalationStore::with_waits(Duration::from_millis(80), Duration::from_millis(80));
+        for (actor, tab) in [(Decider::Captain, "cap-1"), (Decider::Orchestrator, "orch-1")] {
+            let (id, _g) = store.open_local("w1", owner.clone(), actor, Some(tab.into()));
+            assert!(store.apply_decision(&id, actor, tab, true, false, Decision::Allow { note: None }).is_err(), "{actor:?}");
+            store.apply_decision(&id, actor, tab, true, false, Decision::Deny { reason: "no".into() }).unwrap();
+            assert_eq!(store.wait_tier(&id, actor), TierWait::Resolved(Outcome::Deny { by: actor, reason: "no".into() }));
+        }
+        let (id, _g) = store.open_local("w1", owner, Decider::Captain, Some("cap-1".into()));
+        store.apply_decision(&id, Decider::Captain, "cap-1", true, false, Decision::Escalate { reason: None }).unwrap();
+        assert_eq!(store.wait_tier(&id, Decider::Captain), TierWait::Escalate { note: None });
+        store.set_waiting(&id, Decider::Orchestrator, Some("orch-1".into()));
+        store.apply_decision(&id, Decider::Orchestrator, "orch-1", true, false, Decision::Escalate { reason: None }).unwrap();
+        assert_eq!(store.wait_tier(&id, Decider::Orchestrator), TierWait::Resolved(Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() }));
+    }
+
+    #[test]
     fn validate_decision_rejects_unauthorized_or_mismatched_choices() {
         assert!(validate_decision(Decider::Captain, true, false, &guarded(), &Decision::Allow { note: None }).is_err());
         assert!(validate_decision(Decider::Captain, true, false, &guarded(), &Decision::Escalate { reason: None }).is_ok());
@@ -803,5 +889,24 @@ mod tests {
             store.wait_tier(&id_c, Decider::Captain),
             TierWait::Resolved(Outcome::AskHuman { reason: "session closed".into() })
         );
+    }
+
+    #[test]
+    fn pending_lists_each_undecided_escalation_with_the_tier_it_waits_on() {
+        let store = EscalationStore::new();
+        let (local, _g) = store.open_local("w1", guarded(), Decider::Captain, Some("cap-1".into()));
+        let remote = RemoteEntry { id: "esc-remote".into(), origin_machine: "mac-2".into(), origin_tab: "w9".into(), target_tier: Decider::Orchestrator, target_tab: Some("orch-1".into()), subject: bash_tool(), created_at: Instant::now() };
+        store.register_remote(remote);
+        let pending = |store: &EscalationStore| store.pending().into_iter().map(|p| (p.id, p.tab, p.machine, p.tier)).collect::<Vec<_>>();
+        let local_on = |tier| (local.clone(), "w1".to_owned(), None, tier);
+        let remote_on = ("esc-remote".to_owned(), "w9".to_owned(), Some("mac-2".to_owned()), Decider::Orchestrator);
+        assert_eq!(pending(&store), [local_on(Decider::Captain), remote_on.clone()]);
+
+        store.apply_decision(&local, Decider::Captain, "cap-1", false, false, Decision::Escalate { reason: None }).unwrap();
+        assert_eq!(pending(&store), [local_on(Decider::Orchestrator), remote_on.clone()], "the Captain passed it on");
+        store.set_waiting(&local, Decider::Orchestrator, Some("orch-1".into()));
+        store.apply_decision(&local, Decider::Orchestrator, "orch-1", false, false, Decision::Deny { reason: "no".into() }).unwrap();
+        store.apply_decision("esc-remote", Decider::Orchestrator, "orch-1", false, false, Decision::Allow { note: None }).unwrap();
+        assert_eq!(pending(&store), []);
     }
 }
