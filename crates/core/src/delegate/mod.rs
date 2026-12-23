@@ -1296,6 +1296,24 @@ grok-4.7-high - Grok 4.7  High
     }
 
     #[test]
+    fn capabilities_say_a_box_cannot_run_antigravity_codex_or_cursor() {
+        let listed = |id: &str, provider: Provider, constraints: Vec<String>| ListedAccount { id: id.into(), provider, name: id.into(), signed_in: true, bin_found: true, limited: false, limit: None, models: vec![], constraints };
+        let accounts = vec![
+            listed("claude", Provider::Claude, vec![]),
+            listed("antigravity", Provider::Antigravity, antigravity_constraints()),
+            listed("codex", Provider::Codex, codex_constraints()),
+            listed("cursor", Provider::Cursor, cursor_constraints()),
+        ];
+        let parent = Inherited { account: "claude".into(), model: None, access: Access::Auto };
+        let value = capabilities(&parent, &accounts, None);
+        let box_lines = |at: usize| -> Vec<String> { value["providers"][at]["constraints"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|line| line.contains("Upstash Box")).map(str::to_owned).collect() };
+        assert_eq!(box_lines(0), Vec::<String>::new(), "a box runs Claude Code");
+        assert_eq!(box_lines(1), vec!["Antigravity can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Antigravity worker on one of your machines, or pick a Claude Code account for the box.".to_owned()]);
+        assert_eq!(box_lines(2), vec!["Codex can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Codex worker on one of your machines, or pick a Claude Code account for the box.".to_owned()]);
+        assert_eq!(box_lines(3), vec!["Cursor can't run in an Upstash Box: a box runs Claude Code only, signed in with a Claude token. Run the Cursor worker on one of your machines, or pick a Claude Code account for the box.".to_owned()]);
+    }
+
+    #[test]
     fn claude_lists_fable_5_2_and_keeps_fable_5_1_as_legacy() {
         let accounts = vec![ListedAccount {
             id: "claude".into(),

@@ -289,16 +289,25 @@ fn model_json(model: &ModelChoice) -> Value {
 }
 
 pub fn codex_constraints() -> Vec<String> {
-    vec!["Any model id works. Pass it as target.model.".into()]
+    with_box_refusal(vec!["Any model id works. Pass it as target.model.".into()], Provider::Codex)
 }
 
 pub fn antigravity_constraints() -> Vec<String> {
-    vec!["With auto access a child edits files in its folder, and the user answers for every command it runs. A child with no thread to ask in is refused those commands. Give it full-access to run commands by itself.".into()]
+    with_box_refusal(vec!["With auto access a child edits files in its folder, and each command it runs goes to its Captain as an escalation with an id, which the Captain or the Global Orchestrator decides with decide_permission. A child with no thread to ask in is refused those commands. Give it full-access to run commands by itself.".into()], Provider::Antigravity)
 }
 
 pub fn cursor_constraints() -> Vec<String> {
-    vec![
-        "Cursor supports only its built-in account.".into(),
-        "A delegated child cannot start another pinned worker. A Cursor session cannot delegate.".into(),
-    ]
+    with_box_refusal(
+        vec![
+            "Cursor supports only its built-in account.".into(),
+            "A delegated child cannot start another pinned worker. A Cursor session cannot delegate.".into(),
+        ],
+        Provider::Cursor,
+    )
+}
+
+/// `constraints`, with the reason `provider` can't run in a box as its last line, when it can't.
+fn with_box_refusal(mut constraints: Vec<String>, provider: Provider) -> Vec<String> {
+    constraints.extend(provider.box_refusal());
+    constraints
 }

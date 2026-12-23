@@ -128,7 +128,7 @@ struct Hold {
 pub fn run(first: Option<&str>) {
     let payload = crate::hooks::hook_payload();
     let env = GuardEnv::from_process(first == Some(HEADLESS));
-    if let Some(output) = respond(&payload, &env, crate::hooks::ask_escalation) {
+    if let Some(output) = respond(&payload, &env, |subject| crate::hooks::ask_escalation(subject, crate::hooks::ESCALATION_SOCK_WAIT)) {
         println!("{output}");
     }
 }

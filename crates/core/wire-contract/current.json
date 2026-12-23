@@ -68744,6 +68744,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "escalation": {
+                "description": "The worker's permission the machine holds for its Captain and the Global Orchestrator, or\nheld until its hook ended. Listed by the machine that holds it, for up to a day.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WaitingEscalation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -68792,6 +68803,22 @@
                 "type": "string",
                 "const": "memory"
               }
+            ]
+          },
+          "WaitingEscalation": {
+            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once the user answered Claude Code's own dialog for it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "state"
             ]
           },
           "OverviewMachine": {
@@ -69382,6 +69409,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "escalation": {
+                "description": "The worker's permission the machine holds for its Captain and the Global Orchestrator, or\nheld until its hook ended. Listed by the machine that holds it, for up to a day.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WaitingEscalation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -69430,6 +69468,22 @@
                 "type": "string",
                 "const": "memory"
               }
+            ]
+          },
+          "WaitingEscalation": {
+            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once the user answered Claude Code's own dialog for it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "state"
             ]
           },
           "OverviewMachine": {
