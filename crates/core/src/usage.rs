@@ -304,8 +304,8 @@ impl Transcript {
                 break;
             }
             self.offset += n as u64;
-            self.tail.clear();
             self.tail.extend_from_slice(&line[n.saturating_sub(TAIL)..]);
+            self.tail.drain(..self.tail.len().saturating_sub(TAIL));
             let Some(billed) = billed(&line) else { continue };
             let Some(at) = billed.timestamp.as_deref().and_then(unix_of) else { continue };
             self.lines.push(Counted {
@@ -1178,6 +1178,13 @@ mod tests {
         std::fs::write(&one, format!("{}\n{rest}\n", line("k", 20, 9))).unwrap();
         std::fs::File::options().write(true).open(&one).unwrap().set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
         assert_eq!(outputs(day), [9, 1, 1], "a rewrite that keeps the length and the last lines is seen");
+
+        std::fs::write(&one, line("n", 10, 2)).unwrap();
+        assert_eq!(outputs(day), [2]);
+        append(&one, "\n");
+        assert_eq!(outputs(day), [2]);
+        std::fs::write(&one, format!("{}\n{}\n", line("n", 10, 9), line("o", 11, 1))).unwrap();
+        assert_eq!(outputs(day), [9, 1], "a rewrite is seen though the last read took only a newline");
     }
 
     #[test]
