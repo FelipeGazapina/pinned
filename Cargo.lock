@@ -3445,6 +3445,7 @@ dependencies = [
  "futures-util",
  "keyring-core",
  "libc",
+ "memchr",
  "portable-pty",
  "reqwest",
  "rusqlite",

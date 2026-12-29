@@ -4,8 +4,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRICES_URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -32,6 +34,8 @@ const ONE_HOUR_WRITE: f64 = 2.0;
 pub const FAST_MULTIPLE: f64 = 6.0;
 /// A transcript last written this long before the window opens can't hold a line inside it.
 const MTIME_SLACK: u64 = 36 * 3600;
+/// How many bytes before its offset tell a transcript that only grew from a rewritten one.
+const TAIL: usize = 256;
 /// Bare family names span generations, and `<synthetic>` lines were never billed.
 const UNPRICEABLE: [&str; 6] = ["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"];
 
@@ -168,54 +172,155 @@ impl Tokens {
         let five = split.and_then(|c| c.ephemeral_5m_input_tokens).unwrap_or(0).max(self.cache_creation_input_tokens.saturating_sub(hour));
         [self.input_tokens, self.cache_read_input_tokens, five, hour, self.output_tokens]
     }
+
+    fn speed(&self) -> Speed {
+        if self.speed.as_deref() == Some("fast") { Speed::Fast } else { Speed::Standard }
+    }
 }
 
-/// Every transcript under each of `projects` with a line at or after `since`, summed per quarter hour,
-/// model, session and speed, a mapped model counted as the one `book` maps it to. Claude Code
-/// repeats a message's usage on each of its content blocks and copies messages into resumed and
-/// forked sessions, so a message counts once, by id and request (`add_line`).
-pub fn read(projects: &[PathBuf], since: u64, rates: &RateTable, book: &PriceBook) -> Vec<Row> {
-    let targets = book.targets();
-    let mut files = vec![];
-    for dir in projects {
-        walk(dir, since.saturating_sub(MTIME_SLACK), &mut files);
-    }
-    files.sort();
-    let mut seen = HashMap::new();
-    let mut sessions: HashMap<String, u32> = HashMap::new();
-    // Each index's session id, so a row names the session it counts.
-    let mut ids: Vec<String> = vec![];
-    let mut sums: HashMap<(u64, String, u32, Speed), [u64; 5]> = HashMap::new();
-    for file in files {
-        let Ok(f) = std::fs::File::open(&file) else { continue };
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if !line.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(line) = serde_json::from_str::<Line>(&line) else { continue };
-            let Some(message) = line.message.filter(|_| line.kind == "assistant") else { continue };
-            let (Some(tokens), Some(model)) = (message.usage, message.model.filter(|m| !m.is_empty() && m != "<synthetic>")) else { continue };
-            let Some(at) = line.timestamp.as_deref().and_then(unix_of).filter(|at| *at >= since) else { continue };
-            let next = sessions.len() as u32;
-            let session = *sessions.entry(line.session).or_insert_with_key(|id| {
-                ids.push(id.clone());
-                next
-            });
-            let speed = if tokens.speed.as_deref() == Some("fast") { Speed::Fast } else { Speed::Standard };
-            let model = targets.get(model.as_str()).map_or(model, |&target| target.to_owned());
-            add_line(&mut seen, &mut sums, (message.id, line.request), (at - at % SLICE, model, session, speed), tokens.counts());
-        }
-    }
-    let mut rows: Vec<Row> = sums
-        .into_iter()
-        .map(|((at, model, session, speed), [input, cached, five, hour, output])| {
-            let mut row = Row { at, model, session, session_id: ids[session as usize].clone(), speed, input, cached, cache_write: five + hour, output, cache_write_1h: hour, cost: None, premium: 0.0, savings: 0.0 };
-            price(&mut row, rates, &book.prices);
-            row
+/// The usage lines of the transcripts under the accounts' homes, kept between reads, so a read
+/// parses only what the transcripts gained since the last one.
+#[derive(Default)]
+pub struct History {
+    transcripts: HashMap<PathBuf, Transcript>,
+    models: Names,
+    sessions: Names,
+}
+
+/// How far one transcript was read, and the lines with billed usage up to there.
+#[derive(Default)]
+struct Transcript {
+    /// The file's modification time and length at the last read.
+    stamp: Option<(SystemTime, u64)>,
+    offset: u64,
+    /// The bytes that end at `offset`. A file that no longer has them there was rewritten.
+    tail: Vec<u8>,
+    lines: Vec<Counted>,
+}
+
+/// A usage line, kept small: a machine holds hundreds of thousands of them.
+struct Counted {
+    /// A hash of the message's `MessageId`; `None` for a line with neither id nor request.
+    message: Option<u64>,
+    at: u64,
+    model: u32,
+    session: u32,
+    speed: Speed,
+    counts: [u64; 5],
+}
+
+/// Each distinct string once, by the index it is kept under.
+#[derive(Default)]
+struct Names {
+    index: HashMap<String, u32>,
+    names: Vec<String>,
+}
+
+impl Names {
+    fn keep(&mut self, name: String) -> u32 {
+        let next = self.names.len() as u32;
+        *self.index.entry(name).or_insert_with_key(|name| {
+            self.names.push(name.clone());
+            next
         })
-        .collect();
-    rows.sort_by(|a, b| (a.at, &a.model, a.session).cmp(&(b.at, &b.model, b.session)));
-    rows
+    }
+
+    fn get(&self, index: u32) -> &str {
+        &self.names[index as usize]
+    }
+}
+
+impl History {
+    /// Every transcript under each of `projects` with a line at or after `since`, summed per quarter hour,
+    /// model, session and speed, a mapped model counted as the one `book` maps it to. Claude Code
+    /// repeats a message's usage on each of its content blocks and copies messages into resumed and
+    /// forked sessions, so a message counts once, by id and request (`add_line`).
+    pub fn read(&mut self, projects: &[PathBuf], since: u64, rates: &RateTable, book: &PriceBook) -> Vec<Row> {
+        let targets = book.targets();
+        let mut files = vec![];
+        for dir in projects {
+            walk(dir, &mut files);
+        }
+        files.sort();
+        let found: HashSet<&Path> = files.iter().map(|(file, _)| file.as_path()).collect();
+        self.transcripts.retain(|file, _| found.contains(file.as_path()));
+        let mut seen = HashMap::new();
+        let mut sessions: HashMap<u32, u32> = HashMap::new();
+        let mut sums: HashMap<(u64, &str, u32, u32, Speed), [u64; 5]> = HashMap::new();
+        files.retain(|(_, modified)| *modified >= since.saturating_sub(MTIME_SLACK));
+        for (file, _) in &files {
+            let transcript = self.transcripts.entry(file.clone()).or_default();
+            if transcript.advance(file, &mut self.models, &mut self.sessions).is_err() {
+                self.transcripts.remove(file);
+            }
+        }
+        for line in files.iter().filter_map(|(file, _)| self.transcripts.get(file)).flat_map(|t| &t.lines).filter(|line| line.at >= since) {
+            let next = sessions.len() as u32;
+            let session = *sessions.entry(line.session).or_insert(next);
+            let model = self.models.get(line.model);
+            let model = targets.get(model).copied().unwrap_or(model);
+            add_line(&mut seen, &mut sums, line.message, (line.at - line.at % SLICE, model, session, line.session, line.speed), line.counts);
+        }
+        let mut rows: Vec<Row> = sums
+            .into_iter()
+            .map(|((at, model, session, name, speed), [input, cached, five, hour, output])| {
+                let session_id = self.sessions.get(name).to_owned();
+                let mut row = Row { at, model: model.to_owned(), session, session_id, speed, input, cached, cache_write: five + hour, output, cache_write_1h: hour, cost: None, premium: 0.0, savings: 0.0 };
+                price(&mut row, rates, &book.prices);
+                row
+            })
+            .collect();
+        rows.sort_by(|a, b| (a.at, &a.model, a.session).cmp(&(b.at, &b.model, b.session)));
+        rows
+    }
+}
+
+impl Transcript {
+    /// Reads the lines `file` gained since the last call, or all of them when it was rewritten. A
+    /// last line still being written waits for the next call.
+    fn advance(&mut self, file: &Path, models: &mut Names, sessions: &mut Names) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(file)?;
+        let meta = f.metadata()?;
+        let stamp = Some((meta.modified()?, meta.len()));
+        if self.stamp == stamp {
+            return Ok(());
+        }
+        let mut tail = vec![];
+        f.seek(SeekFrom::Start(self.offset - self.tail.len() as u64))?;
+        (&mut f).take(self.tail.len() as u64).read_to_end(&mut tail)?;
+        // Appending always lengthens a file, so a new time at the same length is a rewrite too.
+        if tail != self.tail || self.stamp.is_some_and(|(_, len)| meta.len() <= len) {
+            *self = Transcript::default();
+            f.seek(SeekFrom::Start(0))?;
+        }
+        let mut reader = BufReader::with_capacity(256 << 10, f);
+        let mut line = vec![];
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            let whole = line.last() == Some(&b'\n');
+            if n == 0 || (!whole && serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_err()) {
+                break;
+            }
+            self.offset += n as u64;
+            self.tail.clear();
+            self.tail.extend_from_slice(&line[n.saturating_sub(TAIL)..]);
+            let Some(billed) = billed(&line) else { continue };
+            let Some(at) = billed.timestamp.as_deref().and_then(unix_of) else { continue };
+            self.lines.push(Counted {
+                message: billed.id.map(|id| BuildHasherDefault::<DefaultHasher>::default().hash_one(id)),
+                at,
+                model: models.keep(billed.model),
+                session: sessions.keep(billed.session),
+                speed: billed.tokens.speed(),
+                counts: billed.tokens.counts(),
+            });
+        }
+        self.lines.shrink_to_fit();
+        self.stamp = stamp;
+        Ok(())
+    }
 }
 
 /// What a delegated worker has used so far. The limits enforce `cost_usd`; the metrics keep the rest.
@@ -275,8 +380,7 @@ impl Meter {
             moved = true;
             let raw = &line[..n - 1];
             let Some((id, model, tokens)) = counted_message(raw) else { continue };
-            let speed = if tokens.speed.as_deref() == Some("fast") { Speed::Fast } else { Speed::Standard };
-            add_line(&mut self.seen, &mut self.sums, id, (model, speed), tokens.counts());
+            add_line(&mut self.seen, &mut self.sums, id, (model, tokens.speed()), tokens.counts());
         }
         self.offsets.insert(file.to_owned(), offset);
         Ok(moved)
@@ -402,16 +506,30 @@ impl PriceBook {
     }
 }
 
-/// The message on a transcript line that `Meter` counts: an assistant line with usage and a model
-/// that was billed. Its id and request, its model and its usage; `None` for every other line.
-pub(crate) fn counted_message(raw: &[u8]) -> Option<(MessageId, String, Tokens)> {
-    if !raw.windows(7).any(|w| w == b"\"usage\"") {
-        return None;
-    }
+/// A transcript line with usage that was billed.
+struct Billed {
+    /// `None` when the line has neither id nor request.
+    id: Option<MessageId>,
+    model: String,
+    tokens: Tokens,
+    timestamp: Option<String>,
+    session: String,
+}
+
+/// The billed usage on a transcript line: an assistant line's with a model that was billed; `None` for every other line.
+fn billed(raw: &[u8]) -> Option<Billed> {
+    static USAGE: LazyLock<memchr::memmem::Finder> = LazyLock::new(|| memchr::memmem::Finder::new("\"usage\""));
+    USAGE.find(raw)?;
     let line = serde_json::from_slice::<Line>(raw).ok()?;
     let message = line.message.filter(|_| line.kind == "assistant")?;
     let (Some(tokens), Some(model)) = (message.usage, message.model.filter(|m| !m.is_empty() && m != "<synthetic>")) else { return None };
-    Some(((message.id, line.request), model, tokens))
+    let id = Some((message.id, line.request)).filter(|id| *id != (None, None));
+    Some(Billed { id, model, tokens, timestamp: line.timestamp, session: line.session })
+}
+
+/// The message on a transcript line that `Meter` counts: its id and request, its model and its usage.
+pub(crate) fn counted_message(raw: &[u8]) -> Option<(Option<MessageId>, String, Tokens)> {
+    billed(raw).map(|b| (b.id, b.model, b.tokens))
 }
 
 /// A message's id and request.
@@ -420,11 +538,11 @@ pub(crate) type MessageId = (Option<String>, Option<String>);
 /// Adds a line's `counts` to `sums` under `key`. Claude Code writes a message's usage again on
 /// each of its content blocks, and while it streams some of those lines carry partial counts, so
 /// the lines of one message count once, at the most each counter of them reached, under the key
-/// of its first line. A line with neither id nor request always adds.
-pub(crate) fn add_line<K: Clone + Eq + std::hash::Hash>(seen: &mut HashMap<MessageId, (K, [u64; 5])>, sums: &mut HashMap<K, [u64; 5]>, id: MessageId, key: K, counts: [u64; 5]) {
+/// of its first line. A line with no id always adds.
+pub(crate) fn add_line<I: Eq + Hash, K: Clone + Eq + Hash>(seen: &mut HashMap<I, (K, [u64; 5])>, sums: &mut HashMap<K, [u64; 5]>, id: Option<I>, key: K, counts: [u64; 5]) {
     let (key, add) = match id {
-        (None, None) => (key, counts),
-        id => match seen.entry(id) {
+        None => (key, counts),
+        Some(id) => match seen.entry(id) {
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert((key, counts)).clone(),
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let (key, most) = entry.get_mut();
@@ -442,15 +560,18 @@ pub(crate) fn add_line<K: Clone + Eq + std::hash::Hash>(seen: &mut HashMap<Messa
     }
 }
 
-fn walk(dir: &Path, since: u64, files: &mut Vec<PathBuf>) {
+/// Every transcript under `dir`, with the Unix time it was last written.
+fn walk(dir: &Path, files: &mut Vec<(PathBuf, u64)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            walk(&path, since, files);
-        } else if path.extension().is_some_and(|e| e == "jsonl") && meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).is_some_and(|m| m.as_secs() >= since) {
-            files.push(path);
+            walk(&path, files);
+        } else if path.extension().is_some_and(|e| e == "jsonl") {
+            if let Some(modified) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
+                files.push((path, modified.as_secs()));
+            }
         }
     }
 }
@@ -996,7 +1117,7 @@ mod tests {
         std::fs::write(project.join("s1/subagents/agent-a.jsonl"), assistant("m6", "r6", "s1", "2026-10-24T10:40:00Z", "claude-opus-5-5", usage.clone())).unwrap();
 
         let since = unix_of("2026-10-24T00:00:00Z").unwrap();
-        let rows = read(&[dir.path().to_owned()], since, &table(), &PriceBook::default());
+        let rows = History::default().read(&[dir.path().to_owned()], since, &table(), &PriceBook::default());
         let quarters: Vec<_> = rows.iter().map(|r| (r.at, r.model.as_str())).collect();
         let at = |iso| unix_of(iso).unwrap();
         assert_eq!(
@@ -1020,6 +1141,46 @@ mod tests {
     }
 
     #[test]
+    fn a_history_read_again_counts_what_the_transcripts_hold_now() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.jsonl"), dir.path().join("two.jsonl"));
+        let line = |id: &str, hour: u32, output: u64| assistant(id, id, "s", &format!("2026-10-24T{hour}:00:00Z"), "claude-opus-5-5", json!({ "output_tokens": output }));
+        let append = |file: &Path, text: &str| std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+        let mut history = History::default();
+        let mut outputs = |since: &str| history.read(&[dir.path().to_owned()], unix_of(since).unwrap(), &table(), &PriceBook::default()).iter().map(|r| r.output).collect::<Vec<_>>();
+        let day = "2026-10-24T00:00:00Z";
+
+        append(&one, &format!("{}\n", line("a", 10, 1)));
+        append(&two, &format!("{}\n", line("b", 11, 10)));
+        assert_eq!(outputs(day), [1, 10]);
+
+        let next = line("c", 12, 100);
+        append(&one, &format!("{}\n{}", line("a", 10, 3), &next[..40]));
+        assert_eq!(outputs(day), [3, 10], "a message's later line raises it, and half a line waits");
+        append(&one, &next[40..]);
+        assert_eq!(outputs(day), [3, 10, 100], "the line counts once whole, before its newline");
+        append(&one, &format!("\n{}\n", line("d", 13, 1000)));
+        assert_eq!(outputs(day), [3, 10, 100, 1000]);
+        assert_eq!(outputs("2026-10-24T12:00:00Z"), [100, 1000], "a later start leaves the earlier hours out");
+        assert_eq!(outputs(day), [3, 10, 100, 1000], "and an earlier one brings them back");
+
+        std::fs::write(&one, format!("{}\n", [line("e", 14, 7), line("f", 15, 8), line("g", 16, 9), line("h", 17, 6), line("i", 18, 5)].join("\n"))).unwrap();
+        assert_eq!(outputs(day), [10, 7, 8, 9, 6, 5], "a rewritten transcript is read from its start, though it is longer");
+        std::fs::write(&one, format!("{}\n", line("j", 19, 4))).unwrap();
+        assert_eq!(outputs(day), [10, 4]);
+        std::fs::remove_file(&two).unwrap();
+        assert_eq!(outputs(day), [4]);
+
+        let rest = [line("l", 21, 1), line("m", 22, 1)].join("\n");
+        std::fs::write(&one, format!("{}\n{rest}\n", line("k", 20, 2))).unwrap();
+        assert_eq!(outputs(day), [2, 1, 1]);
+        std::fs::write(&one, format!("{}\n{rest}\n", line("k", 20, 9))).unwrap();
+        std::fs::File::options().write(true).open(&one).unwrap().set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(outputs(day), [9, 1, 1], "a rewrite that keeps the length and the last lines is seen");
+    }
+
+    #[test]
     fn each_row_carries_the_claude_session_id_of_its_lines_and_none_when_they_had_none() {
         let dir = tempfile::tempdir().unwrap();
         let usage = |input: u64| json!({ "input_tokens": input, "output_tokens": 1 });
@@ -1030,7 +1191,7 @@ mod tests {
             json!({ "type": "assistant", "timestamp": "2026-10-24T10:04:00Z", "requestId": "r4", "message": { "id": "m4", "model": "claude-opus-5-5", "role": "assistant", "content": [], "usage": usage(100) } }).to_string(),
         ];
         std::fs::write(dir.path().join("s.jsonl"), lines.join("\n")).unwrap();
-        let rows = read(&[dir.path().to_owned()], 0, &table(), &PriceBook::default());
+        let rows = History::default().read(&[dir.path().to_owned()], 0, &table(), &PriceBook::default());
         let ids: Vec<_> = rows.iter().map(|r| (r.at, r.input, r.session_id.as_str())).collect();
         let at = unix_of("2026-10-24T10:00:00Z").unwrap();
         assert_eq!(ids, [(at, 3, "s1"), (at, 10, "s2"), (at, 100, "")], "one quarter hour and model, a row per session, each named by its lines' id");
@@ -1072,7 +1233,7 @@ mod tests {
         let mut book = PriceBook::default();
         let aliases = HashMap::from([("my-opus".to_owned(), Some("alias-mid".to_owned())), ("alias-mid".to_owned(), Some("claude-opus-5-5".to_owned())), ("loop-a".to_owned(), Some("loop-b".to_owned())), ("loop-b".to_owned(), Some("loop-a".to_owned()))]);
         book.apply(HashMap::new(), aliases).unwrap();
-        let rows = read(&[dir.path().to_owned()], 0, &table(), &book);
+        let rows = History::default().read(&[dir.path().to_owned()], 0, &table(), &book);
         let models: Vec<_> = rows.iter().map(|r| (r.model.as_str(), r.input, r.cost.map(|c| c.input))).collect();
         assert_eq!(models, [("claude-opus-5-5", 2_000_000, Some(10.0)), ("loop-a", 1_000_000, None)], "a chain resolves, a loop stays as it was");
         assert!(book.apply(HashMap::new(), HashMap::from([("x".to_owned(), Some(" x ".to_owned()))])).is_err());
