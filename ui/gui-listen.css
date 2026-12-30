@@ -1,7 +1,6 @@
 /* gui-listen.js's styles. */
 .listen[data-state="playing"] { color: var(--g-accent, currentColor); }
 .listen[data-state="loading"] .i { animation: listen-spin 0.9s linear infinite; }
-.report-row .head .listen { margin-left: 2px; }
 @keyframes listen-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .listen[data-state="loading"] .i { animation: none; } }
 .logo.elevenlabs svg { width: 60%; height: 60%; }

@@ -116,6 +116,8 @@ function reportClick(tabs, { machineId = "box", tabId = "tab-old-1", account = n
   context.esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   context.markdown = (text) => text;
   context.whenHtml = () => "";
+  context.icon = () => "";
+  context.reportDigest = (text) => ({ title: text, summary: "" });
   context.threadOf = (tab) => ({ workspace: { project: tab.view.cwd } });
   context.keyOf = (machine, id) => `${machine}:${id}`;
   context.tabByKey = (key) => context.tabs.find((tab) => tab.key === key) ?? null;

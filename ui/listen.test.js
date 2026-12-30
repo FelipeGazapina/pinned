@@ -25,6 +25,7 @@ function load(settings) {
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     markdown: (text) => `<p>${text}</p>`,
     whenHtml: () => "",
+    reportDigest: (text) => ({ title: text, summary: "" }),
   };
   vm.createContext(context);
   vm.runInContext(between(read("global-chat.js"), "function speechTextOf", "/** Why a thread waits"), context);
@@ -46,12 +47,13 @@ test("a message with no words to say offers no Listen", () => {
   assert.equal(load(connected).listenButtonHtml("s1", "```\nnpm test\n```"), "");
 });
 
-test("a Captain's report offers Listen, and a report with no reply does not", () => {
+test("a Captain's opened report offers Listen, and a report with no reply does not", () => {
   const context = load(connected);
-  const row = (text) => context.reportRowHtml({ project: "site", machineName: "node", machineId: "m1", tabId: "t1", text }, "t0", { open: new Set() }, "full:u1:0");
-  assert.match(row("Published v2."), /data-listen="listen:full:u1:0"/);
+  const row = (text, open = true) => context.reportRowHtml({ project: "site", machineName: "node", machineId: "m1", tabId: "t1", text }, "t0", { open: new Set(open ? ["full:u1:0"] : []) }, "full:u1:0");
+  assert.match(row("Published v2."), /<div class="report-actions"><button type="button" class="xs listen" data-listen="listen:full:u1:0"/);
+  assert.doesNotMatch(row("Published v2.", false), /data-listen/);
   assert.doesNotMatch(row("(no reply)"), /data-listen/);
-  assert.doesNotMatch(load({}).reportRowHtml({ project: "p", machineName: "n", machineId: "m", tabId: "t", text: "ok" }, "t0"), /data-listen/);
+  assert.doesNotMatch(load({}).reportRowHtml({ project: "p", machineName: "n", machineId: "m", tabId: "t", text: "ok" }, "t0", { open: new Set(["k"]) }, "k"), /data-listen/);
 });
 
 test("an Orchestrator's or a Captain's finished answer is the one that offers Listen", () => {
