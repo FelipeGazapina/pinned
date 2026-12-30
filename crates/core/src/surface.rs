@@ -332,6 +332,7 @@ pub const ACTIONS: &[Action] = &[
     h("import", Excluded, "a signed-out app's one-time move of its connectors"),
     h("stage", Write, "Moves an issue of the workflow your own session runs to the stage's Linear column, with the account's Linear connection.").wired(),
     h("slack_reply", Write, "Replies in a Slack thread of the workflow your own session runs, through the Slack bot that workflow uses.").wired(),
+    h("slack_download", Excluded, "an image of a workflow session's own Slack channel, which would come back as raw bytes: run `pinned slack download <file_id>`, which saves it and prints its path"),
     h("linear_create", Write, "Files a Linear issue for a Slack thread of the workflow your own session runs.").wired(),
     h("linear_take", Write, "Ties an existing Linear issue to a Slack thread of the workflow your own session runs.").wired(),
     h("run_set", Excluded, "a value a workflow session sets for its own graph run, which only that session's machine sends"),

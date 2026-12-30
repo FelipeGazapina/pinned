@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.5 (2026-12-30)
+
+### Changed
+
+- The Usage page reads only what your Claude transcripts gained since you last opened it, instead of every transcript of the last 90 days each time. On a Mac with 9.8 GB of transcripts, opening it again takes 0.1 s instead of 10 s. The first time after pinned starts still reads them all (#852).
+- Conversations stay on the machine that runs them. Sync no longer sends Claude transcripts to the hub or to your other machines, which still read a conversation from its own machine. Memory, skills and turn history still sync. A workflow whose conversation is on no machine that can take it opens a new session with the run's history.
+
 ## 0.19.4 (2026-12-18)
 
 ### Added
