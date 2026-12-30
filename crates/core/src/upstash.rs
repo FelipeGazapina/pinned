@@ -205,6 +205,10 @@ pub struct UsageBox {
     /// Only when pinned opened this box.
     #[serde(default)]
     pub pinned: Option<PinnedBox>,
+    /// The account's fixed box, which Upstash keeps running and bills by the hour it exists, not
+    /// by its CPU time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alive: bool,
 }
 
 /// What the hub knows of a box it opened.
@@ -286,6 +290,7 @@ pub fn usage_boxes(boxes: &[BoxData], since: u64) -> (Vec<UsageBox>, Totals) {
             cpu_hours: b.total_cpu_ns.map(|ns| ns / 3.6e12),
             compute_usd: b.total_compute_cost_usd,
             pinned: None,
+            keep_alive: false,
         })
         .collect();
     rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
@@ -675,7 +680,7 @@ mod tests {
         assert_eq!((a.name.as_str(), a.size.as_deref(), a.status.as_str(), a.created, a.last_activity), ("web", Some("large"), "running", 1_793_588_400, Some(1_794_398_400)));
         assert!((a.cpu_hours.unwrap() - 2.0).abs() < 1e-9);
         assert_eq!((a.compute_usd, a.pinned.clone()), (Some(1.5), None));
-        assert_eq!(*b, UsageBox { id: "b".into(), name: "".into(), size: None, status: "paused".into(), created: 1_793_836_800, last_activity: None, cpu_hours: None, compute_usd: None, pinned: None });
+        assert_eq!(*b, UsageBox { id: "b".into(), name: "".into(), size: None, status: "paused".into(), created: 1_793_836_800, last_activity: None, cpu_hours: None, compute_usd: None, pinned: None, keep_alive: false });
         assert_eq!((c.created, c.last_activity), (1_793_700_000, Some(1_793_700_005)), "a millisecond stamp reads as seconds");
         assert!((c.cpu_hours.unwrap() - 1.0).abs() < 1e-9);
     }
