@@ -1624,6 +1624,8 @@ pub struct Machine {
     orchestration_dir: Option<PathBuf>,
     /// Each working worker thread's spend so far, by task, across every session it ran.
     meters: Mutex<HashMap<String, usage::Meter>>,
+    /// The accounts' transcripts as the Usage page last read them.
+    token_history: Mutex<usage::History>,
     /// The models with no price a team box's worker used, by task, each logged once.
     worker_unpriced: Mutex<HashMap<String, HashSet<String>>>,
     /// The price list the meters price with, and when it was read and last tried.
@@ -1910,6 +1912,7 @@ impl Machine {
             memories,
             orchestration_dir: dir.clone(),
             meters: Mutex::default(),
+            token_history: Mutex::default(),
             worker_unpriced: Mutex::default(),
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
@@ -2351,7 +2354,8 @@ impl Machine {
             Call::PullRequestStack { repo, number } => json(pulls::stack(&home(), self.launch.path_env.as_deref(), &repo, number)?),
             Call::TokenUsage { since } => {
                 let homes: Vec<PathBuf> = self.accounts.list().iter().filter(|a| a.provider.spec().harness).map(|a| self.accounts.home(a).join("projects")).collect();
-                json(usage::read(&homes, since, &usage::rates(self.rates_file.as_deref()), &usage::PriceBook::load(self.prices_file().as_deref())))
+                let (rates, book) = (usage::rates(self.rates_file.as_deref()), usage::PriceBook::load(self.prices_file().as_deref()));
+                json(self.token_history.lock().unwrap().read(&homes, since, &rates, &book))
             }
             Call::SessionCosts { since } => json(self.session_costs.lock().unwrap().since(since)),
             Call::UsagePrices => json(usage::PriceBook::load(self.prices_file().as_deref())),
