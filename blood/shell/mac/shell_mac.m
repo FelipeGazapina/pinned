@@ -6,16 +6,21 @@
 
 static NSString *str(const uint8_t *p, size_t n) { return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding]; }
 
-@interface PinnedShell : NSObject <WKScriptMessageHandler, WKURLSchemeHandler, NSWindowDelegate>
+@interface PinnedShell : NSObject <WKScriptMessageHandler, WKURLSchemeHandler, WKNavigationDelegate, NSWindowDelegate>
 @property NSMutableArray<NSData *> *inbox;
 @property NSString *root;
 @property NSPanel *panel;
 @property WKWebView *web;
+// The one page outside the app a frame may open next.
+@property NSString *permit;
 @property BOOL closed;
 @end
 
 @implementation PinnedShell
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m {
+    // A page shown in a frame has this handler too, and only the app's own document may give orders.
+    WKSecurityOrigin *from = m.frameInfo.securityOrigin;
+    if (!m.frameInfo.mainFrame || ![from.protocol isEqual:@"tauri"] || ![from.host isEqual:@"localhost"]) return;
     if ([m.body isKindOfClass:NSString.class]) [self.inbox addObject:[(NSString *)m.body dataUsingEncoding:NSUTF8StringEncoding]];
 }
 - (void)webView:(WKWebView *)w startURLSchemeTask:(id<WKURLSchemeTask>)t {
@@ -30,6 +35,15 @@ static NSString *str(const uint8_t *p, size_t n) { return [[NSString alloc] init
     [t didFinish];
 }
 - (void)webView:(WKWebView *)w stopURLSchemeTask:(id<WKURLSchemeTask>)t {}
+- (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    NSURL *to = a.request.URL;
+    BOOL app = [to.scheme isEqual:@"tauri"] && [to.host isEqual:@"localhost"];
+    BOOL frame = a.targetFrame && !a.targetFrame.mainFrame;
+    BOOL ours = frame && [@[@"about", @"blob", @"data"] containsObject:to.scheme ?: @""];
+    BOOL permitted = frame && self.permit && [to.absoluteString isEqual:self.permit];
+    if (permitted) self.permit = nil;
+    decide(app || ours || permitted ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
 - (void)windowWillClose:(NSNotification *)n { self.closed = YES; }
 @end
 
@@ -53,6 +67,7 @@ void pinned_shell_open(const uint8_t *root, size_t root_n, const uint8_t *js, si
     shell.panel.releasedWhenClosed = NO;
     shell.panel.delegate = shell;
     shell.web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h) configuration:cfg];
+    shell.web.navigationDelegate = shell;
     shell.panel.contentView = shell.web;
     [shell.panel orderFrontRegardless];
     [shell.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"tauri://localhost/index.html"]]];
@@ -74,6 +89,8 @@ int64_t pinned_shell_next(uint8_t *out, size_t cap, double seconds) {
         return (int64_t)m.length;
     }
 }
+
+void pinned_shell_permit(const uint8_t *url, size_t n) { shell.permit = str(url, n); }
 
 void pinned_shell_eval(const uint8_t *js, size_t n) { @autoreleasepool { [shell.web evaluateJavaScript:str(js, n) completionHandler:nil]; } }
 

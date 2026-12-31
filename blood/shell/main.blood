@@ -6,6 +6,8 @@ pub extern service Window {
     /// 0 for none, -1 once the window closed, or minus the length `out` is too short for.
     fn next(mut out: [u8], seconds: f64) -> i64 = "pinned_shell_next"
     fn eval(js: [u8]) = "pinned_shell_eval"
+    /// Lets one frame open `url` once.
+    fn permit(url: [u8]) = "pinned_shell_permit"
     fn snapshot(path: [u8]) -> i32 = "pinned_shell_snapshot"
 }
 
@@ -68,6 +70,7 @@ fn run(o: Options, mut rust: Peer, mut blood: Peer) -> u8 needs { Window, std.sy
         for step in steps {
             match step {
                 .Page(js) => Window.eval(js)
+                .Permit { url } => Window.permit(url)
                 .Send { to, line } => if to == .Blood { blood.say(line) } else { rust.say(line) }
             }
         }

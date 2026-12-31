@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs pinned's Blood shell from this checkout, on a config folder of its own.
 #
-#   scripts/blood-shell.sh [shell options]     build and run
+#   scripts/blood-shell.sh [shell options]     build and run, with PINNED_BLOOD_CONFIG as the config folder if set
 #   scripts/blood-shell.sh compare             answer the same calls with both backends and compare
 #
 # Rust is compiled once per version of its sources and kept in ~/.cache/pinned-backend, so every

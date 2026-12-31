@@ -41,6 +41,7 @@ pub const BRIDGE: str = r#"
       settle?.[good ? 0 : 1](value);
     },
     emit: (event, payload) => (heard.get(event) ?? []).forEach((h) => h({ payload })),
+    drop: (id) => channels.delete(id),
     output: (id, data) => channels.get(id)?.onmessage(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)).buffer),
   };
 })();

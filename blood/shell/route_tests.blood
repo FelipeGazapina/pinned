@@ -1,5 +1,7 @@
 namespace shell
 
+fn permit(url: str) -> str { "{\"id\":8,\"cmd\":\"permit_frame_navigation\",\"args\":{\"url\":${std.json.encode(url)}}}" }
+
 fn asked(mut r: Route, message: str) -> Vec<Step> { r.asked(std.bytes.of_str(message)) }
 
 test "a call goes to the backend that owns it, word for word" {
@@ -12,12 +14,21 @@ test "a tab's output goes to the channel that attached last" {
     let r = Route.new()
     let _ = asked(mut r, r#"{"id":1,"cmd":"attach_tab","args":{"tab":"t1","output":{"id":"9"}}}"#)
     assert asked(mut r, r#"{"id":2,"cmd":"attach_tab","args":{"tab":"t1","output":{"id":"10"}}}"#) == [
+        .Page("__pinned.drop(\"9\")"),
         .Send { to: .Rust, line: r#"{"type":"unsubscribe","tab":"t1","viewer":"9"}"# },
         .Send { to: .Rust, line: r#"{"type":"subscribe","tab":"t1","viewer":"10"}"# },
         .Page("__pinned.reply(2, true, null)"),
     ]
-    assert asked(mut r, r#"{"id":3,"cmd":"detach_tab","args":{"tab":"t1"}}"#).len() == 2
+    assert asked(mut r, r#"{"id":3,"cmd":"detach_tab","args":{"tab":"t1"}}"#).len() == 3
     assert asked(mut r, r#"{"id":4,"cmd":"detach_tab","args":{"tab":"t1"}}"#) == [.Page("__pinned.reply(4, true, null)")]
+}
+
+test "a frame may open only a page this machine serves" {
+    let r = Route.new()
+    assert asked(mut r, permit("http://127.0.0.1:5123/files/a.html")) == [.Permit { url: "http://127.0.0.1:5123/files/a.html" }, .Page("__pinned.reply(8, true, null)")]
+    for url in ["https://example.com/", "http://127.0.0.1.example.com/", "http://localhost@example.com/", "file:///etc/passwd", "tauri://localhost/", "nonsense"] {
+        assert asked(mut r, permit(url)) == [.Page("__pinned.reply(8, false, \"not a loopback page\")")]
+    }
 }
 
 test "what the shell cannot do is refused by name and counted" {

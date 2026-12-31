@@ -55,7 +55,7 @@ def main():
     now = int(time.time())
     midnight = now - now % DAY
     failed = 0
-    with tempfile.TemporaryDirectory(dir=home / ".cache") as root:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("XDG_CACHE_HOME", home / ".cache")) as root:
         root = Path(root)
         claude, agy, config = root / "claude", root / "agy", root / "config"
         clone(Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude")) / "projects", claude / "projects")
@@ -77,7 +77,7 @@ def main():
         for since in [midnight - 90 * DAY, midnight - 90 * DAY, midnight - 30 * DAY, midnight - 7 * DAY + 12345, now - DAY, 0]:
             call = {"cmd": "token_usage", "since": since}
             (theirs, slow), (ours, quick) = rust.ask(call), blood.ask(call)
-            counted = [r["output"] for r in ours.get("ok", []) if r["session_id"] == "compare"]
+            counted = [r["output"] for r in ours.get("ok", []) if r.get("session_id") == "compare"]
             same = "ok" in theirs and by_row(theirs) == by_row(ours) and counted == [7]
             failed += not same
             print(f"{'same     ' if same else 'DIFFERENT'} token_usage since {since}: {len(ours.get('ok', []))} rows, Rust {slow:.2f} s, Blood {quick:.2f} s")

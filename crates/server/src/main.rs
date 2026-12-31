@@ -319,7 +319,9 @@ fn backend(args: &[String]) -> Result<(), String> {
     let dir = PathBuf::from(Args::parse(args, &["config-dir"], 0)?.required("config-dir")?);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
     let exe = std::env::current_exe().map_err(|e| format!("could not find pinned-server's own binary: {e}"))?;
-    let launch = Launch::prepare(&exe).map_err(|e| format!("could not prepare claude's settings: {e}"))?;
+    let mut launch = Launch::prepare(&exe).map_err(|e| format!("could not prepare claude's settings: {e}"))?;
+    // The listener below answers no reminder.
+    launch.reminders = false;
     if let Some(config) = &launch.mcp_config {
         reminders::write_mcp_config(config, &exe, false).map_err(|e| format!("could not write claude's MCP config: {e}"))?;
     }
