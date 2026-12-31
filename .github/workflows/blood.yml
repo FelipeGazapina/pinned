@@ -1,0 +1,55 @@
+name: blood
+
+# The Blood half of pinned: blood/ checks, lints clean of warnings, passes its tests and builds.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Blood that blood/workspace.blood pins
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' blood/workspace.blood)
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o install.sh
+          sh install.sh --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+        working-directory: blood
+      - run: blood test
+        working-directory: blood
+      - name: The window and the backend build
+        run: |
+          blood build backend.main -o "$RUNNER_TEMP/backend"
+          blood build shell.main -o "$RUNNER_TEMP/shell"
+        working-directory: blood
+      - name: The window draws the UI over two backends
+        run: |
+          mkdir "$RUNNER_TEMP/config"
+          # Stands in for Rust's backend, which this job does not compile: it refuses every call.
+          cat > "$RUNNER_TEMP/rust" <<'EOF'
+          #!/usr/bin/env python3
+          import json, sys
+          for line in sys.stdin:
+              frame = json.loads(line)
+              if frame["type"] == "call":
+                  print(json.dumps({"type": "reply", "id": frame["id"], "err": "not in this job"}), flush=True)
+          EOF
+          chmod +x "$RUNNER_TEMP/rust"
+          "$RUNNER_TEMP/shell" --ui ui --rust "$RUNNER_TEMP/rust" --blood "$RUNNER_TEMP/backend" --config-dir "$RUNNER_TEMP/config" \
+            --claude-home "$RUNNER_TEMP/none" --antigravity-home "$RUNNER_TEMP/none" --shot "$RUNNER_TEMP/shell.png" \
+            --script 'localTransport.call({ cmd: "token_usage", since: 0 }).then((rows) => invoke(`blood_answered_${rows.length}`))' 2>&1 | tee said.txt
+          grep -Fx 'refused 1 x blood_answered_0' said.txt
+          test "$(stat -f %z "$RUNNER_TEMP/shell.png")" -gt 20000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shell
+          path: ${{ runner.temp }}/shell.png

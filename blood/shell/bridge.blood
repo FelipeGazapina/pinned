@@ -1,0 +1,48 @@
+/// The part of Tauri's `window.__TAURI__` that `ui/` uses, over the page's one message handler.
+namespace shell
+
+pub const BRIDGE: str = r#"
+(() => {
+  let next = 0;
+  const waiting = new Map(), heard = new Map(), channels = new Map();
+  const post = (message) => webkit.messageHandlers.pinned.postMessage(JSON.stringify(message));
+  const invoke = (cmd, args = {}) => new Promise((ok, no) => {
+    waiting.set(++next, [ok, no]);
+    post({ id: next, cmd, args });
+  });
+  class Channel {
+    constructor() {
+      this.id = String(++next);
+      this.onmessage = () => {};
+      channels.set(this.id, this);
+    }
+  }
+  const appWindow = new Proxy({}, {
+    get: (_, op) => (...args) => op.startsWith("on") ? Promise.resolve(() => {}) : invoke("window", { op, args: args.map(String) }),
+  });
+  class Pair { constructor(a, b) { Object.assign(this, { width: a, height: b, x: a, y: b }); } }
+  window.__TAURI__ = {
+    core: { Channel, invoke },
+    window: { getCurrentWindow: () => appWindow },
+    webview: { getCurrentWebview: () => ({ onDragDropEvent: async () => () => {}, setZoom: async () => {} }) },
+    dpi: { LogicalSize: Pair, LogicalPosition: Pair },
+    app: { getVersion: async () => "blood" },
+    event: {
+      listen: async (event, handler) => {
+        heard.set(event, [...(heard.get(event) ?? []), handler]);
+        return () => heard.set(event, heard.get(event).filter((h) => h !== handler));
+      },
+    },
+  };
+  window.__pinned = {
+    reply(id, good, value) {
+      const settle = waiting.get(id);
+      waiting.delete(id);
+      settle?.[good ? 0 : 1](value);
+    },
+    emit: (event, payload) => (heard.get(event) ?? []).forEach((h) => h({ payload })),
+    drop: (id) => channels.delete(id),
+    output: (id, data) => channels.get(id)?.onmessage(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)).buffer),
+  };
+})();
+"#

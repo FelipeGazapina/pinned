@@ -1,0 +1,115 @@
+namespace backend
+
+/// Where this backend reads what others write. It writes nothing.
+pub struct Options {
+    /// pinned's own folder: the accounts the user added and the prices.
+    config: str = ""
+    /// The homes of the accounts every machine has.
+    claude: str = ""
+    antigravity: str = ""
+}
+
+/// An account the user added, whose home is `accounts/<id>` in the config folder.
+@derive(std.Json)
+struct Account { id: str, provider: str }
+
+/// A call frame as far as this backend reads it. The call stays JSON for its own reader.
+@derive(std.Json)
+struct Asked { id: u64, @std.Json(raw) call: str }
+
+@derive(std.Json)
+struct Named { cmd: str }
+
+@derive(std.Json)
+struct TokenUsage { since: u64 }
+
+@derive(std.Json)
+struct Done { @std.Json(rename: "type") kind: str = "reply", id: u64, @std.Json(raw) ok: str }
+
+@derive(std.Json)
+struct Refused { @std.Json(rename: "type") kind: str = "reply", id: u64, err: str }
+
+pub struct Backend { options: Options, history: usage.History }
+
+pub fn Backend.new(move options: Options) -> Backend { Backend { options, history: usage.History.new() } }
+
+fn read_or_empty(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+fn json_or<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs } {
+    std.json.decode_bytes<T>(read_or_empty(path)) catch { std.json.Bad { .. } => fallback }
+}
+
+/// The transcript folders of every account whose CLI writes Claude Code's transcripts, as
+/// `accounts.rs` lists them: the built-in ones not removed, then the added ones.
+pub fn projects_of(o: Options) -> Vec<str> needs { std.sys.Fs } {
+    let added: Vec<Account> = json_or("${o.config}/accounts.json", [])
+    let removed: Vec<str> = json_or("${o.config}/removed-accounts.json", [])
+    let dirs: Vec<str> = []
+    for (id, home) in [("claude", o.claude.clone()), ("antigravity", o.antigravity.clone())] {
+        let gone = removed.contains(id)
+        for a in added { if a.id == id { gone = true } }
+        if !gone { dirs.push("$home/projects") }
+    }
+    for a in added {
+        if a.provider == "claude" || a.provider == "antigravity" { dirs.push("${o.config}/accounts/${a.id}/projects") }
+    }
+    dirs
+}
+
+/// The answer as JSON, or why there is none.
+fn Backend.call(mut b: Backend, call: str) -> Result<str, str> needs { std.sys.Fs } {
+    let .Ok(named) = try std.json.decode<Named>(call) else { return .Err("a call names its cmd") }
+    match named.cmd {
+        "token_usage" => {
+            let .Ok(asked) = try std.json.decode<TokenUsage>(call) else { return .Err("token_usage needs since") }
+            let rates = usage.parse_rates(read_or_empty("${b.options.config}/usage-model-rates.json"))
+            let book = json_or("${b.options.config}/usage-prices.json", usage.PriceBook.empty())
+            .Ok(std.json.encode(b.history.read(projects_of(b.options), asked.since, rates, book)))
+        }
+        cmd => .Err("Blood does not answer $cmd"),
+    }
+}
+
+/// The reply to one frame, or none for a line nobody waits on.
+pub fn Backend.answer(mut b: Backend, line: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(asked) = try std.json.decode<Asked>(line) else { return .None }
+    .Some(match b.call(asked.call) {
+        .Ok(ok) => std.json.encode(Done { id: asked.id, ok }),
+        .Err(err) => std.json.encode(Refused { id: asked.id, err }),
+    })
+}
+
+pub fn options_of(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let .Some(value) = args.get_cloned(i + 1) else { return .Err("${args[i]} needs a value") }
+        match args[i] {
+            "--config-dir" => o.config = value
+            "--claude-home" => o.claude = value
+            "--antigravity-home" => o.antigravity = value
+            other => return .Err("unknown option $other")
+        }
+        i += 2
+    }
+    if o.config.is_empty() || o.claude.is_empty() || o.antigravity.is_empty() { return .Err("--config-dir, --claude-home and --antigravity-home are required") }
+    .Ok(o)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let options = match options_of(std.os.args()) {
+        .Ok(o) => o.clone(),
+        .Err(why) => { std.sys.Stdio.eprintln("pinned-blood-backend: $why"); return 2 }
+    }
+    let b = Backend.new(move options)
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(64 * 1024 * 1024))
+    loop {
+        let next = input.next_line() catch { _ => return 1 }
+        let .Some(line) = next else { return 0 }
+        if b.answer(line) is .Some(reply) {
+            if !(try std.sys.Stdio.write_out("$reply\n")).is_ok() { return 1 }
+        }
+    }
+}

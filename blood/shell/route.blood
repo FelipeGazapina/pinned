@@ -1,0 +1,144 @@
+/// What becomes of each thing the page asks and each line a backend says. No I/O: the loop in
+/// `main.blood` carries out what these return.
+namespace shell
+
+/// One message of the page. The arguments stay JSON for the command's own reader.
+@derive(std.Json)
+struct Invoke { id: u64, cmd: str, @std.Json(raw) args: str }
+
+@derive(std.Json)
+struct CallArgs { @std.Json(raw) call: str }
+
+@derive(std.Json)
+struct Named { cmd: str }
+
+@derive(std.Json)
+struct TabArgs { tab: str }
+
+@derive(std.Json)
+struct UrlArgs { url: str }
+
+@derive(std.Json)
+struct ChannelRef { id: str }
+
+@derive(std.Json)
+struct AttachArgs { tab: str, output: ChannelRef }
+
+/// The hub's frames for a machine that this shell sends (`wire::ToMachine`).
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum ToBackend {
+    Call { id: u64, @std.Json(raw) call: str },
+    Subscribe { tab: str, viewer: str },
+    Unsubscribe { tab: str, viewer: str },
+}
+
+/// What the loop does next: runs a script in the page, lets a frame open a page of this machine,
+/// or sends a line to a backend.
+@derive(Eq, Show)
+pub enum Step {
+    Page { js: str },
+    Permit { url: str },
+    Send { to: Owner, line: str },
+}
+
+pub struct Route {
+    /// The channel each tab's output goes to, which the page names when it attaches.
+    viewers: Map<str, str>
+    /// The calls a backend has not answered.
+    waiting: Set<u64>
+    /// How often the page asked for each command the shell does not have.
+    refused: std.OrderedMap<str, u64>
+}
+
+pub fn Route.new() -> Route { Route { viewers: Map.new(), waiting: Set.new(), refused: std.OrderedMap.new() } }
+
+/// The account page's view of a machine with no hub (`View` in `src/account.rs`).
+const SIGNED_OUT: str = r#"{"signed_in":false,"online":false,"hub":"","email":"","machine_id":"","user_token":""}"#
+
+fn answered(id: u64, json: str) -> Step { .Page("__pinned.reply($id, true, $json)") }
+
+fn refused(id: u64, why: str) -> Step { .Page("__pinned.reply($id, false, ${std.json.encode(why)})") }
+
+fn send(to: Owner, frame: ToBackend) -> Step { .Send { to, line: std.json.encode(frame) } }
+
+/// Whether `url` is a page this machine serves, as the ones `file_url` answers are.
+fn on_loopback(url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    u.scheme == "http" && u.userinfo.is_empty() && (u.host == "127.0.0.1" || u.host == "localhost" || u.host == "[::1]" || u.host == "::1")
+}
+
+/// Forgets a channel, so a closed tab's terminal can go.
+fn dropped(channel: str) -> Step { .Page("__pinned.drop(${std.json.encode(channel)})") }
+
+fn Route.call(mut r: Route, to: Owner, id: u64, call: str) -> Vec<Step> {
+    let _ = r.waiting.insert(id)
+    [send(to, .Call { id, call: call.clone() })]
+}
+
+/// The steps one message of the page leads to.
+pub fn Route.asked(mut r: Route, message: [u8]) -> Vec<Step> {
+    let .Ok(m) = try std.json.decode_bytes<Invoke>(message) else { return [] }
+    match m.cmd {
+        "machine_call" | "machine_call_slow" => {
+            let .Ok(a) = try std.json.decode<CallArgs>(m.args) else { return [refused(m.id, "${m.cmd} needs a call")] }
+            let .Ok(named) = try std.json.decode<Named>(a.call) else { return [refused(m.id, "a call names its cmd")] }
+            r.call(owner_of(named.cmd), m.id, a.call)
+        }
+        "close_tab" => {
+            let .Ok(a) = try std.json.decode<TabArgs>(m.args) else { return [refused(m.id, "close_tab needs a tab")] }
+            r.call(.Rust, m.id, "{\"cmd\":\"close_tab\",\"tab\":${std.json.encode(a.tab)}}")
+        }
+        "attach_tab" => {
+            let .Ok(a) = try std.json.decode<AttachArgs>(m.args) else { return [refused(m.id, "attach_tab needs a tab and an output")] }
+            let steps: Vec<Step> = []
+            if r.viewers.get_cloned(a.tab) is .Some(old) {
+                steps.push(dropped(old))
+                steps.push(send(.Rust, .Unsubscribe { tab: a.tab.clone(), viewer: old }))
+            }
+            r.viewers.insert(a.tab.clone(), a.output.id.clone())
+            steps.push(send(.Rust, .Subscribe { tab: a.tab.clone(), viewer: a.output.id.clone() }))
+            steps.push(answered(m.id, "null"))
+            steps
+        }
+        "detach_tab" => {
+            let .Ok(a) = try std.json.decode<TabArgs>(m.args) else { return [refused(m.id, "detach_tab needs a tab")] }
+            let .Some(viewer) = r.viewers.remove(a.tab) else { return [answered(m.id, "null")] }
+            [dropped(viewer), send(.Rust, .Unsubscribe { tab: a.tab.clone(), viewer }), answered(m.id, "null")]
+        }
+        "permit_frame_navigation" => {
+            let .Ok(a) = try std.json.decode<UrlArgs>(m.args) else { return [refused(m.id, "permit_frame_navigation needs a url")] }
+            if !on_loopback(a.url) { return [refused(m.id, "not a loopback page")] }
+            [.Permit { url: a.url.clone() }, answered(m.id, "null")]
+        }
+        // The Rust backend restores its tabs as it starts.
+        "restore_tabs" | "check_update" => [answered(m.id, "null")]
+        "account" => [answered(m.id, SIGNED_OUT)]
+        "get_opacity" => [answered(m.id, "100")]
+        "get_usage" | "font_families" => [answered(m.id, "[]")]
+        cmd => {
+            r.refused.insert(cmd.clone(), (r.refused.get_cloned(cmd) ?? 0) + 1)
+            [refused(m.id, "$cmd does not work in the Blood shell yet")]
+        }
+    }
+}
+
+/// The step one line of a backend leads to, or none for one that says nothing to the page.
+pub fn Route.said(mut r: Route, line: str) -> Option<Step> {
+    try {
+        let frame = std.json.Cursor.new(line)
+        match frame.field("type")?.as_str()? {
+            "reply" => {
+                let id = frame.field("id")?.as_u64()?
+                let _ = r.waiting.remove(id)
+                if frame.get_field("err")? is .Some(err) { return .Some(refused(id, err.as_str()?)) }
+                .Some(answered(id, std.bytes.to_str(frame.field("ok")?.raw()?) ?? "null"))
+            }
+            "event" => .Some(.Page("__pinned.emit(\"machine\", ${std.bytes.to_str(frame.field("event")?.raw()?) ?? "null"})")),
+            "output" => .Some(.Page("__pinned.output(${std.json.encode(frame.field("viewer")?.as_str()?)}, ${std.json.encode(frame.field("data")?.as_str()?)})")),
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}

@@ -1,0 +1,38 @@
+namespace shell
+
+test "a backend's lines arrive whole, and its end is an error" {
+    provide { std.sys.Host } {
+        let p = Peer.start("/bin/sh", ["-c", "read x; printf 'half'; sleep 0.1; printf \" $$x\\nsecond\\n\""])?
+        p.say("line")
+        let sent = (try p.push()).is_ok()
+        let got: Vec<str> = []
+        let ended = false
+        for _ in 0..200 {
+            let lines = p.heard() catch { std.sys.IoError { .. } => { ended = true; break } }
+            got.append_move(move lines)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        Peer.stop(move p)
+        assert sent && ended
+        assert got == ["half line", "second"]
+    }
+}
+
+test "two megabytes each way do not stop either side" {
+    provide { std.sys.Host } {
+        let p = Peer.start("/bin/cat", [])?
+        let line = "x".repeat(1 << 20)
+        p.say(line)
+        p.say(line)
+        let got: u64 = 0
+        let ok = true
+        for _ in 0..2000 {
+            ok = ok && (try p.push()).is_ok()
+            for l in p.heard() catch { std.sys.IoError { .. } => [] } { got += l.len() }
+            if got == 2 << 20 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        Peer.stop(move p)
+        assert ok && got == 2 << 20
+    }
+}

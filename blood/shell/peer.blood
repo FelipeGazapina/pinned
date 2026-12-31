@@ -1,0 +1,51 @@
+/// A backend running as a child, one JSON line each way.
+namespace shell
+
+pub struct Peer { child: std.sys.IoChild, rx: std.bytes.Bytes, scanned: u64, tx: std.bytes.Bytes }
+
+pub fn Peer.start(program: str, args: Vec<str>) -> Peer needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    Peer { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?, rx: std.bytes.Bytes.new(), scanned: 0, tx: std.bytes.Bytes.new() }
+}
+
+/// Queues a line. `push` sends it, so a backend that reads slowly never stops the loop that reads
+/// what it writes.
+pub fn Peer.say(mut p: Peer, line: str) {
+    p.tx.push_str(line)
+    p.tx.push_byte('\n')
+}
+
+/// Sends what the pipe takes now.
+pub fn Peer.push(mut p: Peer) fails { std.sys.IoError } {
+    while p.tx.len() > 0 {
+        let n = p.child.write_some(p.tx) catch { std.sys.IoError { kind: .WouldBlock, .. } => return, _ => ? }
+        p.tx.consume(n)
+    }
+}
+
+/// The whole lines that arrived, without waiting. Fails once the backend is gone.
+pub fn Peer.heard(mut p: Peer) -> Vec<str> fails { std.sys.IoError } {
+    let ended = false
+    loop {
+        let n = p.child.read_stdout_within(mut p.rx, 0) catch { std.sys.IoError { kind: .TimedOut, .. } => break, _ => ? }
+        if n == 0 { ended = true; break }
+    }
+    let lines: Vec<str> = []
+    loop {
+        let nl = std.bytes.find_byte(p.rx, p.scanned, p.rx.len(), '\n')
+        if nl == p.rx.len() { p.scanned = nl; break }
+        lines.push(std.bytes.to_str(p.rx.view_range(0, nl)) ?? "")
+        p.rx.consume(nl + 1)
+        p.scanned = 0
+    }
+    if ended && lines.is_empty() { fail std.sys.io(.BrokenPipe, "the backend stopped") }
+    lines
+}
+
+/// Closing its input ends a backend: Rust's saves its sessions first.
+pub fn Peer.stop(move p: Peer) needs { std.sys.Process } {
+    let Peer { child, .. } = move p
+    child.close_stdin()
+    let _ = try std.sys.IoChild.wait(move child)
+}

@@ -1,0 +1,104 @@
+namespace shell
+
+pub extern service Window {
+    fn open(root: [u8], js: [u8], x: f64, y: f64, w: f64, h: f64, keeps: bool) = "pinned_shell_open"
+    /// Runs the event loop until the page posts a message or `seconds` pass. The message's length,
+    /// 0 for none, -1 once the window closed, or minus the length `out` is too short for.
+    fn next(mut out: [u8], seconds: f64) -> i64 = "pinned_shell_next"
+    fn eval(js: [u8]) = "pinned_shell_eval"
+    /// Lets one frame open `url` once.
+    fn permit(url: [u8]) = "pinned_shell_permit"
+    fn snapshot(path: [u8]) -> i32 = "pinned_shell_snapshot"
+}
+
+/// How long the loop sleeps between looks at the backends, busy and after a second of quiet.
+const BUSY: f64 = 0.008
+const QUIET: f64 = 0.1
+
+pub struct Options {
+    ui: str = ""
+    rust: str = ""
+    blood: str = ""
+    config: str = ""
+    claude: str = ""
+    antigravity: str = ""
+    /// Draws off screen, runs `script` once the page is up, saves a picture here and ends.
+    shot: str = ""
+    script: str = ""
+}
+
+pub fn options_of(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let .Some(value) = args.get_cloned(i + 1) else { return .Err("${args[i]} needs a value") }
+        match args[i] {
+            "--ui" => o.ui = value
+            "--rust" => o.rust = value
+            "--blood" => o.blood = value
+            "--config-dir" => o.config = value
+            "--claude-home" => o.claude = value
+            "--antigravity-home" => o.antigravity = value
+            "--shot" => o.shot = value
+            "--script" => o.script = value
+            other => return .Err("unknown option $other")
+        }
+        i += 2
+    }
+    if o.ui.is_empty() || o.rust.is_empty() || o.blood.is_empty() || o.config.is_empty() { return .Err("--ui, --rust, --blood and --config-dir are required") }
+    .Ok(o)
+}
+
+/// Carries messages between the page and the backends until the window closes or a backend stops.
+fn run(o: Options, mut rust: Peer, mut blood: Peer) -> u8 needs { Window, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let shot = !o.shot.is_empty()
+    Window.open(o.ui, BRIDGE, if shot { -4000.0 } else { 40.0 }, 60.0, 1100.0, 720.0, !shot)
+    let route = Route.new()
+    let buf: Vec<u8> = Vec.filled(1 << 20, 0)
+    let started = std.sys.Clock.now()
+    let active = started
+    let scripted = false
+    loop {
+        let now = std.sys.Clock.now()
+        let n = Window.next(mut buf, if now - active < 1_000_000_000 { BUSY } else { QUIET })
+        if n == -1 { return 0 }
+        if n < -1 { buf = Vec.filled((0 - n).to_u64(), 0); continue }
+        let steps: Vec<Step> = if n > 0 { route.asked(buf[0..n.to_u64()]) } else { [] }
+        for line in rust.heard()? { if route.said(line) is .Some(step) { steps.push(step.clone()) } }
+        for line in blood.heard()? { if route.said(line) is .Some(step) { steps.push(step.clone()) } }
+        if !steps.is_empty() { active = now }
+        for step in steps {
+            match step {
+                .Page(js) => Window.eval(js)
+                .Permit { url } => Window.permit(url)
+                .Send { to, line } => if to == .Blood { blood.say(line) } else { rust.say(line) }
+            }
+        }
+        rust.push()?
+        blood.push()?
+        if !shot { continue }
+        if !scripted && now - started > 2_000_000_000 { Window.eval(o.script); scripted = true; active = now }
+        if scripted && route.waiting.is_empty() && now - active > 2_000_000_000 {
+            route.refused.for_each { cmd, times => std.sys.Stdio.eprintln("refused $times x $cmd") }
+            return if Window.snapshot(o.shot) == 1 { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Window } {
+        let o = match options_of(std.os.args()) {
+            .Ok(o) => o.clone(),
+            .Err(why) => { std.sys.Stdio.eprintln("pinned-shell: $why"); return 2 }
+        }
+        try {
+            let rust = Peer.start(o.rust, ["backend", "--config-dir", o.config.clone()])?
+            defer Peer.stop(move rust)
+            let blood = Peer.start(o.blood, ["--config-dir", o.config.clone(), "--claude-home", o.claude.clone(), "--antigravity-home", o.antigravity.clone()])?
+            defer Peer.stop(move blood)
+            run(o, mut rust, mut blood)?
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pinned-shell: $path: $kind"); 1 }
+        }
+    }
+}
