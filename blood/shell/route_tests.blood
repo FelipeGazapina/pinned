@@ -1,0 +1,41 @@
+namespace shell
+
+fn asked(mut r: Route, message: str) -> Vec<Step> { r.asked(std.bytes.of_str(message)) }
+
+test "a call goes to the backend that owns it, word for word" {
+    let r = Route.new()
+    assert asked(mut r, r#"{"id":4,"cmd":"machine_call_slow","args":{"call":{"cmd":"token_usage","since":12}}}"#) == [.Send { to: .Blood, line: r#"{"type":"call","id":4,"call":{"cmd":"token_usage","since":12}}"# }]
+    assert asked(mut r, r#"{"id":5,"cmd":"machine_call","args":{"call":{"cmd":"write_input","tab":"t","data":"\u001b[A"}}}"#) == [.Send { to: .Rust, line: r#"{"type":"call","id":5,"call":{"cmd":"write_input","tab":"t","data":"\u001b[A"}}"# }]
+}
+
+test "a tab's output goes to the channel that attached last" {
+    let r = Route.new()
+    let _ = asked(mut r, r#"{"id":1,"cmd":"attach_tab","args":{"tab":"t1","output":{"id":"9"}}}"#)
+    assert asked(mut r, r#"{"id":2,"cmd":"attach_tab","args":{"tab":"t1","output":{"id":"10"}}}"#) == [
+        .Send { to: .Rust, line: r#"{"type":"unsubscribe","tab":"t1","viewer":"9"}"# },
+        .Send { to: .Rust, line: r#"{"type":"subscribe","tab":"t1","viewer":"10"}"# },
+        .Page("__pinned.reply(2, true, null)"),
+    ]
+    assert asked(mut r, r#"{"id":3,"cmd":"detach_tab","args":{"tab":"t1"}}"#).len() == 2
+    assert asked(mut r, r#"{"id":4,"cmd":"detach_tab","args":{"tab":"t1"}}"#) == [.Page("__pinned.reply(4, true, null)")]
+}
+
+test "what the shell cannot do is refused by name and counted" {
+    let r = Route.new()
+    let why = "__pinned.reply(6, false, \"dictation_start does not work in the Blood shell yet\")"
+    assert asked(mut r, r#"{"id":6,"cmd":"dictation_start","args":{}}"#) == [.Page(why)]
+    assert r.refused.get_cloned("dictation_start") == .Some(1)
+    assert asked(mut r, "not a message") == []
+}
+
+test "a backend's lines reach the page" {
+    let r = Route.new()
+    let _ = asked(mut r, r#"{"id":3,"cmd":"machine_call","args":{"call":{"cmd":"tabs"}}}"#)
+    assert r.waiting.len() == 1
+    assert r.said(r#"{"type":"reply","id":3,"ok":{"a":[1,"x"]}}"#) == .Some(.Page(r#"__pinned.reply(3, true, {"a":[1,"x"]})"#))
+    assert r.waiting.is_empty()
+    assert r.said(r#"{"type":"reply","id":3,"err":"no \"tab\""}"#) == .Some(.Page(r#"__pinned.reply(3, false, "no \"tab\"")"#))
+    assert r.said(r#"{"type":"event","event":{"kind":"tabs","tabs":[]}}"#) == .Some(.Page(r#"__pinned.emit("machine", {"kind":"tabs","tabs":[]})"#))
+    assert r.said(r#"{"type":"output","viewer":"9","tab":"t1","data":"aGk="}"#) == .Some(.Page(r#"__pinned.output("9", "aGk=")"#))
+    assert r.said("log noise") == .None
+}

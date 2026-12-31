@@ -1,0 +1,175 @@
+/// The transcripts' use over time, read a little more on each call.
+namespace usage
+
+/// Rows are this long, so every time zone's hours and days, quarter-hour offsets included, are whole rows.
+const SLICE: u64 = 900
+/// A transcript last written this long before the window opens can't hold a line inside it.
+const MTIME_SLACK: u64 = 129_600
+/// How many bytes before its offset tell a transcript that only grew from a rewritten one.
+const TAIL: u64 = 256
+const CHUNK: u64 = 4_194_304
+
+/// A quarter hour's use of one model in one session.
+@derive(std.Json)
+pub struct Row {
+    at: u64
+    model: str
+    /// Tells the report's sessions apart, which the page counts.
+    session: u64
+    @std.Json(omit_empty) session_id: str = ""
+    speed: str
+    input: u64
+    cached: u64
+    cache_write: u64
+    output: u64
+    /// In USD; none for a model the price list doesn't know.
+    cost: Option<Cost>
+    premium: f64
+    savings: f64
+}
+
+/// How far one transcript was read, and its billed lines up to there.
+struct Transcript {
+    modified: i64 = -1
+    len: u64 = 0
+    offset: u64 = 0
+    /// The bytes that end at `offset`. A file that no longer has them there was rewritten.
+    tail: Vec<u8> = []
+    lines: Vec<Counted> = []
+}
+
+pub struct History { transcripts: Map<str, Transcript>, kept: Kept }
+
+pub fn History.new() -> History { History { transcripts: Map.new(), kept: Kept.new() } }
+
+struct Found { path: str, order: Vec<u8>, modified: u64 }
+
+/// Every transcript under `dir`. `order` sorts paths folder by folder, as Rust's `Path` does.
+fn walk(dir: str, mut found: Vec<Found>) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for e in entries {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { walk(path, mut found) }
+        else if e.name.ends_with(".jsonl") {
+            let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+            if st.modified.ns < 0 { continue }
+            let order = std.bytes.of_str(path)
+            for b in mut order { if b == '/' { b = 0 } }
+            found.push(Found { path, order: move order, modified: (st.modified.ns / 1_000_000_000).to_u64() })
+        }
+    }
+}
+
+fn Transcript.take(mut t: Transcript, block: [u8], mut kept: Kept) {
+    let n = block.len()
+    let from: u64 = 0
+    while from < n {
+        let hit = std.bytes.find(block, from, n, b"\"usage\"")
+        if hit == n { break }
+        let start = if std.bytes.rfind_byte(block[from..hit], '\n') is .Some(at) { from + at + 1 } else { from }
+        let end = std.bytes.find_byte(block, hit, n, '\n')
+        if count(block[start..end], mut kept) is .Some(c) { t.lines.push(c) }
+        from = end
+    }
+    t.offset += n
+    if n < TAIL { for b in block { t.tail.push(b) } } else { t.tail = block[n - TAIL..].to_vec() }
+    if t.tail.len() > TAIL { t.tail = t.tail.view_of()[t.tail.len() - TAIL..].to_vec() }
+}
+
+/// Reads the lines the file gained since the last call, or all of them when it was rewritten. A
+/// last line still being written waits for the next call.
+fn Transcript.advance(mut t: Transcript, path: str, mut buf: std.bytes.Bytes, mut kept: Kept) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.modified.ns == t.modified && st.len == t.len { return }
+    buf.clear()
+    let _ = std.sys.Fs.read_at(fd, t.offset - t.tail.len(), t.tail.len(), mut buf)?
+    // Appending always lengthens a file, so a new time at the same length is a rewrite too.
+    if !buf.view_of().eq(t.tail) || (t.modified >= 0 && st.len <= t.len) { t = Transcript {} }
+    buf.clear()
+    let at = t.offset
+    loop {
+        let got = std.sys.Fs.read_at(fd, at, CHUNK, mut buf)?
+        at += got
+        let whole = if std.bytes.rfind_byte(buf, '\n') is .Some(nl) { nl + 1 } else { 0 }
+        t.take(buf.view_range(0, whole), mut kept)
+        buf.consume(whole)
+        if got == 0 { break }
+    }
+    if buf.len() > 0 && (try std.json.Value.parse_bytes(buf)).is_ok() { t.take(buf, mut kept) }
+    t.modified = st.modified.ns
+    t.len = st.len
+}
+
+@derive(Eq, Hash)
+struct Key { at: u64, model: str, session: u64, name: u64, speed: Speed }
+
+struct Seen { key: Key, most: [u64; 5] }
+
+fn add(mut sums: Map<Key, [u64; 5]>, move key: Key, n: [u64; 5]) {
+    let _ = sums.update_or_insert(move key, { => n }) { mut total => for i in 0..5 { total[i] = total[i].wrapping_add(n[i]) } }
+}
+
+/// Every transcript under `projects` with a line at or after `since`, summed per quarter hour,
+/// model, session and speed. Claude Code repeats a message's use on each of its content blocks and
+/// copies messages into resumed and forked sessions, so a message counts once, at the most each
+/// counter of it reached, under the key of its first line.
+pub fn History.read(mut h: History, projects: Vec<str>, since: u64, rates: Map<str, ModelRate>, book: PriceBook) -> Vec<Row> needs { std.sys.Fs } {
+    let found: Vec<Found> = []
+    for dir in projects { walk(dir, mut found) }
+    found.sort_by { a, b => std.bytes.cmp(a.order, b.order) }
+    let paths: Set<str> = Set.new()
+    for f in found { let _ = paths.insert(f.path.clone()) }
+    h.transcripts.retain { path, _ => paths.contains(path) }
+    let opens = if since > MTIME_SLACK { since - MTIME_SLACK } else { 0 }
+    let buf = std.bytes.Bytes.new()
+    let seen: Map<u64, Seen> = Map.new()
+    let sessions: Map<u64, u64> = Map.new()
+    let sums: Map<Key, [u64; 5]> = Map.new()
+    for f in found {
+        if f.modified < opens { continue }
+        let t = h.transcripts.remove(f.path) ?? Transcript {}
+        if (try t.advance(f.path, mut buf, mut h.kept)).is_ok() { h.transcripts.insert(f.path.clone(), move t) }
+    }
+    for f in found {
+        if f.modified < opens { continue }
+        let .Some(t) = h.transcripts.get_view(f.path) else { continue }
+        for line in t.lines {
+            if line.at < since { continue }
+            let session = sessions.get_cloned(line.session) ?? sessions.len()
+            if session == sessions.len() { sessions.insert(line.session, session) }
+            let key = Key { at: line.at - line.at % SLICE, model: book.target(h.kept.models.names[line.model]), session, name: line.session, speed: line.speed }
+            let .Some(id) = line.message else { add(mut sums, move key, line.counts); continue }
+            if seen.index_of_opt(id) is .Some(s) {
+                let more: [u64; 5] = [0, 0, 0, 0, 0]
+                seen.with_value_mut(s) { mut first =>
+                    for i in 0..5 {
+                        if line.counts[i] > first.most[i] {
+                            more[i] = line.counts[i] - first.most[i]
+                            first.most[i] = line.counts[i]
+                        }
+                    }
+                    key = first.key.clone()
+                }
+                add(mut sums, move key, more)
+            } else {
+                seen.insert(id, Seen { key: key.clone(), most: line.counts })
+                add(mut sums, move key, line.counts)
+            }
+        }
+    }
+    let rows: Vec<Row> = []
+    sums.for_each { k, n =>
+        let used = Used { input: n[0], cached: n[1], cache_write: n[2].wrapping_add(n[3]), write_1h: n[3], output: n[4] }
+        let p = priced(book, rates, k.model, k.speed == .Fast, used)
+        rows.push(Row {
+            at: k.at, model: k.model.clone(), session: k.session, session_id: h.kept.sessions.names[k.name].clone(),
+            speed: if k.speed == .Fast { "fast" } else { "standard" },
+            input: used.input, cached: used.cached, cache_write: used.cache_write, output: used.output,
+            cost: p.cost, premium: p.premium, savings: p.savings,
+        })
+    }
+    rows.sort_by { a, b => a.at.cmp(b.at).then(a.model.cmp(b.model)).then(a.session.cmp(b.session)).then(a.speed.cmp(b.speed)) }
+    rows
+}

@@ -1,0 +1,7 @@
+/// The calls Blood answers, on stdin and stdout: the hub's frames for a machine, one JSON object a
+/// line, as `crates/core/src/stdio.rs` speaks them for the calls Rust still answers.
+Package {
+    name: "backend"
+    entry: "backend.main"
+    deps: [Dep { name: "usage" }]
+}

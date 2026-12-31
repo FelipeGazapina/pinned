@@ -1,0 +1,145 @@
+/// What tokens cost, from LiteLLM's public price list and the prices the user set.
+namespace usage
+
+/// What a 1-hour cache write costs, in times the input rate.
+const ONE_HOUR_WRITE: f64 = 2.0
+/// Bare family names span generations, and `<synthetic>` lines were never billed.
+const UNPRICEABLE: [str; 6] = ["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"]
+
+/// USD per token.
+@derive(Copy, Eq)
+pub struct Rates { input: f64, output: f64, cache_read: f64, cache_write: f64 }
+
+@derive(Copy, Eq)
+pub struct ModelRate { standard: Rates, fast: Option<Rates> }
+
+/// A price the user set, in USD per million tokens. Cache prices left out are input's.
+@derive(std.Json, Copy)
+pub struct Price { input: f64, output: f64, cache_read: Option<f64>, cache_write: Option<f64> }
+
+/// The user's prices, and the models whose use counts as another's.
+@derive(std.Json)
+pub struct PriceBook {
+    prices: Map<str, Price> = Map.new()
+    aliases: Map<str, str> = Map.new()
+}
+
+pub fn PriceBook.empty() -> PriceBook { PriceBook { prices: Map.new(), aliases: Map.new() } }
+
+fn Price.rate(p: Price) -> ModelRate {
+    let m: f64 = 0.000001
+    ModelRate {
+        standard: Rates { input: p.input * m, output: p.output * m, cache_read: (p.cache_read ?? p.input) * m, cache_write: (p.cache_write ?? p.input) * m },
+        fast: .None,
+    }
+}
+
+/// The model `model` counts as, following chains. One whose chain loops counts as itself.
+pub fn PriceBook.target(book: PriceBook, model: str) -> str {
+    let target = model.clone()
+    for _ in 0..book.aliases.len() + 1 {
+        let .Some(next) = book.aliases.get_view(target) else { return target }
+        target = next.to_owned()
+    }
+    model.clone()
+}
+
+fn number(entry: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = entry.get_view(key) else { return .None }
+    let .Some(n) = found.as_f64() else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+fn tier(entry: std.json.Value, suffix: str, standard: Option<Rates>) -> Option<Rates> {
+    let .Some(input) = number(entry, "input_cost_per_token$suffix") else { return .None }
+    let .Some(output) = number(entry, "output_cost_per_token$suffix") else { return .None }
+    let read = input
+    let write = input
+    if standard is .Some(s) && s.input > 0.0 {
+        read = s.cache_read / s.input * input
+        write = s.cache_write / s.input * input
+    }
+    .Some(Rates {
+        input,
+        output,
+        cache_read: number(entry, "cache_read_input_token_cost$suffix") ?? read,
+        cache_write: number(entry, "cache_creation_input_token_cost$suffix") ?? write,
+    })
+}
+
+fn bare_of(key: str) -> str { (key.rsplit_once("/") catch { NotFound {} => return key.clone() }).after }
+
+/// The price list's rates by model id. A bare name stands for its provider's entries while they agree.
+pub fn parse_rates(text: [u8]) -> Map<str, ModelRate> {
+    let table: Map<str, ModelRate> = Map.new()
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse_bytes(text) else { return table }
+    for i in 0..keys.len() {
+        let entry = values.get(i)
+        let .Some(standard) = tier(entry, "", .None) else { continue }
+        let key = std.text.lower(keys.get(i).trim())
+        if key.is_empty() { continue }
+        let fast = tier(entry, "_priority", .Some(standard))
+        if entry.get_view("provider_specific_entry") is .Some(special) {
+            if number(special, "fast") is .Some(m) && m > 0.0 {
+                fast = .Some(Rates { input: standard.input * m, output: standard.output * m, cache_read: standard.cache_read * m, cache_write: standard.cache_write * m })
+            }
+        }
+        table.insert(key, ModelRate { standard, fast })
+    }
+    let aliases: Map<str, Option<ModelRate>> = Map.new()
+    table.for_each { key, rate =>
+        let bare = bare_of(key)
+        if !bare.is_empty() && bare != key && !table.contains(bare) {
+            let agreed: Option<ModelRate> = if aliases.get_cloned(bare) is .Some(held) && held != .Some(rate) { .None } else { .Some(rate) }
+            aliases.insert(bare, agreed)
+        }
+    }
+    aliases.for_each { bare, rate => if rate is .Some(r) { table.insert(bare.clone(), r) } }
+    table
+}
+
+fn rate_of(book: PriceBook, rates: Map<str, ModelRate>, model: str) -> Option<ModelRate> {
+    if book.prices.get_view(model.trim()) is .Some(set) { return .Some(set.rate()) }
+    let key = std.text.lower(model.trim())
+    let cut = key.find("[") catch { NotFound {} => key.len() }
+    key = key[0..cut].clone()
+    let bare = bare_of(key)
+    for name in UNPRICEABLE { if bare == name { return .None } }
+    if bare.is_empty() { return .None }
+    // Antigravity names a model without the "preview" that the price list has it under.
+    if rates.get_cloned(key) is .Some(rate) { return .Some(rate) }
+    rates.get_cloned("$key-preview")
+}
+
+@derive(std.Json, Copy)
+pub struct Cost { input: f64, cache_read: f64, cache_write: f64, output: f64 }
+
+/// Tokens of one row, `write_1h` being the part of `cache_write` that was written for an hour.
+@derive(Copy)
+pub struct Used { input: u64, cached: u64, cache_write: u64, write_1h: u64, output: u64 }
+
+fn cost_of(u: Used, r: Rates) -> Cost {
+    Cost {
+        input: u.input.to_f64() * r.input,
+        cache_read: u.cached.to_f64() * r.cache_read,
+        cache_write: u.cache_write.wrapping_sub(u.write_1h).to_f64() * r.cache_write + u.write_1h.to_f64() * ONE_HOUR_WRITE * r.input,
+        output: u.output.to_f64() * r.output,
+    }
+}
+
+fn Cost.total(c: Cost) -> f64 { c.input + c.cache_read + c.cache_write + c.output }
+
+/// What a row cost, what fast mode added to that, and what its cache reads saved.
+@derive(Copy)
+pub struct Priced { cost: Option<Cost>, premium: f64 = 0.0, savings: f64 = 0.0 }
+
+pub fn priced(book: PriceBook, rates: Map<str, ModelRate>, model: str, fast: bool, used: Used) -> Priced {
+    let .Some(rate) = rate_of(book, rates, model) else { return Priced { cost: .None } }
+    let r = if fast { rate.fast ?? rate.standard } else { rate.standard }
+    let cost = cost_of(used, r)
+    Priced {
+        cost: .Some(cost),
+        premium: if fast { cost.total() - cost_of(used, rate.standard).total() } else { 0.0 },
+        savings: used.cached.to_f64() * (r.input - r.cache_read),
+    }
+}

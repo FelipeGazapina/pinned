@@ -1,0 +1,85 @@
+namespace backend
+
+/// 2026-10-24T00:00:00Z.
+const MIDNIGHT: u64 = 1_792_800_000
+
+fn line(id: str, hour: u64, output: u64) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-10-24T$hour:00:00Z\",\"sessionId\":\"s\",\"requestId\":\"$id\",\"message\":{\"id\":\"$id\",\"model\":\"claude-opus-5-5\",\"usage\":{\"output_tokens\":$output}}}"
+}
+
+fn outputs(mut b: Backend, since: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.json.Bad } {
+    let reply = b.answer("{\"type\":\"call\",\"id\":7,\"call\":{\"cmd\":\"token_usage\",\"since\":$since}}") ?? ""
+    let rows = std.json.Cursor.new(reply).field("ok")?
+    let out: Vec<u64> = []
+    while rows.next_elem()? is .Some(row) { out.push(row.field("output")?.as_u64()?) }
+    out
+}
+
+test "a history read again counts what the transcripts hold now" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("usage")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/projects")?
+        let one = "${dir.path()}/projects/one.jsonl"
+        let two = "${dir.path()}/projects/two.jsonl"
+        let b = Backend.new(Options { config: "/none", claude: dir.path(), antigravity: "/none" })
+        let text = "${line("a", 10, 1)}\n"
+        std.sys.write_text(one, text)?
+        std.sys.write_text(two, "${line("b", 11, 10)}\n")?
+        assert outputs(mut b, MIDNIGHT)? == [1, 10]
+
+        // A message's later line raises it, and half a line waits.
+        let next = line("c", 12, 100)
+        text.push("${line("a", 10, 3)}\n${next[0..40]}")
+        std.sys.write_text(one, text)?
+        assert outputs(mut b, MIDNIGHT)? == [3, 10]
+        // The line counts once whole, before its newline.
+        text.push(next[40..])
+        std.sys.write_text(one, text)?
+        assert outputs(mut b, MIDNIGHT)? == [3, 10, 100]
+        text.push("\n${line("d", 13, 1000)}\n")
+        std.sys.write_text(one, text)?
+        assert outputs(mut b, MIDNIGHT)? == [3, 10, 100, 1000]
+        assert outputs(mut b, MIDNIGHT + 12 * 3600)? == [100, 1000]
+        assert outputs(mut b, MIDNIGHT)? == [3, 10, 100, 1000]
+
+        // A rewritten transcript is read from its start, though it is longer.
+        let rewritten = ""
+        for i in 14..22 { rewritten.push("${line("r$i", i, i)}\n") }
+        std.sys.write_text(one, rewritten)?
+        assert outputs(mut b, MIDNIGHT)? == [10, 14, 15, 16, 17, 18, 19, 20, 21]
+        std.sys.Fs.remove(two)?
+        assert outputs(mut b, MIDNIGHT + 20 * 3600)? == [20, 21]
+    }
+}
+
+test "every asked frame gets one reply by its id" {
+    provide { std.sys.MemFs } {
+        let b = Backend.new(Options {})
+        assert b.answer("{\"type\":\"call\",\"id\":1,\"call\":{\"cmd\":\"tabs\"}}") == .Some("{\"type\":\"reply\",\"id\":1,\"err\":\"Blood does not answer tabs\"}")
+        assert b.answer("{\"type\":\"call\",\"id\":2,\"call\":{\"cmd\":\"token_usage\"}}") == .Some("{\"type\":\"reply\",\"id\":2,\"err\":\"token_usage needs since\"}")
+        assert b.answer("{\"type\":\"call\",\"id\":3,\"call\":{\"cmd\":\"token_usage\",\"since\":0}}") == .Some("{\"type\":\"reply\",\"id\":3,\"ok\":[]}")
+        assert b.answer("not a frame") == .None
+    }
+}
+
+test "options refuse what they do not know" {
+    let all: Vec<str> = ["--config-dir", "/c", "--claude-home", "/h", "--antigravity-home", "/a"]
+    assert options_of(all).is_ok()
+    assert options_of(["--config-dir", "/c"]).is_err()
+    all.push("--write")
+    assert options_of(all).is_err()
+    all.push("/x")
+    assert options_of(all).is_err()
+}
+
+test "every account that writes transcripts is read, a removed built-in one is not" {
+    provide { std.sys.MemFs } {
+        let o = Options { config: "/c", claude: "/h", antigravity: "/a" }
+        assert projects_of(o) == ["/h/projects", "/a/projects"]
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/c/accounts.json", r#"[{"id":"bloom","provider":"claude","name":"Bloom","auth":"login"},{"id":"cx","provider":"codex","name":"Cx"}]"#)?
+        std.sys.write_text("/c/removed-accounts.json", r#"["antigravity"]"#)?
+        assert projects_of(o) == ["/h/projects", "/c/accounts/bloom/projects"]
+    }
+}

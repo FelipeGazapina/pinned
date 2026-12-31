@@ -1,0 +1,13 @@
+/// Which backend answers a call. A call moves to Blood together with everything it writes, so no
+/// file or list ever has two writers.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum Owner { Rust, Blood }
+
+pub fn owner_of(cmd: str) -> Owner {
+    match cmd {
+        "token_usage" => .Blood,
+        _ => .Rust,
+    }
+}

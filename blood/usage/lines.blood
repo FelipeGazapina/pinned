@@ -1,0 +1,142 @@
+/// The usage lines of Claude Code's transcripts.
+namespace usage
+
+@derive(Copy, Eq, Hash)
+pub enum Speed { Standard, Fast }
+
+/// The fields of one line that count, read in a single pass.
+struct Parts {
+    kind: str = ""
+    stamp: Option<str> = .None
+    session: str = ""
+    request: Option<str> = .None
+    id: Option<str> = .None
+    model: str = ""
+    speed: str = ""
+    billed: bool = false
+    input: u64 = 0
+    cached: u64 = 0
+    written: u64 = 0
+    output: u64 = 0
+    five: u64 = 0
+    hour: u64 = 0
+}
+
+fn is_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? != .Null { return false }
+    p.read_null()?
+    true
+}
+
+fn text_or_null(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if is_null(mut p)? { .None } else { .Some(p.read_str()?) }
+}
+
+fn split_of(mut p: std.json.Pull, mut out: Parts) fails { std.json.Bad } {
+    if is_null(mut p)? { return }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"ephemeral_1h_input_tokens") { out.hour = p.read_u64()? }
+        else if k.eq(b"ephemeral_5m_input_tokens") { out.five = if is_null(mut p)? { 0 } else { p.read_u64()? } }
+        else { p.skip_value()? }
+    }
+}
+
+fn usage_of(mut p: std.json.Pull, mut out: Parts) fails { std.json.Bad } {
+    if is_null(mut p)? { return }
+    out.billed = true
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"input_tokens") { out.input = p.read_u64()? }
+        else if k.eq(b"cache_read_input_tokens") { out.cached = p.read_u64()? }
+        else if k.eq(b"cache_creation_input_tokens") { out.written = p.read_u64()? }
+        else if k.eq(b"output_tokens") { out.output = p.read_u64()? }
+        else if k.eq(b"cache_creation") { split_of(mut p, mut out)? }
+        else if k.eq(b"speed") { out.speed = text_or_null(mut p)? ?? "" }
+        else { p.skip_value()? }
+    }
+}
+
+fn message_of(mut p: std.json.Pull, mut out: Parts) fails { std.json.Bad } {
+    if is_null(mut p)? { return }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"id") { out.id = text_or_null(mut p)? }
+        else if k.eq(b"model") { out.model = text_or_null(mut p)? ?? "" }
+        else if k.eq(b"usage") { usage_of(mut p, mut out)? }
+        else { p.skip_value()? }
+    }
+}
+
+fn parts_of(raw: [u8]) -> Parts fails { std.json.Bad } {
+    let out = Parts {}
+    let p = std.json.Pull.new(raw)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"type") { out.kind = p.read_str()? }
+        else if k.eq(b"timestamp") { out.stamp = text_or_null(mut p)? }
+        else if k.eq(b"sessionId") { out.session = p.read_str()? }
+        else if k.eq(b"requestId") { out.request = text_or_null(mut p)? }
+        else if k.eq(b"message") { message_of(mut p, mut out)? }
+        else { p.skip_value()? }
+    }
+    out
+}
+
+/// Each distinct string once, by the index it is kept under.
+pub struct Names { index: Map<str, u64>, names: Vec<str> }
+
+fn Names.new() -> Names { Names { index: Map.new(), names: [] } }
+
+fn Names.keep(mut n: Names, name: str) -> u64 {
+    if n.index.get_cloned(name) is .Some(i) { return i }
+    let next = n.names.len()
+    n.index.insert(name.clone(), next)
+    n.names.push(name.clone())
+    next
+}
+
+/// A billed line, kept small: a machine holds hundreds of thousands of them.
+@derive(Copy)
+pub struct Counted {
+    /// The message's id and request in `Kept.messages`; none for a line with neither.
+    message: Option<u64>
+    at: u64
+    model: u64
+    session: u64
+    speed: Speed
+    /// Input, cache reads, 5-minute cache writes, 1-hour cache writes and output.
+    counts: [u64; 5]
+}
+
+/// The strings that counted lines name.
+pub struct Kept { messages: Names, models: Names, sessions: Names }
+
+pub fn Kept.new() -> Kept { Kept { messages: Names.new(), models: Names.new(), sessions: Names.new() } }
+
+/// A part with its length, so no two pairs read the same, and a missing one unlike an empty one.
+fn part_of(p: Option<str>) -> str { if p is .Some(s) { "${s.len()}:$s" } else { "-" } }
+
+/// The line's use, or none when it was not billed or can't be read.
+pub fn count(raw: [u8], mut kept: Kept) -> Option<Counted> {
+    let .Ok(l) = try parts_of(raw) else { return .None }
+    if l.kind != "assistant" || !l.billed || l.model.is_empty() || l.model == "<synthetic>" { return .None }
+    let .Some(stamp) = l.stamp else { return .None }
+    let .Ok(when) = try std.time.parse_rfc3339(stamp) else { return .None }
+    if when.ns < 0 { return .None }
+    let message: Option<u64> = .None
+    if l.id.is_some() || l.request.is_some() {
+        message = .Some(kept.messages.keep("${part_of(l.id)}${part_of(l.request)}"))
+    }
+    // A line with no split of its cache writes counts them all as 5-minute, one whose split falls
+    // short of its total counts the rest so.
+    let rest = if l.written > l.hour { l.written - l.hour } else { 0 }
+    .Some(Counted {
+        message,
+        at: (when.ns / 1_000_000_000).to_u64(),
+        model: kept.models.keep(l.model),
+        session: kept.sessions.keep(l.session),
+        speed: if l.speed == "fast" { .Fast } else { .Standard },
+        counts: [l.input, l.cached, std.num.max(l.five, rest), l.hour, l.output],
+    })
+}

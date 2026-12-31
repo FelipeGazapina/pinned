@@ -3,8 +3,8 @@
 use crate::{entries, name, Report};
 use std::path::Path;
 
-/// Everything that may sit at the top of the checkout, hidden entries aside. App code goes in
-/// `src/`, shared code in `crates/`, the web UI in `ui/` and tooling in `scripts/`.
+/// Everything that may sit at the top of the checkout, hidden entries aside. Blood code goes in
+/// `blood/`, app code in `src/`, shared code in `crates/`, the web UI in `ui/` and tooling in `scripts/`.
 const TOP_LEVEL: &[&str] = &[
     "AGENTS.md",
     "CHANGELOG.md",
@@ -16,6 +16,7 @@ const TOP_LEVEL: &[&str] = &[
     "Info.plist",
     "README.md",
     "binaries",
+    "blood",
     "build.rs",
     "capabilities",
     "clippy.toml",

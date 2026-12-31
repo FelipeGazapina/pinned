@@ -1,0 +1,15 @@
+/// pinned's window in Blood. It draws nothing and decides nothing: the UI in `ui/` runs in a
+/// webview, and each call it makes goes to the backend that owns it (`owners.blood`), Rust's or
+/// Blood's, over the hub's frames for a machine.
+Package {
+    name: "shell"
+    entry: "shell.main"
+    ffi: Ffi {
+        symbols: ["pinned_shell_*"]
+        macos: Link {
+            c_sources: ["mac/shell_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["AppKit", "Foundation", "WebKit"]
+        }
+    }
+}
