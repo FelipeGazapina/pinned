@@ -133,20 +133,19 @@ async function openFileInBrowser(tab, s) {
 function mountFileFrame(tab, s) {
   const frame = panelBody.querySelector("iframe.html-view[data-src]");
   if (!frame) return;
+  // The text draws as a page of the app's own origin unless the sandbox takes that away: with it,
+  // the file's scripts reach the app's calls.
+  const showText = () => {
+    frame.sandbox = "allow-scripts allow-forms allow-popups allow-downloads";
+    frame.removeAttribute("data-src");
+    frame.srcdoc = s.draft ?? fileTexts.get(fileTextKey(tab, s))?.file?.text ?? "";
+  };
   fileUrl(tab, s).then((url) => {
     if (!frame.isConnected) return;
     const show = () => frame.isConnected && (frame.src = url);
     if (!TAURI) return show();
-    invoke("permit_frame_navigation", { url }).then(show, () => {
-      const text = s.draft ?? fileTexts.get(fileTextKey(tab, s))?.file?.text ?? "";
-      frame.removeAttribute("data-src");
-      frame.srcdoc = text;
-    });
-  }, () => {
-    const text = s.draft ?? fileTexts.get(fileTextKey(tab, s))?.file?.text ?? "";
-    frame.removeAttribute("data-src");
-    frame.srcdoc = text;
-  });
+    invoke("permit_frame_navigation", { url }).then(show, showText);
+  }, showText);
 }
 
 /** T3's compact Open-in group on a File tab: the preferred editor's mark opens the file there, and
