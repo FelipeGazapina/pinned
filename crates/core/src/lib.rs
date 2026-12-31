@@ -88,6 +88,7 @@ pub mod skills;
 pub mod slack;
 pub mod standby;
 pub mod stats;
+pub mod stdio;
 pub mod subagents;
 pub mod surface;
 pub mod sync;

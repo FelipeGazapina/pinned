@@ -2,7 +2,9 @@ use pinned_core::account::{self, Credentials, Signup};
 use pinned_core::link;
 use pinned_core::machine::{Launch, Machine};
 use pinned_core::reminders;
+use pinned_core::stdio;
 use pinned_core::telemetry;
+use pinned_core::wire::MachineFrame;
 use pinned_server::http::TrustedProxy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,7 +19,8 @@ const USAGE: &str = "usage:
   pinned-server hub --db <postgres url> --listen <addr> --ui <dir> --downloads <dir> [--public-url <url>] [--key-file <file>] [--signup first|open|invite] [--learning-db <postgres url>] [--trusted-proxy off|railway] [--max-accounts <n>] [--dev]
   pinned-server pair <hub url> <code> [--name <name>] [--config-dir <dir>]
   pinned-server login <hub url> <email> [--name <name>] [--config-dir <dir>]   (password on stdin or in PINNED_PASSWORD)
-  pinned-server node [--config-dir <dir>]";
+  pinned-server node [--config-dir <dir>]
+  pinned-server backend --config-dir <dir>   (the hub's frames for a machine on stdin and stdout, one a line)";
 const UNWATCHED: (u16, u16) = (120, 32);
 
 fn main() {
@@ -35,6 +38,7 @@ fn main() {
             "pair" => pair(rest),
             "login" => login(rest),
             "node" => node(rest),
+            "backend" => backend(rest),
             #[cfg(debug_assertions)]
             "fake-github" => fake_github(rest),
             "--version" | "version" => Ok(println!("pinned-server {VERSION}")),
@@ -307,6 +311,26 @@ fn running_version() -> String {
         Ok(version) if !version.is_empty() => version,
         _ => VERSION.to_owned(),
     }
+}
+
+/// This computer's machine for the Blood shell, which starts it and owns its pipes. The folder is
+/// always named, so it never opens the one a running pinned writes.
+fn backend(args: &[String]) -> Result<(), String> {
+    let dir = PathBuf::from(Args::parse(args, &["config-dir"], 0)?.required("config-dir")?);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("could not find pinned-server's own binary: {e}"))?;
+    let launch = Launch::prepare(&exe).map_err(|e| format!("could not prepare claude's settings: {e}"))?;
+    if let Some(config) = &launch.mcp_config {
+        reminders::write_mcp_config(config, &exe, false).map_err(|e| format!("could not write claude's MCP config: {e}"))?;
+    }
+    let out = stdio::Out::new(std::io::stdout());
+    let events = out.clone();
+    let machine = Machine::new(launch, Some(dir), None, move |event| events.send(&MachineFrame::Event { event }));
+    machine.listen(|_| Err("the Blood shell does not answer this yet".into())).map_err(|e| format!("could not listen for claude's hooks: {e}"))?;
+    machine.restore_tabs();
+    stdio::serve(&machine, std::io::stdin().lock(), &out);
+    machine.quit();
+    Ok(())
 }
 
 fn node(args: &[String]) -> Result<(), String> {
