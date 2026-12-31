@@ -16,6 +16,25 @@ cargo run -p pinned-layout -- new core <name>  crates/core/src/<name>.rs, declar
 
 Start new files with `new`. Change a rule in `crates/layout`, with its test, never by working around it.
 
+# Moving to Blood
+
+pinned moves from Rust to Blood, one group of calls at a time. `blood/` holds the Blood half: `shell` is the window, `backend` answers calls, and each other package is one area. New behavior goes in Blood when its area is there. Read `~/.blood/default/share/skill/SKILL.md` before you write Blood.
+
+```
+scripts/blood-shell.sh           build and run the Blood shell on a config folder of its own
+scripts/blood-shell.sh compare   ask both backends the same calls and compare the answers
+cd blood && blood test           the Blood tests
+```
+
+The shell sends each call to the backend `owner_of` names in `blood/shell/owners.blood`. Four rules keep the two halves from disagreeing:
+
+1. A file, a database, a socket or a list in memory has one owner, Rust or Blood. A call moves together with every call that writes what it writes.
+2. A call moves only with a case in `scripts/compare-backends.py` that compares both answers. Never loosen a comparison to make it pass.
+3. The pull request that makes Blood the only user of a Rust module deletes that module and its tests.
+4. `blood/workspace.blood` pins the Blood version. A new version is a pull request of its own.
+
+`scripts/blood-shell.sh` compiles the Rust backend once per version of its sources and shares it between worktrees. Work under `blood/` or `ui/` needs no `cargo` command.
+
 # Hub wire compatibility
 
 A hub release must keep working for every app version that has a snapshot in `crates/core/wire-contract`.
